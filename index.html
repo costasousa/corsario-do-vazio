@@ -1989,22 +1989,59 @@ function buildTurret() {
 // =====================================================================
 //  NAVES: dados, paletas e construção das malhas
 // =====================================================================
+// Campos extras: vendavel (aparece na loja), capital (gigante com subsistemas), stealth (0..1, reduz detecção),
+// scan (sensores de longo alcance: sinais de socorro em todo o sistema), alien (relíquia), len (comprimento em m).
 const SHIP_TYPES = {
   vespa: {
-    nome: 'Vespa', papel: 'Interceptador · ágil e frágil', preco: 9000,
+    nome: 'Vespa', papel: 'Interceptador · ágil e frágil', preco: 9000, len: 12, vendavel: true,
     hull: 85, shield: 70, speed: 168, boostMul: 2.1, accel: 150, turn: 2.75, roll: 3.6, cargo: 14, missiles: 6, jump: 30, radius: 6, energy: 100, regen: 34, upgK: 0.8
   },
   corsario: {
-    nome: 'Corsário', papel: 'Caça · equilibrado', preco: 16000,
+    nome: 'Corsário', papel: 'Caça · equilibrado', preco: 16000, len: 17, vendavel: true,
     hull: 150, shield: 120, speed: 132, boostMul: 1.9, accel: 100, turn: 1.95, roll: 2.7, cargo: 26, missiles: 10, jump: 34, radius: 8, energy: 120, regen: 30, upgK: 1
   },
+  espectro: {
+    nome: 'Espectro', papel: 'Caça pesado furtivo · difícil de detectar', preco: 27000, len: 16, vendavel: true, stealth: 0.45,
+    hull: 200, shield: 160, speed: 150, boostMul: 2.0, accel: 125, turn: 2.15, roll: 3.0, cargo: 16, missiles: 12, jump: 32, radius: 8, energy: 150, regen: 36, upgK: 1.2
+  },
+  andarilha: {
+    nome: 'Andarilha', papel: 'Exploradora · salto longo e sensores', preco: 22000, len: 27, vendavel: true, scan: true,
+    hull: 140, shield: 150, speed: 150, boostMul: 2.0, accel: 95, turn: 1.7, roll: 2.4, cargo: 40, missiles: 4, jump: 62, radius: 11, energy: 130, regen: 36, upgK: 1.0
+  },
   mula: {
-    nome: 'Mula', papel: 'Cargueiro · lento e resistente', preco: 14000,
+    nome: 'Mula', papel: 'Cargueiro · lento e resistente', preco: 14000, len: 30, vendavel: true, grande: true,
     hull: 330, shield: 140, speed: 94, boostMul: 1.75, accel: 52, turn: 1.15, roll: 1.5, cargo: 90, missiles: 4, jump: 42, radius: 13, energy: 110, regen: 24, upgK: 1.1
   },
+  canhoneira: {
+    nome: 'Martelo', papel: 'Canhoneira · três canhões pesados e torreta', preco: 31000, len: 25, vendavel: true, grande: true,
+    hull: 430, shield: 210, speed: 104, boostMul: 1.7, accel: 70, turn: 1.25, roll: 1.6, cargo: 30, missiles: 8, jump: 30, radius: 12, energy: 170, regen: 40, upgK: 1.3
+  },
+  corveta: {
+    nome: 'Sentinela', papel: 'Corveta de patrulha · duas torretas', preco: 38000, len: 36, vendavel: true, grande: true,
+    hull: 620, shield: 340, speed: 112, boostMul: 1.65, accel: 58, turn: 1.0, roll: 1.25, cargo: 45, missiles: 12, jump: 36, radius: 15, energy: 190, regen: 42, upgK: 1.45
+  },
   leviata: {
-    nome: 'Leviatã', papel: 'Fragata pesada · torretas automáticas', preco: 48000,
+    nome: 'Leviatã', papel: 'Fragata pesada · torretas automáticas', preco: 48000, len: 36, vendavel: true, grande: true,
     hull: 540, shield: 330, speed: 84, boostMul: 1.6, accel: 44, turn: 0.92, roll: 1.1, cargo: 50, missiles: 18, jump: 38, radius: 18, energy: 200, regen: 44, upgK: 1.6
+  },
+  cruzador: {
+    nome: 'Bastião', papel: 'Cruzador colonial · capital com hangar de caças', preco: 240000, len: 152, vendavel: false, capital: true,
+    hull: 5200, shield: 2600, speed: 64, boostMul: 1.45, accel: 17, turn: 0.34, roll: 0.36, cargo: 220, missiles: 30, jump: 34, radius: 80, energy: 420, regen: 90, upgK: 4,
+    subHp: { escudo: 700, motor: 950, torreta: 330, ponte: 1100, hangar: 900 }, launch: ['vespa', 'vespa', 'corsario'], launchMax: 4, launchTotal: 9
+  },
+  matriarca: {
+    nome: 'Matriarca', papel: 'Nave-mãe pirata · capital, enxame de caças', preco: 260000, len: 186, vendavel: false, capital: true,
+    hull: 6000, shield: 2300, speed: 58, boostMul: 1.4, accel: 14, turn: 0.28, roll: 0.3, cargo: 300, missiles: 24, jump: 32, radius: 96, energy: 380, regen: 80, upgK: 4.2,
+    subHp: { escudo: 650, motor: 1000, torreta: 300, ponte: 1100, hangar: 1000 }, launch: ['vespa', 'corsario', 'vespa', 'espectro'], launchMax: 5, launchTotal: 12
+  },
+  colosso: {
+    nome: 'Titã', papel: 'Colosso minerador · capital de porão gigante', preco: 300000, len: 270, vendavel: false, capital: true,
+    hull: 8200, shield: 2200, speed: 46, boostMul: 1.3, accel: 10, turn: 0.2, roll: 0.22, cargo: 600, missiles: 10, jump: 30, radius: 136, energy: 320, regen: 60, upgK: 4.5,
+    subHp: { escudo: 800, motor: 1300, torreta: 380, ponte: 1400 }
+  },
+  reliquia: {
+    nome: "Vael'Shar", papel: 'Relíquia alienígena · tecnologia que ninguém entende', preco: 180000, len: 40, vendavel: false, alien: true, unica: true, scan: true,
+    hull: 400, shield: 560, speed: 172, boostMul: 2.2, accel: 140, turn: 2.05, roll: 2.8, cargo: 36, missiles: 0, jump: 80, radius: 14, energy: 260, regen: 72, upgK: 2.5
   },
 };
 const UPGRADES = {
@@ -2015,7 +2052,7 @@ const UPGRADES = {
   porao: { nome: 'Porão', desc: '+25% de carga', base: 1500 },
 };
 function shipStats(type, upg = {}) {
-  const d = SHIP_TYPES[type], u = k => upg[k] || 0;
+  const d = SHIP_TYPES[type] || SHIP_TYPES.corsario, u = k => upg[k] || 0;
   return {
     hull: d.hull * (1 + 0.2 * u('casco')), shield: d.shield * (1 + 0.22 * u('escudo')),
     speed: d.speed * (1 + 0.07 * u('motor')), accel: d.accel * (1 + 0.08 * u('motor')), turn: d.turn * (1 + 0.05 * u('motor')), roll: d.roll * (1 + 0.05 * u('motor')),
@@ -2023,6 +2060,9 @@ function shipStats(type, upg = {}) {
     missiles: d.missiles, energy: d.energy, regen: d.regen, jump: d.jump,
   };
 }
+// projéteis exclusivos da frota (tabela PT é do núcleo; só acrescentamos tipos)
+PT.pesada = { speed: 950, dmg: 8, life: 1.45, len: 11, w: 1.05, rate: 1.15 };
+PT.plasma = { speed: 980, dmg: 24, life: 1.3, ball: true, w: 1.0, len: 1, cost: 5, rate: 0.26, range: 1250 };
 
 const PALETTES = {
   jogador: { hull: 0x50555e, accent: 0xa8322a, engine: 0xff9a40, light: 0xffd27a },
@@ -2031,24 +2071,189 @@ const PALETTES = {
   pirata: { hull: 0x6e5a46, accent: 0x5f8a2a, engine: 0x9dff6a, light: 0xc8ff8a },
   mercante: { hull: 0xb9ab8c, accent: 0xd0702a, engine: 0xfff2d0, light: 0xffe0b0 },
   destroco: { hull: 0x2e2a26, accent: 0x3e2e24, engine: 0x000000, light: 0x000000 },
+  abandonada: { hull: 0x6a6c6e, accent: 0x6e4c3c, engine: 0x0c0c0c, light: 0x2a1210 },
+};
+// materiais com vértices coloridos: todas as naves compartilham 3 materiais "assados" (poucos draw calls)
+const GLASS_MAT = new THREE.MeshStandardMaterial({ color: 0x1a3a5a, metalness: .55, roughness: .12, emissive: new THREE.Color(0x2a6a9a).multiplyScalar(.35) });
+GLASS_MAT.userData.k = 'glass';
+const VCM = {
+  lit: new THREE.MeshStandardMaterial({ vertexColors: true, map: PANEL, metalness: .26, roughness: .56 }),
+  metal: new THREE.MeshStandardMaterial({ vertexColors: true, metalness: .75, roughness: .32 }),
+  emit: new THREE.MeshBasicMaterial({ vertexColors: true }),
 };
 const _mc = {};
 function shipMats(pk) {
-  if (_mc[pk]) return _mc[pk]; const p = PALETTES[pk];
+  if (_mc[pk]) return _mc[pk]; const p = PALETTES[pk] || PALETTES.pirata;
+  const S = (o, k) => { const m = new THREE.MeshStandardMaterial(o); m.userData.k = k; return m; };
+  const B = c => { const m = new THREE.MeshBasicMaterial({ color: c }); m.userData.k = 'emit'; return m; };
   return _mc[pk] = {
-    hull: new THREE.MeshStandardMaterial({ color: p.hull, map: PANEL, metalness: .22, roughness: .55 }),
-    accent: new THREE.MeshStandardMaterial({ color: p.accent, map: PANEL, metalness: .18, roughness: .55 }),
-    dark: new THREE.MeshStandardMaterial({ color: 0x2a2d33, metalness: .35, roughness: .6 }),
-    metal: new THREE.MeshStandardMaterial({ color: 0x9a9ea6, metalness: .75, roughness: .32 }),
-    glass: new THREE.MeshStandardMaterial({ color: 0x1a3a5a, metalness: .55, roughness: .12, emissive: new THREE.Color(0x2a6a9a).multiplyScalar(.35) }),
-    glow: new THREE.MeshBasicMaterial({ color: p.engine }),
-    light: new THREE.MeshBasicMaterial({ color: p.light }),
-    red: new THREE.MeshBasicMaterial({ color: 0xff2a2a }), green: new THREE.MeshBasicMaterial({ color: 0x2aff5a }),
+    hull: S({ color: p.hull, map: PANEL, metalness: .22, roughness: .55 }, 'lit'),
+    accent: S({ color: p.accent, map: PANEL, metalness: .18, roughness: .55 }, 'lit'),
+    dark: S({ color: 0x2a2d33, metalness: .35, roughness: .6 }, 'lit'),
+    metal: S({ color: 0x9a9ea6, metalness: .75, roughness: .32 }, 'metal'),
+    solar: S({ color: 0x1c2c5c, map: PANEL, metalness: .6, roughness: .3 }, 'lit'),
+    rust: S({ color: pk === 'abandonada' || pk === 'destroco' ? 0x3a2e26 : 0x8a4e2c, map: PANEL, metalness: .3, roughness: .7 }, 'lit'),
+    paint: S({ color: pk === 'abandonada' || pk === 'destroco' ? 0x40221e : 0xb02a1e, map: PANEL, metalness: .2, roughness: .5 }, 'lit'),
+    ivory: S({ color: pk === 'abandonada' || pk === 'destroco' ? 0x5a5650 : 0xe8e2d0, metalness: .1, roughness: .5 }, 'lit'),
+    glass: GLASS_MAT,
+    glow: B(p.engine), light: B(p.light), red: B(0xff2a2a), green: B(0x2aff5a), white: B(0xf4f8ff),
+    cyan: B(pk === 'abandonada' || pk === 'destroco' ? 0x0a1418 : 0x6fe8ff), hot: B(pk === 'abandonada' || pk === 'destroco' ? 0x180a06 : 0xff7a2a), black: B(0x07080a),
   };
 }
-const CONT_MATS = [0xc8642a, 0x2a7a8a, 0x8a8a3a, 0x9a3a2a, 0x6a6a72].map(c => new THREE.MeshStandardMaterial({ color: c, map: PANEL, metalness: .15, roughness: .65 }));
+const CONT_MATS = [0xc8642a, 0x2a7a8a, 0x8a8a3a, 0x9a3a2a, 0x6a6a72].map(c => { const m = new THREE.MeshStandardMaterial({ color: c, map: PANEL, metalness: .15, roughness: .65 }); m.userData.k = 'lit'; return m; });
 
+// janelas iluminadas (dão escala às capitais) e textura orgânica da relíquia
+const WIN_TEX = canvasTex(256, 32, (g, w, h) => {
+  const r = mulberry32(31); g.fillStyle = '#0b0e12'; g.fillRect(0, 0, w, h);
+  for (let y = 5; y < h - 6; y += 11) for (let x = 2; x < w; x += 8) {
+    if (r() < 0.38) continue; const c = r(); g.fillStyle = c < 0.6 ? '#ffd9a0' : c < 0.85 ? '#cfe8ff' : '#ffb070';
+    g.globalAlpha = 0.55 + r() * 0.45; g.fillRect(x, y, 5, 5);
+  }
+  g.globalAlpha = 1;
+});
+WIN_TEX.wrapS = WIN_TEX.wrapT = THREE.RepeatWrapping;
+const WIN_MAT = new THREE.MeshBasicMaterial({ map: WIN_TEX }); WIN_MAT.userData.k = 'own';
+const FIELD_MAT = new THREE.MeshBasicMaterial({ color: 0x4ab8ff, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }); FIELD_MAT.userData.k = 'own';
+const FIELD_MAT_G = new THREE.MeshBasicMaterial({ color: 0x7aff6a, transparent: true, opacity: 0.2, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }); FIELD_MAT_G.userData.k = 'own';
+const _veins = (g, alpha) => { // veios orgânicos (mesma semente nas duas texturas)
+  const r = mulberry32(78); g.lineCap = 'round';
+  for (let i = 0; i < 26; i++) {
+    let x = r() * 512, y = r() * 512, a = r() * TAU; g.beginPath(); g.moveTo(x, y);
+    for (let k = 0; k < 14; k++) { a += (r() - 0.5) * 0.9; x += Math.cos(a) * 16; y += Math.sin(a) * 16; g.lineTo(x, y); }
+    g.strokeStyle = `rgba(90,255,220,${(0.25 + r() * 0.5) * alpha})`; g.lineWidth = 1 + r() * 2.5; g.stroke();
+  }
+};
+const ALIEN_TEX = canvasTex(512, 512, (g, w, h) => {
+  const r = mulberry32(77); g.fillStyle = '#4a4262'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 70; i++) { // escamas
+    const x = r() * w, y = r() * h, rr = 18 + r() * 46, gr = g.createRadialGradient(x, y, 0, x, y, rr);
+    gr.addColorStop(0, 'rgba(170,140,210,.45)'); gr.addColorStop(1, 'rgba(40,30,60,0)'); g.fillStyle = gr; g.fillRect(x - rr, y - rr, rr * 2, rr * 2);
+  }
+  _veins(g, 0.6);
+});
+const VEIN_TEX = canvasTex(512, 512, (g, w, h) => { g.fillStyle = '#000'; g.fillRect(0, 0, w, h); _veins(g, 1); });
+VEIN_TEX.wrapS = VEIN_TEX.wrapT = THREE.RepeatWrapping;
+ALIEN_TEX.wrapS = ALIEN_TEX.wrapT = THREE.RepeatWrapping;
+const FLAG_TEX = canvasTex(256, 160, (g, w, h) => {
+  g.fillStyle = '#0c0c0e'; g.fillRect(0, 0, w, h); g.strokeStyle = '#7aff4a'; g.lineWidth = 6; g.strokeRect(4, 4, w - 8, h - 8);
+  g.fillStyle = '#ece6d6'; g.strokeStyle = '#ece6d6'; g.lineCap = 'round'; g.lineWidth = 14;
+  g.beginPath(); g.moveTo(70, 40); g.lineTo(186, 128); g.moveTo(186, 40); g.lineTo(70, 128); g.stroke();
+  for (const [x, y] of [[66, 36], [190, 36], [66, 132], [190, 132]]) { g.beginPath(); g.arc(x, y, 9, 0, TAU); g.fill(); }
+  g.beginPath(); g.arc(128, 70, 34, 0, TAU); g.fill(); g.fillRect(108, 88, 40, 24);
+  g.fillStyle = '#0c0c0e'; g.beginPath(); g.arc(114, 70, 9, 0, TAU); g.arc(142, 70, 9, 0, TAU); g.fill(); g.fillRect(112, 100, 4, 12); g.fillRect(122, 100, 4, 12); g.fillRect(132, 100, 4, 12); g.fillRect(142, 100, 4, 12);
+});
+const FLAG_MAT = new THREE.MeshBasicMaterial({ map: FLAG_TEX, side: THREE.DoubleSide, color: 0xb8b8b8 }); FLAG_MAT.userData.k = 'own';
+const _relicM = {};
+function relicMats(dormant) {
+  const k = dormant ? 'd' : 'a'; if (_relicM[k]) return _relicM[k];
+  const P = (c, ei, rough) => new THREE.MeshPhysicalMaterial({ color: c, map: ALIEN_TEX, emissive: 0x3affd8, emissiveMap: VEIN_TEX, emissiveIntensity: ei, metalness: .7, roughness: rough, iridescence: dormant ? 0.3 : 1, iridescenceIOR: 1.7, iridescenceThicknessRange: [180, 640], clearcoat: 0.5, clearcoatRoughness: 0.2 });
+  const hull = P(dormant ? 0x5a5268 : 0x9a8cc0, dormant ? 0.14 : 1.1, 0.26), shell = P(dormant ? 0x3c3648 : 0x6a5c90, dormant ? 0.08 : 0.6, 0.2);
+  const glow = new THREE.MeshBasicMaterial({ color: dormant ? 0x0d3a34 : 0x5affe0 });
+  const core = new THREE.MeshBasicMaterial({ color: dormant ? 0x2a1236 : 0xd08aff });
+  hull.userData.k = shell.userData.k = glow.userData.k = core.userData.k = 'own';
+  hull.userData.relic = shell.userData.relic = true; hull.userData.base = hull.emissiveIntensity; shell.userData.base = shell.emissiveIntensity;
+  return _relicM[k] = { hull, shell, glow, core };
+}
 
+// ---------- ajudantes de modelagem ----------
+function uvBox(w, h, d, T = 8) { // caixa com UV proporcional ao tamanho (textura de painéis com densidade constante)
+  T *= 2.5; const g = new THREE.BoxGeometry(w, h, d), uv = g.attributes.uv, dims = [[d, h], [d, h], [w, d], [w, d], [w, h], [w, h]];
+  for (let f = 0; f < 6; f++) for (let i = 0; i < 4; i++) { const k = f * 4 + i; uv.setXY(k, uv.getX(k) * dims[f][0] / T, uv.getY(k) * dims[f][1] / T); }
+  return g;
+}
+function bx(g, mat, w, h, d, x, y, z, rx = 0, ry = 0, rz = 0, T = 8) { return mk(g, uvBox(w, h, d, T), mat, x, y, z, rx, ry, rz); }
+function winBand(g, w, h, d, x, y, z, ry = 0, rows = 1) { // faixa de janelas (a textura corre ao longo do eixo mais comprido)
+  const geo = new THREE.BoxGeometry(w, h, d), uv = geo.attributes.uv;
+  for (let f = 0; f < 6; f++) for (let i = 0; i < 4; i++) { const k = f * 4 + i, along = f < 2 ? d : w; uv.setXY(k, uv.getX(k) * along / 9, uv.getY(k) * rows); }
+  return mk(g, geo, WIN_MAT, x, y, z, 0, ry, 0);
+}
+function engineBell(g, m, x, y, z, r, len, list, sub) { // motor: carenagem, sino, anel e brilho; z = face traseira
+  mk(g, zCyl(r * 1.12, r * 1.2, len, 16), m.dark, x, y, z - len / 2);
+  mk(g, zCyl(r * 0.92, r * 1.05, len * 0.35, 16), m.metal, x, y, z + len * 0.12);
+  mk(g, new THREE.TorusGeometry(r * 1.0, r * 0.1, 6, 20), m.metal, x, y, z + len * 0.3);
+  mk(g, new THREE.CircleGeometry(r * 0.86, 18), m.glow, x, y, z + len * 0.28);
+  if (list) list.push({ p: new V3(x, y, z + len * 0.3 + 0.3), r, sub });
+}
+function navLight(g, mat, x, y, z, r = 0.18) { mk(g, new THREE.SphereGeometry(r, 6, 4), mat, x, y, z); }
+function greebles(g, m, rng, n, x0, x1, y, z0, z1, s = 1, down = false) { // detalhes mecânicos espalhados numa superfície
+  const mats = [m.dark, m.metal, m.hull, m.dark, m.accent];
+  for (let i = 0; i < n; i++) {
+    const w = rng.r(0.6, 2.6) * s, h = rng.r(0.3, 1.4) * s, d = rng.r(0.6, 3.2) * s, mat = mats[rng.i(0, mats.length - 1)];
+    bx(g, mat, w, h, d, rng.r(x0, x1), y + (down ? -h / 2 : h / 2) - (down ? -0.05 : 0.05), rng.r(z0, z1), 0, rng.c(0.3) ? Math.PI / 2 : 0, 0, 4);
+  }
+}
+function pipeRun(g, m, x, y, z0, z1, r) { mk(g, zCyl(r, r, Math.abs(z1 - z0), 8), m.metal, x, y, (z0 + z1) / 2); for (let z = Math.min(z0, z1) + 4; z < Math.max(z0, z1); z += 8) mk(g, zCyl(r * 1.5, r * 1.5, 0.6, 8), m.dark, x, y, z); }
+function barbette(g, m, x, y, z, r, down = false) { mk(g, new THREE.CylinderGeometry(r, r * 1.15, 1.6, 14), m.dark, x, y + (down ? 0.8 : -0.8), z); }
+
+// ---------- torretas instanciadas (cabeça + canos, cores nos vértices) ----------
+const TURRET_KIND = {
+  leve: { gy: 0.55, gz: -0.3, range: 760, rate: 0.3, pt: 'torreta', turn: 3.2 },
+  pesada: { gy: 1.6, gz: -0.6, range: 1350, rate: 1.15, pt: 'pesada', turn: 1.4 },
+};
+const _turGeo = {};
+function mergeVC(list, withColor) {
+  let n = 0; for (const it of list) n += it.g.attributes.position.count;
+  const P = new Float32Array(n * 3), N = new Float32Array(n * 3), U = new Float32Array(n * 2), C = withColor ? new Float32Array(n * 3) : null; let o = 0;
+  for (const it of list) {
+    const g = it.g, c = g.attributes.position.count;
+    if (!g.attributes.normal) g.computeVertexNormals();
+    P.set(g.attributes.position.array, o * 3); N.set(g.attributes.normal.array, o * 3);
+    if (g.attributes.uv) U.set(g.attributes.uv.array, o * 2);
+    if (C) { const col = it.c || _c2.setRGB(1, 1, 1); for (let i = 0; i < c; i++) { C[(o + i) * 3] = col.r; C[(o + i) * 3 + 1] = col.g; C[(o + i) * 3 + 2] = col.b; } }
+    o += c;
+  }
+  const r = new THREE.BufferGeometry(); r.setAttribute('position', new THREE.BufferAttribute(P, 3)); r.setAttribute('normal', new THREE.BufferAttribute(N, 3)); r.setAttribute('uv', new THREE.BufferAttribute(U, 2));
+  if (C) r.setAttribute('color', new THREE.BufferAttribute(C, 3));
+  r.computeBoundingSphere(); return r;
+}
+function geoOf(root) { // todas as malhas de um grupo numa geometria só, com cor por vértice
+  root.updateMatrixWorld(true); const list = [];
+  root.traverse(o => { if (o.isMesh) { const g = (o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone()).applyMatrix4(o.matrixWorld); list.push({ g, c: o.material.color }); } });
+  return mergeVC(list, true);
+}
+function turretGeos(pal, kind) {
+  const key = pal + kind; if (_turGeo[key]) return _turGeo[key];
+  const m = shipMats(pal), h = new THREE.Group(), gun = new THREE.Group();
+  if (kind === 'pesada') {
+    mk(h, new THREE.CylinderGeometry(2.7, 3.0, 0.9, 16), m.dark, 0, 0.45, 0);
+    mk(h, taperZ(uvBox(4.6, 2.2, 5.6, 4), 0.62, 0.7), m.hull, 0, 1.8, 0.3);
+    mk(h, uvBox(4.8, 0.5, 4.2, 4), m.accent, 0, 2.95, 0.9);
+    for (const s of [-1, 1]) { mk(h, uvBox(0.6, 1.8, 3.6, 4), m.dark, s * 2.55, 1.6, 0.6); mk(h, new THREE.BoxGeometry(0.5, 0.5, 1.4), m.metal, s * 1.2, 3.2, 2.2); }
+    mk(h, new THREE.BoxGeometry(1.2, 0.5, 0.8), m.metal, 1.4, 3.3, -0.4);
+    for (const s of [-1, 1]) { mk(gun, zCyl(0.34, 0.42, 8.2, 8), m.metal, s * 0.95, 0, -4.4); mk(gun, zCyl(0.58, 0.58, 1.1, 8), m.dark, s * 0.95, 0, -8.4); mk(gun, zCyl(0.62, 0.62, 1.4, 8), m.dark, s * 0.95, 0, -0.6); }
+    mk(gun, uvBox(2.8, 1.0, 1.8, 4), m.dark, 0, 0, 0.1);
+  } else {
+    mk(h, new THREE.CylinderGeometry(0.95, 1.1, 0.35, 12), m.dark, 0, 0.17, 0);
+    mk(h, taperZ(uvBox(1.6, 0.8, 2.0, 3), 0.7, 0.7), m.accent, 0, 0.6, 0.1);
+    for (const s of [-1, 1]) { mk(gun, zCyl(0.11, 0.14, 2.3, 6), m.metal, s * 0.38, 0, -1.25); mk(gun, zCyl(0.18, 0.18, 0.35, 6), m.dark, s * 0.38, 0, -2.4); }
+  }
+  return _turGeo[key] = { head: geoOf(h), gun: geoOf(gun) };
+}
+
+// "assa" a nave: junta as malhas por classe de material (lit/metal/emit com cor nos vértices; vidro e especiais à parte)
+function bakeShip(root) {
+  root.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(root.matrixWorld).invert(), mm = new THREE.Matrix4(), groups = new Map(), dead = [];
+  const visit = obj => {
+    for (const ch of obj.children) {
+      if (ch.userData.keep) continue;
+      if (!ch.isMesh || ch.children.length) { if (!ch.isMesh) visit(ch); continue; }
+      const k = ch.material.userData.k, key = (k === 'lit' || k === 'metal' || k === 'emit') ? k : ch.material;
+      let L = groups.get(key); if (!L) groups.set(key, L = []);
+      const g = (ch.geometry.index ? ch.geometry.toNonIndexed() : ch.geometry.clone()).applyMatrix4(mm.multiplyMatrices(inv, ch.matrixWorld));
+      L.push({ g, c: ch.material.color }); dead.push(ch);
+    }
+  };
+  visit(root);
+  for (const ch of dead) ch.parent.remove(ch);
+  for (const [key, L] of groups) {
+    const vc = typeof key === 'string';
+    const mesh = new THREE.Mesh(mergeVC(L, vc), vc ? VCM[key] : key); root.add(mesh);
+  }
+  return root;
+}
+
+// ---------- construtores ----------
 const SHIP_BUILD = {
   vespa(m) {
     const g = new THREE.Group(), guns = [], engines = [];
@@ -2088,6 +2293,63 @@ const SHIP_BUILD = {
     barrel(g, m, 0, -0.95, -6.2, 3, 0.22); guns.push({ p: new V3(0, -0.95, -7.9), t: 'canhao' });
     return { g, guns, engines, turrets: [] };
   },
+  // Caça pesado furtivo: asa-voadora facetada, caudas inclinadas, bocais planos
+  espectro(m) {
+    const g = new THREE.Group(), guns = [], engines = [];
+    const sh = new THREE.Shape(), P = [[0, -8.6], [1.3, -5.2], [2.3, -1.6], [7.4, 3.5], [6.8, 4.5], [2.7, 3.3], [2.3, 6.4], [0, 6.9]];
+    sh.moveTo(P[0][0], P[0][1]); for (let i = 1; i < P.length; i++) sh.lineTo(P[i][0], P[i][1]); for (let i = P.length - 2; i >= 1; i--) sh.lineTo(-P[i][0], P[i][1]); sh.closePath();
+    const body = new THREE.ExtrudeGeometry(sh, { depth: 0.36, bevelEnabled: true, bevelThickness: 0.42, bevelSize: 0.62, bevelSegments: 1 }).rotateX(Math.PI / 2).translate(0, 0.18, 0);
+    mk(g, scaleUV(body, 0.11), m.hull);
+    mk(g, taperZ(zCyl(1.2, 1.2, 11.5, 6), 0.22, 0.45), m.hull, 0, 0.55, -0.6, 0, 0, Math.PI / 6, 1.25, 0.72, 1);
+    mk(g, new THREE.OctahedronGeometry(1), m.glass, 0, 1.05, -3.3, 0, 0, 0, 0.72, 0.5, 2.3);
+    mk(g, taperZ(uvBox(2.2, 0.5, 4.2, 4), 0.5, 1), m.dark, 0, 0.95, 1.4);
+    for (const s of [-1, 1]) {
+      mk(g, wing(2.3, 0.9, 2.3, 1.7, 0.14, s < 0).rotateZ(s * (Math.PI / 2 - 0.5)), m.hull, s * 1.55, 0.8, 3.2);
+      mk(g, wing(0.9, 0.5, 2.2, 0.7, 0.05, s < 0).rotateZ(s * (Math.PI / 2 - 0.5)), m.accent, s * 1.62, 0.86, 4.35);
+      mk(g, uvBox(1.9, 0.85, 2.6, 3), m.dark, s * 1.45, 0.35, 5.6);
+      mk(g, new THREE.BoxGeometry(1.5, 0.32, 0.06), m.glow, s * 1.45, 0.35, 6.93);
+      engines.push({ p: new V3(s * 1.45, 0.35, 7.25), r: 0.75 });
+      mk(g, uvBox(0.55, 0.42, 2.6, 3), m.dark, s * 1.42, 0.5, -1.4);
+      mk(g, new THREE.BoxGeometry(0.05, 0.05, 4.6), m.glow, s * 1.32, 0.98, 0.8);
+      mk(g, uvBox(1.8, 0.08, 1.2, 3), m.accent, s * 4.6, 0.62, 2.2, 0, s * 0.55, 0);
+      mk(g, new THREE.BoxGeometry(0.06, 0.04, 2.2), s < 0 ? m.red : m.green, s * 6.9, 0.45, 4.0, 0, s * 0.42, 0);
+      barrel(g, m, s * 2.55, 0.05, -2.2, 1.5, 0.13); guns.push({ p: new V3(s * 2.55, 0.05, -3.1), t: 'canhao' });
+      barrel(g, m, s * 0.62, -0.35, -6.3, 1.3, 0.08); guns.push({ p: new V3(s * 0.62, -0.35, -7.1), t: 'laser' });
+    }
+    return { g, guns, engines, turrets: [] };
+  },
+  // Exploradora: cápsula de tripulação, anel de salto, prato de sensores e painéis solares
+  andarilha(m) {
+    const g = new THREE.Group(), guns = [], engines = [];
+    mk(g, new THREE.SphereGeometry(2.3, 18, 14), m.hull, 0, 0, -9.2, 0, 0, 0, 1, 0.86, 1.55);
+    mk(g, new THREE.SphereGeometry(1.3, 16, 12), m.glass, 0, 1.0, -10.6, 0, 0, 0, 1, 0.5, 1.15);
+    for (const s of [-1, 1]) mk(g, new THREE.BoxGeometry(0.12, 0.12, 2.6), m.light, s * 1.6, 0.9, -9.6, 0, s * 0.25, 0);
+    mk(g, new THREE.TorusGeometry(2.25, 0.18, 6, 24), m.accent, 0, 0, -8.2);
+    mk(g, zCyl(0.85, 0.85, 15, 8), m.dark, 0, 0, -0.5);
+    for (const z of [-5.5, -2.5, 4.5]) mk(g, new THREE.TorusGeometry(0.95, 0.14, 6, 12), m.metal, 0, 0, z);
+    mk(g, new THREE.TorusGeometry(4.3, 0.55, 10, 36), m.accent, 0, 0, 1.2);
+    mk(g, new THREE.TorusGeometry(4.3, 0.22, 6, 36), m.cyan, 0, 0, 0.62);
+    mk(g, new THREE.TorusGeometry(4.3, 0.22, 6, 36), m.cyan, 0, 0, 1.78);
+    for (let i = 0; i < 4; i++) { const a = i * Math.PI / 2 + Math.PI / 4; mk(g, uvBox(0.3, 3.5, 0.6, 3), m.metal, Math.cos(a) * 2.5, Math.sin(a) * 2.5, 1.2, 0, 0, a - Math.PI / 2); }
+    for (let i = 0; i < 8; i++) { const a = i * Math.PI / 4; mk(g, uvBox(0.9, 0.5, 1.2, 3), m.dark, Math.cos(a) * 4.3, Math.sin(a) * 4.3, 1.2, 0, 0, a); }
+    mk(g, new THREE.SphereGeometry(1.7, 16, 6, 0, TAU, 0, 0.75), m.metal, 0, 2.7, -6.2, -0.5, 0, 0);
+    mk(g, new THREE.CylinderGeometry(0.15, 0.25, 1.6, 6), m.dark, 0, 2.0, -6.0);
+    mk(g, new THREE.CylinderGeometry(0.05, 0.05, 1.4, 4), m.metal, 0, 3.3, -6.8, -0.5, 0, 0); navLight(g, m.light, 0, 3.95, -7.15, 0.16);
+    for (const s of [-1, 1]) {
+      mk(g, uvBox(1.2, 0.3, 0.3, 3), m.metal, s * 1.5, 0, 6.0);
+      mk(g, uvBox(5.6, 0.12, 2.4, 3), m.solar, s * 4.9, 0, 6.0);
+      mk(g, uvBox(5.6, 0.16, 0.12, 3), m.metal, s * 4.9, 0, 4.8); mk(g, uvBox(5.6, 0.16, 0.12, 3), m.metal, s * 4.9, 0, 7.2);
+      mk(g, zCyl(0.95, 0.95, 5, 12), m.accent, s * 1.75, -0.7, -3.0);
+      mk(g, zCyl(0.6, 0.95, 0.6, 12), m.dark, s * 1.75, -0.7, -5.8);
+      barrel(g, m, s * 0.85, -1.4, -11.4, 1.4, 0.1); guns.push({ p: new V3(s * 0.85, -1.4, -12.3), t: 'laser' });
+      navLight(g, s < 0 ? m.red : m.green, s * 7.7, 0, 6.0);
+      engineBell(g, m, s * 2.25, 0, 11.2, 0.62, 1.8, engines);
+    }
+    mk(g, uvBox(3.6, 2.6, 4.2, 4), m.hull, 0, 0, 8.6);
+    mk(g, uvBox(3.8, 0.4, 3.0, 4), m.accent, 0, 1.45, 8.4);
+    engineBell(g, m, 0, 0, 12.4, 1.25, 2.6, engines);
+    return { g, guns, engines, turrets: [] };
+  },
   mula(m) {
     const g = new THREE.Group(), guns = [], engines = [];
     mk(g, new THREE.BoxGeometry(1.8, 1.8, 20), m.dark, 0, 0, 1);
@@ -2111,6 +2373,74 @@ const SHIP_BUILD = {
     mk(g, new THREE.SphereGeometry(0.2, 6, 4), m.light, 0.8, 4.6, -9.5);
     return { g, guns, engines, turrets: [] };
   },
+  // Canhoneira: proa-martelo blindada com três canhões, torreta dorsal
+  canhoneira(m) {
+    const g = new THREE.Group(), guns = [], engines = [], turrets = [], rng = new RNG(911);
+    mk(g, taperZ(uvBox(5.2, 3.4, 16, 5), 0.86, 0.72), m.hull, 0, 0, 1.4);
+    mk(g, taperZ(uvBox(11.6, 3.8, 4.4, 5), 0.86, 0.75), m.accent, 0, 0.1, -8.6);
+    mk(g, taperZ(uvBox(12.0, 0.6, 4.8, 5), 0.8, 1), m.dark, 0, 2.15, -8.4);
+    mk(g, taperZ(uvBox(9.0, 0.7, 4.6, 5), 0.8, 1), m.dark, 0, -1.95, -8.4);
+    for (const x of [-3.7, 0, 3.7]) {
+      mk(g, zCyl(0.72, 0.85, 1.4, 10), m.dark, x, 0, -11.2);
+      mk(g, zCyl(0.3, 0.36, 5.2, 10), m.metal, x, 0, -13.6);
+      mk(g, zCyl(0.5, 0.5, 0.9, 10), m.dark, x, 0, -16.0);
+      guns.push({ p: new V3(x, 0, -16.8), t: 'canhao' });
+    }
+    bx(g, m.hull, 3.4, 1.6, 9.5, 0, 2.3, 2.6, 0, 0, 0, 5);
+    barbette(g, m, 0, 3.15, -0.8, 1.15);
+    turrets.push({ p: new V3(0, 3.15, -0.8), n: new V3(0, 1, 0), kind: 'leve', s: 1.25 });
+    bx(g, m.hull, 2.6, 1.3, 2.8, 0, 3.6, 5.6, 0, 0, 0, 4);
+    mk(g, new THREE.BoxGeometry(2.4, 0.42, 0.08), m.glass, 0, 3.85, 4.17);
+    mk(g, new THREE.CylinderGeometry(0.05, 0.05, 2.2, 4), m.metal, 0.7, 5.2, 6.2); navLight(g, m.red, 0.7, 6.35, 6.2, 0.14);
+    for (const s of [-1, 1]) {
+      bx(g, m.hull, 2.5, 2.5, 9.4, s * 3.95, -0.4, 5.4, 0, 0, 0, 5);
+      bx(g, m.accent, 0.32, 2.7, 6.8, s * 2.72, 0.1, -1.4, 0, 0, 0, 4);
+      bx(g, m.dark, 0.3, 0.7, 7.5, s * 5.25, -0.4, 5.4, 0, 0, 0, 4);
+      engineBell(g, m, s * 3.95, -0.4, 11.2, 1.0, 2.0, engines);
+      barrel(g, m, s * 3.95, -0.9, 0.2, 1.8, 0.12); guns.push({ p: new V3(s * 3.95, -0.9, -0.8), t: 'laser' });
+      navLight(g, s < 0 ? m.red : m.green, s * 5.85, 0.5, -8.6, 0.16);
+      mk(g, new THREE.BoxGeometry(0.06, 0.06, 6), m.light, s * 2.63, 1.1, 3.6);
+    }
+    engineBell(g, m, 0, 0.4, 10.9, 1.35, 2.4, engines);
+    mk(g, wing(4, 1.4, 2.2, 2.2, 0.2, false).rotateZ(-Math.PI / 2), m.accent, 0, -1.6, 3.2);
+    greebles(g, m, rng, 10, -1.4, 1.4, 3.1, 0.2, 7, 0.35);
+    greebles(g, m, rng, 8, -5, 5, 2.45, -10, -7, 0.35);
+    return { g, guns, engines, turrets };
+  },
+  // Corveta de patrulha: casco de 36 m, ponte elevada, torretas dorsal e ventral
+  corveta(m) {
+    const g = new THREE.Group(), guns = [], engines = [], turrets = [], rng = new RNG(4242);
+    mk(g, taperZ(uvBox(6.2, 4, 26, 6), 0.34, 0.6), m.hull, 0, 0, -2);
+    mk(g, taperZ(uvBox(4.4, 2.4, 22, 6), 0.4, 0.6), m.dark, 0, -2.7, 0);
+    bx(g, m.accent, 4.6, 1.3, 14, 0, 2.6, 3.4, 0, 0, 0, 6);
+    bx(g, m.hull, 3.8, 2.6, 4.2, 0, 4.45, 6.6, 0, 0, 0, 4);
+    mk(g, new THREE.BoxGeometry(3.6, 0.6, 0.1), m.glass, 0, 5.05, 4.47);
+    winBand(g, 0.08, 0.35, 3.6, 1.92, 4.2, 6.7); winBand(g, 0.08, 0.35, 3.6, -1.92, 4.2, 6.7);
+    bx(g, m.hull, 6.4, 0.5, 1.8, 0, 5.4, 7.0, 0, 0, 0, 4);
+    mk(g, new THREE.CylinderGeometry(0.12, 0.16, 4, 6), m.metal, 0, 7.6, 7.6);
+    mk(g, uvBox(2.4, 0.3, 0.5, 3), m.dark, 0, 8.9, 7.6); navLight(g, m.light, 0, 9.7, 7.6, 0.2);
+    bx(g, m.hull, 8.2, 4.2, 6.4, 0, 0, 13.2, 0, 0, 0, 6);
+    engineBell(g, m, -2.1, 0, 16.4, 1.45, 2.4, engines); engineBell(g, m, 2.1, 0, 16.4, 1.45, 2.4, engines);
+    engineBell(g, m, 0, 1.6, 16.4, 0.8, 1.8, null);
+    for (const s of [-1, 1]) {
+      bx(g, m.hull, 2.4, 2.4, 8.4, s * 5.3, -0.6, 11.6, 0, 0, 0, 5);
+      engineBell(g, m, s * 5.3, -0.6, 16.0, 1.0, 1.8, engines);
+      bx(g, m.accent, 0.3, 1.0, 12, s * 3.1, -0.4, -1.5, 0, s * 0.1, 0, 5);
+      winBand(g, 0.1, 0.45, 9, s * 3.1, 0.9, 1.6, s * 0.075);
+      barrel(g, m, s * 1.5, -0.8, -15.5, 1.8, 0.11); guns.push({ p: new V3(s * 1.5, -0.8, -16.5), t: 'laser' });
+      mk(g, uvBox(0.9, 0.8, 2.4, 3), m.dark, s * 2.3, -2.6, -8.6);
+      barrel(g, m, s * 2.3, -2.6, -10.6, 2.2, 0.18); guns.push({ p: new V3(s * 2.3, -2.6, -11.8), t: 'canhao' });
+      navLight(g, s < 0 ? m.red : m.green, s * 6.55, -0.6, 9.0, 0.2);
+      mk(g, wing(3.2, 1.3, 3.0, 1.8, 0.2, s < 0), m.hull, s * 4.1, -0.9, 6.6);
+    }
+    barbette(g, m, 0, 1.55, -6.2, 1.05);
+    turrets.push({ p: new V3(0, 1.55, -6.2), n: new V3(0, 1, 0), kind: 'leve', s: 1.3 });
+    barbette(g, m, 0, -3.95, 3.0, 1.05, true);
+    turrets.push({ p: new V3(0, -3.95, 3.0), n: new V3(0, -1, 0), kind: 'leve', s: 1.3 });
+    greebles(g, m, rng, 14, -1.8, 1.8, 3.25, -3, 9.5, 0.4);
+    greebles(g, m, rng, 10, -3.8, 3.8, 2.1, 10.4, 15.8, 0.5);
+    return { g, guns, engines, turrets };
+  },
   leviata(m) {
     const g = new THREE.Group(), guns = [], engines = [], turrets = [];
     mk(g, taperZ(new THREE.BoxGeometry(7.5, 4.6, 34), 0.22, 0.55), m.hull);
@@ -2131,22 +2461,264 @@ const SHIP_BUILD = {
     }
     engine(g, m, 0, 0, 17.9, 1.6, 2.6, engines);
     for (const z of [-6, -0.5]) {
-      const base = mk(g, new THREE.CylinderGeometry(1.2, 1.4, 0.8, 10), m.dark, 0, 3.1, z);
-      const head = new THREE.Group(); head.position.set(0, 3.8, z); g.add(head);
-      mk(head, new THREE.BoxGeometry(1.6, 0.9, 2), m.accent);
-      for (const s of [-1, 1]) mk(head, zCyl(0.12, 0.14, 2.2, 6), m.metal, s * 0.4, 0, -1.6);
-      turrets.push({ head, p: new V3(0, 3.8, z), muzzle: new V3(0, 0, -2.8) });
-      base.userData.turret = true;
+      mk(g, new THREE.CylinderGeometry(1.2, 1.4, 0.8, 10), m.dark, 0, 3.1, z);
+      turrets.push({ p: new V3(0, 3.5, z), n: new V3(0, 1, 0), kind: 'leve', s: 1.15 });
     }
     return { g, guns, engines, turrets };
   },
+  // ===== CAPITAIS =====
+  // Cruzador colonial (152 m): casco escalonado, ponte alta, geradores laterais, hangar ventral de caças
+  cruzador(m) {
+    const g = new THREE.Group(), guns = [], engines = [], turrets = [], subs = [], rng = new RNG(1501), T = 14;
+    mk(g, taperZ(uvBox(18, 10, 30, T), 0.18, 0.42), m.hull, 0, 0, -63);
+    bx(g, m.hull, 24, 13, 34, 0, 0, -31, 0, 0, 0, T); bx(g, m.hull, 30, 15, 36, 0, 0, 4, 0, 0, 0, T); bx(g, m.hull, 34, 16, 22, 0, 0, 33, 0, 0, 0, T);
+    bx(g, m.hull, 40, 22, 24, 0, 0, 56, 0, 0, 0, T);
+    // rampas de blindagem entre os degraus
+    for (const [w, h, z, y] of [[24, 4, -48.6, 4.6], [30, 4.4, -14.6, 5.6], [34, 4.4, 21.4, 6.2], [40, 6, 43.4, 8.2]]) { bx(g, m.accent, w * 0.92, h, 3.2, 0, y, z, -0.55, 0, 0, 6); bx(g, m.accent, w * 0.92, h, 3.2, 0, -y, z, 0.55, 0, 0, 6); }
+    bx(g, m.hull, 16, 6, 40, 0, 10, -4, 0, 0, 0, T); bx(g, m.hull, 12, 6, 26, 0, 16, 14, 0, 0, 0, T);
+    mk(g, taperZ(uvBox(16, 6, 8, 6), 0.7, 0.5), m.hull, 0, 10, -28);
+    bx(g, m.hull, 18, 8, 12, 0, 23, 27, 0, 0, 0, 8);
+    mk(g, new THREE.BoxGeometry(17, 1.8, 0.4), m.glass, 0, 24.6, 20.9);
+    bx(g, m.hull, 33, 1.6, 5, 0, 26.2, 28, 0, 0, 0, 6); bx(g, m.dark, 14, 2, 9, 0, 28, 28.5, 0, 0, 0, 6);
+    for (const s of [-1, 1]) { navLight(g, s < 0 ? m.red : m.green, s * 16.6, 26.2, 26, 0.6); mk(g, new THREE.CylinderGeometry(0.25, 0.35, 7, 6), m.metal, s * 4, 32.5, 30); }
+    mk(g, new THREE.SphereGeometry(3, 14, 6, 0, TAU, 0, 0.8), m.metal, 0, 30.5, 31, -0.6, 0, 0); navLight(g, m.white, 4, 36.2, 30, 0.5); navLight(g, m.red, -4, 36.2, 30, 0.5);
+    // quilha e hangar
+    bx(g, m.dark, 16, 9, 70, 0, -11, 0, 0, 0, 0, T);
+    bx(g, m.hull, 20, 9, 26, 0, -10.5, -43, 0, 0, 0, T); bx(g, m.dark, 12, 4, 14, 0, -5, -53, 0, 0, 0, 6);
+    mk(g, new THREE.BoxGeometry(16, 6.5, 0.6), m.black, 0, -10.5, -56.05);
+    for (const y of [-7.5, -13.5]) mk(g, new THREE.BoxGeometry(15, 0.3, 0.3), m.light, 0, y, -56.4);
+    for (const x of [-7.6, 7.6]) mk(g, new THREE.BoxGeometry(0.3, 6, 0.3), m.light, x, -10.5, -56.4);
+    mk(g, new THREE.PlaneGeometry(15.4, 6), FIELD_MAT, 0, -10.5, -56.6, 0, Math.PI, 0);
+    for (let i = 0; i < 5; i++) mk(g, new THREE.BoxGeometry(0.8, 0.2, 0.8), m.hot, -6 + i * 3, -13.7, -55.5);
+    // patrocinadores laterais dos geradores
+    for (const s of [-1, 1]) {
+      bx(g, m.hull, 10, 5, 18, s * 19, 2, 4, 0, 0, 0, 8); bx(g, m.accent, 10.4, 1.2, 18.4, s * 19, 0.2, 4, 0, 0, 0, 6);
+      mk(g, new THREE.SphereGeometry(4.2, 18, 8, 0, TAU, 0, Math.PI / 2), m.metal, s * 19, 4.5, 4);
+      mk(g, new THREE.TorusGeometry(4.5, 0.35, 6, 24).rotateX(Math.PI / 2), m.cyan, s * 19, 5.0, 4);
+      mk(g, new THREE.CylinderGeometry(0.4, 0.7, 6, 8), m.metal, s * 19, 10, 4);
+      for (const y of [8.4, 9.8, 11.2]) mk(g, new THREE.TorusGeometry(1.1, 0.18, 6, 14).rotateX(Math.PI / 2), m.cyan, s * 19, y, 4);
+      mk(g, new THREE.SphereGeometry(1.4, 12, 8), m.cyan, s * 19, 13.4, 4);
+      subs.push({ id: s < 0 ? 'escB' : 'escE', kind: 'escudo', nome: `Gerador de escudo ${s < 0 ? 'B' : 'E'}`, p: new V3(s * 19, 8, 4), r: 6 });
+      // janelas e faixas
+      winBand(g, 0.3, 1.1, 32, s * 12.05, 2.4, -31, 0, 2); winBand(g, 0.3, 1.1, 34, s * 15.05, 3.2, 4, 0, 2); winBand(g, 0.3, 1.1, 20, s * 17.05, 3.4, 33, 0, 2);
+      winBand(g, 0.3, 0.9, 38, s * 8.05, 11.2, -4); winBand(g, 0.3, 0.9, 24, s * 6.05, 17, 14); winBand(g, 0.3, 1, 10, s * 9.05, 22.5, 27, 0, 2);
+      bx(g, m.accent, 0.4, 2.2, 34, s * 15.1, -4.2, 4, 0, 0, 0, 6); bx(g, m.accent, 0.4, 2.2, 32, s * 12.1, -3.6, -31, 0, 0, 0, 6);
+      bx(g, m.dark, 0.6, 18, 2, s * 20.3, 0, 50, 0, 0, 0, 4); bx(g, m.dark, 0.6, 18, 2, s * 20.3, 0, 60, 0, 0, 0, 4);
+      for (let z = 46; z <= 64; z += 3) bx(g, m.metal, 4, 0.5, 1.6, s * 22.2, 8, z, 0, 0, 0, 3);
+      navLight(g, s < 0 ? m.red : m.green, s * 24.2, 4.4, 12.5, 0.7);
+      pipeRun(g, m, s * 8.6, 7.4, -22, 16, 0.5);
+      mk(g, zCyl(0.9, 1.1, 10, 10), m.metal, s * 2.5, -1.5, -76); mk(g, zCyl(1.5, 1.5, 1.6, 10), m.dark, s * 2.5, -1.5, -81);
+      guns.push({ p: new V3(s * 2.5, -1.5, -82.5), t: 'canhao' });
+    }
+    // chanfros de blindagem nas quinas e luzes de navegação ao longo do casco
+    for (const [w, h, len, z] of [[24, 13, 34, -31], [30, 15, 36, 4], [34, 16, 22, 33]]) for (const sx of [-1, 1]) {
+      bx(g, m.accent, 2.6, 2.6, len + 0.4, sx * w / 2, -h / 2, z, 0, 0, Math.PI / 4, 6); bx(g, m.hull, 2.2, 2.2, len + 0.4, sx * w / 2, h / 2, z, 0, 0, Math.PI / 4, 6);
+      for (let k = -len / 2 + 3; k < len / 2; k += 6) mk(g, new THREE.BoxGeometry(0.5, 0.5, 0.9), m.light, sx * (w / 2 + 1.0), -h / 2 - 1.0, z + k);
+    }
+    for (let k = -46; k < 40; k += 7) mk(g, new THREE.BoxGeometry(0.6, 0.4, 1.2), m.white, 0, -15.8, k);
+    // motores (bombordo = -X)
+    for (const [x, sub] of [[-13, 'motB'], [0, null], [13, 'motE']]) engineBell(g, m, x, 0, 70, 5.2, 6, null, sub);
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) engineBell(g, m, sx * 17.6, sy * 8, 69, 2.3, 4, null);
+    engines.push({ p: new V3(-13, 0, 72.5), r: 6.5, sub: 'motB' }, { p: new V3(0, 0, 72.5), r: 6.5, sub: 'motB|motE' }, { p: new V3(13, 0, 72.5), r: 6.5, sub: 'motE' });
+    subs.push({ id: 'motB', kind: 'motor', nome: 'Motor de bombordo', p: new V3(-13, 0, 66), r: 9 }, { id: 'motE', kind: 'motor', nome: 'Motor de estibordo', p: new V3(13, 0, 66), r: 9 });
+    subs.push({ id: 'ponte', kind: 'ponte', nome: 'Ponte de comando', p: new V3(0, 24, 26), r: 7.5 }, { id: 'hang', kind: 'hangar', nome: 'Hangar de caças', p: new V3(0, -10.5, -52), r: 7 });
+    // torretas pesadas
+    const TP = [[0, 6.5, -38, 1], [0, 13, -17, 1], [-11.5, 7.5, 15, 1], [11.5, 7.5, 15, 1], [0, -15.5, -20, -1], [0, -15.5, 22, -1]];
+    for (const [x, y, z, n] of TP) { barbette(g, m, x, y + n * 0.8, z, 3.2, n < 0); turrets.push({ p: new V3(x, y + n * 1.6, z), n: new V3(0, n, 0), kind: 'pesada', s: 1 }); }
+    // eclusa (estibordo)
+    mk(g, new THREE.CylinderGeometry(2.6, 2.6, 3, 14).rotateZ(Math.PI / 2), m.metal, 18.2, -1, 33);
+    mk(g, new THREE.TorusGeometry(2.3, 0.3, 6, 18).rotateY(Math.PI / 2), m.green, 19.8, -1, 33);
+    mk(g, new THREE.CircleGeometry(1.9, 16).rotateY(Math.PI / 2), m.dark, 19.75, -1, 33);
+    greebles(g, m, rng, 34, -10, 10, 6.5, -46, -16, 1.1); greebles(g, m, rng, 26, -14, 14, 7.5, -12, 20, 1.1);
+    greebles(g, m, rng, 16, -7, 7, 13, -22, 14, 0.9); greebles(g, m, rng, 18, -16, 16, 8, 23, 42, 1); greebles(g, m, rng, 20, -7, 7, -15.5, -34, 34, 1, true);
+    greebles(g, m, rng, 14, -18, 18, 11, 45, 67, 1.2);
+    navLight(g, m.white, 0, 0.5, -78.3, 0.6);
+    const boxes = [[0, 0, -63, 7, 4, 15], [0, 0, -31, 12, 6.5, 17], [0, 0, 4, 15, 7.5, 18], [0, 0, 33, 17, 8, 11], [0, 0, 56, 20, 11, 12], [0, 10, -6, 8, 3, 22], [0, 16, 14, 6, 3, 13], [0, 23, 27, 9, 4, 6],
+      [0, -11, 0, 8, 4.5, 35], [0, -10.5, -43, 10, 4.5, 13], [-19, 2, 4, 5, 3, 9], [19, 2, 4, 5, 3, 9]];
+    return { g, guns, engines, turrets, subs, boxes, airlock: { p: new V3(21, -1, 33), n: new V3(1, 0, 0) }, hangar: { p: new V3(0, -10.5, -62), d: new V3(0, -0.12, -1).normalize() }, beacon: new V3(4, 36.2, 30) };
+  },
+  // Nave-mãe pirata (186 m): cargueiro reaproveitado, proa de aríete, arco de anel, casulo-hangar soldado de lado
+  matriarca(m) {
+    const g = new THREE.Group(), guns = [], engines = [], turrets = [], subs = [], rng = new RNG(6606), T = 14;
+    mk(g, taperZ(uvBox(26, 20, 110, T), 0.55, 0.62), m.hull, 0, 0, -5);
+    mk(g, taperZ(uvBox(30, 15, 26, 8), 0.12, 0.3), m.rust, 0, -2, -73);
+    for (const sx of [-1, 1]) {
+      for (let i = 0; i < 7; i++) { const z = -83 + i * 3.1, t = (-60 - z) / 26, hw = 15 * (1 - 0.88 * t); mk(g, new THREE.ConeGeometry(0.85, 2.6, 4), m.ivory, sx * hw * 0.93, -2 - 7.5 * (1 - 0.7 * t) - 1.1, z, Math.PI, 0, 0); }
+      mk(g, new THREE.SphereGeometry(1.1, 10, 8), m.red, sx * 12.1, 1.5, -66.5); mk(g, uvBox(0.4, 2.2, 14, 4), m.paint, sx * 10.2, -3.6, -70, 0, sx * 0.47, 0);
+    }
+    bx(g, m.paint, 26.4, 0.8, 4, 0, 10.2, -40, 0, 0, 0, 6); bx(g, m.paint, 22.4, 0.8, 4, 0, 9.4, -52, 0, 0, 0, 6);
+    mk(g, new THREE.CylinderGeometry(0.35, 0.5, 22, 6), m.metal, -11, 31, 36); mk(g, new THREE.PlaneGeometry(17, 10.5), FLAG_MAT, -11, 36, 44.8, 0, Math.PI / 2, 0); mk(g, uvBox(0.4, 0.4, 18, 4), m.metal, -11, 41.4, 44.8);
+    for (let z = -44; z <= 40; z += 12) for (const sx of [-1, 1]) mk(g, new THREE.BoxGeometry(0.5, 1.6, 3.2), m.hot, sx * 12.9 * (1 - (50 - z) / 110 * 0.45) + sx * 0.2, -5.5, z);
+    for (const [x, y, s] of [[0, -2, 1.3], [-7, 2, 0.9], [7, 2, 0.9], [-5, -6, 0.8], [5, -6, 0.8]]) mk(g, new THREE.ConeGeometry(1.6 * s, 13 * s, 6).rotateX(-Math.PI / 2), m.metal, x, y, -86 - 4 * s);
+    mk(g, taperZ(uvBox(22, 3, 18, 6), 0.3, 1), m.accent, 0, -9.5, -70, 0.08, 0, 0);
+    // casulo-hangar a estibordo
+    const pod = new THREE.Group(); pod.position.set(24, -4, 2); pod.rotation.set(0, 0.035, -0.03); g.add(pod);
+    bx(pod, m.accent, 22, 16, 62, 0, 0, 0, 0, 0, 0, T); bx(pod, m.dark, 23, 2, 63, 0, 6, 0, 0, 0, 0, 6); bx(pod, m.dark, 23, 2, 63, 0, -6, 0, 0, 0, 0, 6);
+    mk(pod, new THREE.BoxGeometry(17, 10, 0.6), m.black, 0, 0, -31.05);
+    for (const y of [-5.3, 5.3]) mk(pod, new THREE.BoxGeometry(16, 0.35, 0.35), m.light, 0, y, -31.4);
+    mk(pod, new THREE.PlaneGeometry(16, 9.6), FIELD_MAT_G, 0, 0, -31.6, 0, Math.PI, 0);
+    for (let z = -24; z <= 24; z += 8) bx(pod, m.hull, 0.8, 14, 3, 11.2, 0, z, 0, 0, 0, 4);
+    engineBell(pod, m, 0, 0, 34.5, 3.6, 4, null);
+    winBand(pod, 0.3, 1, 40, 11.05, 3.5, 0);
+    // arco de anel recuperado
+    mk(g, new THREE.TorusGeometry(25, 2.6, 8, 40, Math.PI), m.dark, 0, 2, 22);
+    for (let i = 1; i < 6; i++) { const a = i * Math.PI / 6, md = new THREE.Group(); md.position.set(Math.cos(a) * 25, 2 + Math.sin(a) * 25, 22); md.rotation.z = a - Math.PI / 2; g.add(md); bx(md, i % 2 ? m.rust : m.accent, 7, 5, 8, 0, 0, 0, 0, 0, 0, 6); winBand(md, 6.4, 0.8, 0.3, 0, 0.6, 4.1); }
+    winBand(g, 0.3, 1, 7, 0, 29.1, 22, Math.PI / 2);
+    // ponte torta
+    bx(g, m.hull, 14, 10, 14, -6, 15, 30, 0, 0.05, 0.06, 8); mk(g, new THREE.BoxGeometry(13, 1.6, 0.4), m.glass, -6.3, 17, 22.9, 0, 0.05, 0.06);
+    bx(g, m.dark, 18, 1.4, 5, -6, 20.6, 31, 0, 0.05, 0.06, 6);
+    for (const [x, h] of [[-10, 14], [-3, 9]]) { mk(g, new THREE.CylinderGeometry(0.3, 0.45, h, 6), m.metal, x, 20 + h / 2, 33); navLight(g, m.green, x, 20 + h, 33, 0.55); }
+    mk(g, new THREE.SphereGeometry(3.4, 14, 6, 0, TAU, 0, 0.9), m.metal, -12, 23, 25, -0.7, 0.4, 0);
+    // motores desencontrados
+    bx(g, m.hull, 30, 22, 14, 0, 0, 55, 0, 0, 0, 8);
+    engineBell(g, m, 0, 0, 66, 7, 7, null, 'motB|motE'); engineBell(g, m, -11, -6.5, 65, 4.2, 5, null, 'motB'); engineBell(g, m, 11, 6.5, 65, 4.2, 5, null, 'motE');
+    engines.push({ p: new V3(0, 0, 69), r: 8.5, sub: 'motB|motE' }, { p: new V3(-11, -6.5, 67), r: 5.2, sub: 'motB' }, { p: new V3(11, 6.5, 67), r: 5.2, sub: 'motE' }, { p: new V3(24, -4, 38), r: 4.4, sub: 'motE' });
+    subs.push({ id: 'motB', kind: 'motor', nome: 'Motor de bombordo', p: new V3(-10, -4, 58), r: 9 }, { id: 'motE', kind: 'motor', nome: 'Motor de estibordo', p: new V3(10, 4, 58), r: 9 });
+    // geradores: bobinas expostas
+    for (const [id, x, z] of [['escB', -7, -24], ['escE', 7, 8]]) {
+      mk(g, new THREE.CylinderGeometry(1, 2.4, 3, 10), m.dark, x, 10, z); mk(g, new THREE.CylinderGeometry(0.5, 0.5, 9, 8), m.metal, x, 14.5, z);
+      for (let k = 0; k < 4; k++) mk(g, new THREE.TorusGeometry(2.2 - k * 0.35, 0.28, 6, 14).rotateX(Math.PI / 2), m.light, x, 12.5 + k * 1.8, z);
+      mk(g, new THREE.SphereGeometry(1.2, 10, 8), m.glow, x, 19.6, z);
+      subs.push({ id, kind: 'escudo', nome: `Gerador de escudo ${id === 'escB' ? 'B' : 'E'}`, p: new V3(x, 14, z), r: 5.5 });
+    }
+    subs.push({ id: 'ponte', kind: 'ponte', nome: 'Ponte (casa do capitão)', p: new V3(-6, 16, 30), r: 7.5 }, { id: 'hang', kind: 'hangar', nome: 'Casulo-hangar', p: new V3(24, -4, -24), r: 8 });
+    const TP = [[0, 10, -42, 1], [-10, 10, -4, 1], [24, 4.4, -12, 1], [0, -10, -24, -1], [24, -12.4, 14, -1]];
+    for (const [x, y, z, n] of TP) { barbette(g, m, x, y + n * 0.8, z, 3.1, n < 0); turrets.push({ p: new V3(x, y + n * 1.6, z), n: new V3(0, n, 0), kind: 'pesada', s: 1 }); }
+    // remendos soldados, canos e sucata
+    const pm = [m.dark, m.accent, m.rust, m.metal, m.rust, m.paint];
+    for (let i = 0; i < 46; i++) {
+      const z = rng.r(-55, 45), side = rng.c(0.5) ? 1 : -1, top = rng.c(0.55), w = rng.r(4, 11), d = rng.r(4, 14);
+      if (top) bx(g, pm[rng.i(0, 5)], w, rng.r(0.4, 1.2), d, rng.r(-10, 10), 9.6 * (1 - (45 - z) / 110 * 0.38) + 0.3, z, rng.r(-0.06, 0.06), rng.r(-0.2, 0.2), rng.r(-0.05, 0.05), 5);
+      else bx(g, pm[rng.i(0, 5)], rng.r(0.4, 1.2), rng.r(3, 8), d, side * 12.8 * (1 - (45 - z) / 110 * 0.45) + side * 0.3, rng.r(-6, 6), z, 0, rng.r(-0.1, 0.1), rng.r(-0.1, 0.1), 5);
+    }
+    for (const s of [-1, 1]) { pipeRun(g, m, s * 9, 9.4, -40, 40, 0.8); winBand(g, 0.3, 1, 70, s * 10.5, 2.5, 0, s * 0.053, 2); }
+    for (let i = 0; i < 6; i++) navLight(g, m.green, rng.r(-12, 12), rng.r(-9, 10), rng.r(-50, 50), 0.5);
+    navLight(g, m.red, -13.5, 0, -40, 0.7); navLight(g, m.green, 35.4, -4, -20, 0.7);
+    greebles(g, m, rng, 26, -10, 10, 9.8, -30, 45, 1.2); greebles(g, m, rng, 16, -9, 9, -9.4, -40, 40, 1.1, true);
+    // eclusa (bombordo)
+    mk(g, new THREE.CylinderGeometry(2.6, 2.6, 3, 14).rotateZ(Math.PI / 2), m.metal, -12.6, -4, -26);
+    mk(g, new THREE.TorusGeometry(2.3, 0.3, 6, 18).rotateY(Math.PI / 2), m.green, -14.2, -4, -26);
+    mk(g, new THREE.CircleGeometry(1.9, 16).rotateY(-Math.PI / 2), m.dark, -14.15, -4, -26);
+    for (const s of [-1, 1]) { mk(g, zCyl(1, 1.2, 12, 10), m.metal, s * 4, 4, -82); guns.push({ p: new V3(s * 4, 4, -89), t: 'canhao' }); }
+    const boxes = [[0, 0, -5, 12, 9, 55], [0, -2, -73, 9, 5, 13], [24, -4, 2, 11, 8, 31], [0, 0, 55, 15, 11, 7], [-6, 15, 30, 7, 5, 7], [-23, 12, 22, 4, 12, 5], [23, 12, 22, 4, 12, 5], [0, 26, 22, 12, 4, 5]];
+    return { g, guns, engines, turrets, subs, boxes, airlock: { p: new V3(-15.8, -4, -26), n: new V3(-1, 0, 0) }, hangar: { p: new V3(24, -4, -36), d: new V3(0.04, 0, -1).normalize() }, beacon: new V3(-10, 34, 33) };
+  },
+  // Colosso minerador (270 m): broca giratória, treliça de carga, refinarias e bloco habitacional
+  colosso(m) {
+    const g = new THREE.Group(), guns = [], engines = [], turrets = [], subs = [], rng = new RNG(7707), T = 16;
+    mk(g, zCyl(24, 24, 34, 24), m.hull, 0, 0, -90); mk(g, new THREE.TorusGeometry(24.4, 2.2, 8, 32), m.accent, 0, 0, -107); mk(g, new THREE.TorusGeometry(24.4, 1.6, 8, 32), m.accent, 0, 0, -74);
+    for (let i = 0; i < 12; i++) { const a = i * TAU / 12; bx(g, i % 2 ? m.dark : m.hull, 5, 3, 30, Math.cos(a) * 24.5, Math.sin(a) * 24.5, -90, 0, 0, a + Math.PI / 2, 6); mk(g, new THREE.BoxGeometry(1.4, 1.4, 2), m.hot, Math.cos(a + 0.26) * 21, Math.sin(a + 0.26) * 21, -108.4); }
+    const drill = new THREE.Group(); drill.position.set(0, 0, -108); drill.userData.keep = true; drill.userData.spin = 0.7; g.add(drill);
+    mk(drill, new THREE.ConeGeometry(20, 38, 20).rotateX(-Math.PI / 2), m.metal, 0, 0, -19);
+    for (let i = 0; i < 5; i++) { const r = 18 - i * 3.6; mk(drill, new THREE.TorusGeometry(r, 1.1, 6, 20), m.dark, 0, 0, -3 - i * 7, 0, 0, i * 0.5); }
+    for (let i = 0; i < 5; i++) { const r = 18 - i * 3.6, n = 10 - i; for (let k = 0; k < n; k++) { const a = k * TAU / n + i * 0.3; mk(drill, new THREE.BoxGeometry(1.4, 1.4, 2.2), k % 2 ? m.accent : m.metal, Math.cos(a) * (r + 0.9), Math.sin(a) * (r + 0.9), -3 - i * 7, 0, 0, a); } }
+    bakeShip(drill);
+    bx(g, m.hull, 22, 18, 20, 0, 0, -63, 0, 0, 0, 8);
+    // treliça e contêineres
+    bx(g, m.dark, 12, 12, 124, 0, 0, 8, 0, 0, 0, T);
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) mk(g, uvBox(1.6, 1.6, 124, 6), m.metal, sx * 15, sy * 10, 8);
+    for (let z = -50; z <= 68; z += 11.8) { for (const sx of [-1, 1]) mk(g, uvBox(1.2, 21, 1.2, 4), m.metal, sx * 15, 0, z); for (const sy of [-1, 1]) mk(g, uvBox(31, 1.2, 1.2, 4), m.metal, 0, sy * 10, z); mk(g, uvBox(1, 24, 1, 4), m.metal, 15, 0, z + 5.9, 0, 0, 0.5); mk(g, uvBox(1, 24, 1, 4), m.metal, -15, 0, z + 5.9, 0, 0, -0.5); }
+    let ci = 0;
+    for (const z of [-42, -25, -8, 9, 26, 43, 60]) for (const sx of [-1, 1]) for (const y of [-6.2, 6.2]) {
+      if (rng.c(0.13)) continue;
+      const cm = CONT_MATS[(ci++ * 7 + (y > 0 ? 2 : 0)) % CONT_MATS.length];
+      bx(g, cm, 13, 11, 15.6, sx * 23.5, y, z, 0, 0, 0, 6); mk(g, new THREE.BoxGeometry(13.3, 0.6, 0.6), m.dark, sx * 23.5, y + 5.6, z - 7.8);
+    }
+    for (const z of [-34, -0.5, 34.5]) if (rng.c(0.85)) bx(g, CONT_MATS[(ci++) % CONT_MATS.length], 11, 9, 15.6, 0, 15.6, z, 0, 0, 0, 6);
+    // refinarias
+    for (const [x, z] of [[-8, 52], [8, 58]]) { mk(g, new THREE.CylinderGeometry(5, 5.6, 22, 16), m.hull, x, 18, z); mk(g, new THREE.TorusGeometry(5.2, 0.6, 6, 16).rotateX(Math.PI / 2), m.hot, x, 29.2, z); mk(g, new THREE.CylinderGeometry(3, 4.4, 2, 14), m.dark, x, 29.6, z); for (const y of [12, 20]) mk(g, new THREE.TorusGeometry(5.7, 0.5, 6, 18).rotateX(Math.PI / 2), m.accent, x, y, z); }
+    // bloco habitacional, ponte e radiadores
+    bx(g, m.hull, 44, 30, 34, 0, 0, 88, 0, 0, 0, T); bx(g, m.accent, 44.6, 3, 34.6, 0, -9, 88, 0, 0, 0, 6);
+    bx(g, m.hull, 22, 8, 14, 0, 19, 92, 0, 0, 0, 8); mk(g, new THREE.BoxGeometry(21, 1.8, 0.4), m.glass, 0, 20.5, 84.9); bx(g, m.dark, 26, 1.4, 6, 0, 23.6, 93, 0, 0, 0, 6);
+    for (const s of [-1, 1]) {
+      for (const y of [-3, 3, 9]) winBand(g, 0.3, 1.2, 30, s * 22.05, y, 88, 0, 2);
+      winBand(g, 0.3, 1, 12, s * 11.05, 19.5, 92, 0, 2);
+      for (const y of [-6, 4, 14]) { bx(g, m.dark, 18, 0.7, 24, s * 31, y, 90, 0, 0, s * 0.05, 6); mk(g, new THREE.BoxGeometry(0.4, 0.5, 24), m.hot, s * 40.1, y, 90); }
+      navLight(g, s < 0 ? m.red : m.green, s * 40.3, 14.6, 78, 0.9); navLight(g, s < 0 ? m.red : m.green, s * 26, 0, -90, 0.9);
+      mk(g, new THREE.CylinderGeometry(0.4, 0.6, 12, 6), m.metal, s * 6, 29, 96); navLight(g, m.white, s * 6, 35.2, 96, 0.6);
+      pipeRun(g, m, s * 7.4, 7.8, -52, 66, 0.9);
+    }
+    bx(g, m.hull, 50, 34, 16, 0, 0, 113, 0, 0, 0, 10);
+    for (const x of [-17, 0, 17]) for (const y of [-8.5, 8.5]) engineBell(g, m, x, y, 128, 6, 8, null);
+    engines.push({ p: new V3(-17, 0, 130), r: 12, sub: 'motB' }, { p: new V3(0, 0, 130), r: 12, sub: 'motB|motE' }, { p: new V3(17, 0, 130), r: 12, sub: 'motE' });
+    subs.push({ id: 'motB', kind: 'motor', nome: 'Motores de bombordo', p: new V3(-17, 0, 118), r: 12 }, { id: 'motE', kind: 'motor', nome: 'Motores de estibordo', p: new V3(17, 0, 118), r: 12 });
+    for (const [id, x] of [['escB', -14], ['escE', 14]]) {
+      mk(g, new THREE.SphereGeometry(5, 18, 8, 0, TAU, 0, Math.PI / 2), m.metal, x, 15, 76); mk(g, new THREE.TorusGeometry(5.4, 0.45, 6, 24).rotateX(Math.PI / 2), m.cyan, x, 15.5, 76);
+      mk(g, new THREE.CylinderGeometry(0.5, 0.8, 6, 8), m.metal, x, 20, 76); mk(g, new THREE.SphereGeometry(1.6, 12, 8), m.cyan, x, 23.6, 76);
+      subs.push({ id, kind: 'escudo', nome: `Gerador de escudo ${id === 'escB' ? 'B' : 'E'}`, p: new V3(x, 18, 76), r: 6.5 });
+    }
+    subs.push({ id: 'ponte', kind: 'ponte', nome: 'Ponte de comando', p: new V3(0, 19, 91), r: 8 });
+    const TP = [[0, 9, -63, 1], [0, -9, -63, -1], [0, 15, 101, 1], [0, -15, 95, -1]];
+    for (const [x, y, z, n] of TP) { barbette(g, m, x, y + n * 0.8, z, 3.3, n < 0); turrets.push({ p: new V3(x, y + n * 1.6, z), n: new V3(0, n, 0), kind: 'pesada', s: 1.1 }); }
+    mk(g, new THREE.CylinderGeometry(2.8, 2.8, 3, 14).rotateZ(Math.PI / 2), m.metal, 23.4, -2, 79);
+    mk(g, new THREE.TorusGeometry(2.5, 0.32, 6, 18).rotateY(Math.PI / 2), m.green, 25, -2, 79);
+    mk(g, new THREE.CircleGeometry(2.1, 16).rotateY(Math.PI / 2), m.dark, 24.95, -2, 79);
+    greebles(g, m, rng, 30, -18, 18, 15, 72, 104, 1.3); greebles(g, m, rng, 16, -9, 9, 9, -72, -54, 1.1);
+    for (const s of [-1, 1]) { mk(g, zCyl(1.1, 1.3, 9, 10), m.metal, s * 6, -5, -77); guns.push({ p: new V3(s * 30, 0, -92), t: 'canhao' }); }
+    const boxes = [[0, 0, -90, 24, 24, 17], [0, 0, -125, 13, 13, 16], [0, 0, -63, 11, 9, 10], [0, 0, 8, 16, 11, 62], [-24, 0, 9, 7, 12, 52], [24, 0, 9, 7, 12, 52], [0, 15, 0, 6, 5, 43], [0, 0, 88, 22, 15, 17], [0, 19, 92, 11, 4, 7], [0, 0, 113, 25, 17, 8], [-8, 18, 52, 5, 11, 5], [8, 18, 58, 5, 11, 5]];
+    return { g, guns, engines, turrets, subs, boxes, airlock: { p: new V3(27, -2, 79), n: new V3(1, 0, 0) }, vents: [new V3(-8, 30, 52), new V3(8, 30, 58)], beacon: new V3(6, 35.2, 96) };
+  },
+  // Relíquia alienígena (40 m): casco orgânico, lâminas em crescente, anel flutuante giratório
+  reliquia(m, pal) {
+    const R = relicMats(pal === 'abandonada' || pal === 'destroco'), g = new THREE.Group(), guns = [], engines = [];
+    const prof = [[0, -20], [2.2, -18], [4, -13.5], [5, -6], [4.7, 1.5], [3.6, 8], [2.2, 13.5], [1.1, 17.5], [0, 19.5]].map(([r, y]) => new THREE.Vector2(r, y));
+    const body = new THREE.LatheGeometry(prof, 28).rotateX(-Math.PI / 2).scale(1.35, 0.62, 1); mk(g, scaleUV(body, 2), R.hull);
+    const dors = new THREE.LatheGeometry(prof.map(v => new THREE.Vector2(v.x * 0.45, v.y * 0.7)), 18).rotateX(-Math.PI / 2).scale(1, 1.1, 1); mk(g, scaleUV(dors, 2), R.shell, 0, 2.1, 2);
+    // lâmina em arco: o meio do arco aponta para a frente (back=false) ou para trás
+    const blade = (R0, tube, arc, back, y, z, sy) => mk(g, scaleUV(new THREE.TorusGeometry(R0, tube, 8, 56, arc).rotateX(Math.PI / 2).rotateY(arc / 2 + (back ? -1 : 1) * Math.PI / 2).scale(1, sy, 1), 3), R.shell, 0, y, z);
+    blade(14.5, 1.5, 3.5, false, 0, 2, 0.32);
+    blade(9.5, 1.0, 2.8, true, -1.8, 6, 0.35);
+    for (let i = 0; i < 7; i++) mk(g, new THREE.SphereGeometry(0.55, 10, 8), R.glow, 0, 2.95 + Math.sin(i * 0.5) * 0.2, -8 + i * 2.8);
+    for (const s of [-1, 1]) {
+      mk(g, new THREE.SphereGeometry(0.9, 12, 10), R.glow, s * 14.3, 0, 4.2, 0, 0, 0, 1, 0.6, 1.6);
+      mk(g, new THREE.SphereGeometry(0.7, 10, 8), R.core, s * 4.8, 0, -2, 0, 0, 0, 1, 0.6, 1.8);
+      mk(g, new THREE.SphereGeometry(0.5, 10, 8), R.glow, s * 2.6, -0.4, -15.5); guns.push({ p: new V3(s * 2.6, -0.4, -16.8), t: 'plasma' });
+      engines.push({ p: new V3(s * 14.3, 0, 6.2), r: 1.1 });
+      mk(g, new THREE.TorusGeometry(2.4, 0.18, 6, 24, Math.PI).rotateY(Math.PI / 2), R.glow, s * 6.1, 0, 4);
+    }
+    mk(g, new THREE.TorusGeometry(1.5, 0.35, 8, 24), R.glow, 0, 0, 19.0, 0, 0, 0, 1.3, 0.6, 1); mk(g, new THREE.CircleGeometry(1.3, 20), R.core, 0, 0, 19.1, 0, 0, 0, 1.3, 0.6, 1); engines.push({ p: new V3(0, 0, 20.0), r: 2.0 });
+    mk(g, new THREE.SphereGeometry(1.3, 14, 10), R.core, 0, 0.9, -12.5, 0, 0, 0, 1, 0.55, 1.8);
+    const ring = new THREE.Group(); ring.position.set(0, 0, 11); ring.userData.keep = true; ring.userData.spin = 0.55; g.add(ring);
+    mk(ring, new THREE.TorusGeometry(7.4, 0.42, 8, 64), R.shell); mk(ring, new THREE.TorusGeometry(7.4, 0.16, 6, 64), R.glow, 0, 0, 0.42);
+    for (let i = 0; i < 6; i++) { const a = i * TAU / 6; mk(ring, new THREE.OctahedronGeometry(0.9), R.core, Math.cos(a) * 7.4, Math.sin(a) * 7.4, 0, 0, 0, a, 1, 1.6, 0.6); }
+    bakeShip(ring);
+    return { g, guns, engines, turrets: [] };
+  },
 };
-function buildShip(type, pal, bake = true) {
-  const m = shipMats(pal); const b = SHIP_BUILD[type](m);
-  if (bake) { bakeByMaterial(b.g); for (const t of b.turrets) bakeByMaterial(t.head); }
-  return b;
-}
 
+// navios capitais: completa subsistemas (torretas viram subsistemas) e caixas de colisão
+const SUB_ORDER = { escudo: 0, motor: 1, torreta: 2, ponte: 3, hangar: 4 };
+function finishCapital(type, b) {
+  const d = SHIP_TYPES[type]; let ti = 0;
+  b.turrets.forEach((t, i) => { const sid = 't' + i; t.sub = sid; b.subs.push({ id: sid, kind: 'torreta', nome: `Torreta ${++ti}`, p: t.p.clone().addScaledVector(t.n, 1.4), r: 3.6, ti: i }); });
+  b.subs.sort((a, c) => SUB_ORDER[a.kind] - SUB_ORDER[c.kind]);
+  for (const s of b.subs) s.hp = (d.subHp && d.subHp[s.kind]) || 600;
+  const ext = new V3(); for (const x of b.boxes) ext.set(Math.max(ext.x, Math.abs(x[0]) + x[3]), Math.max(ext.y, Math.abs(x[1]) + x[4]), Math.max(ext.z, Math.abs(x[2]) + x[5]));
+  b.ext = ext;
+}
+const _shipCache = {};
+function buildShip(type, pal, bake = true) {
+  if (!SHIP_BUILD[type]) type = 'corsario';
+  const key = type + '|' + pal;
+  if (bake && _shipCache[key]) { const c = _shipCache[key]; return Object.assign({}, c, { g: c.g.clone() }); }
+  const m = shipMats(pal); const b = SHIP_BUILD[type](m, pal);
+  b.turrets = b.turrets || [];
+  if (SHIP_TYPES[type].capital) finishCapital(type, b);
+  if (!bake) { // sem animação (destroços, galerias): torretas viram malhas fixas
+    const q = new Q4(), q2 = new Q4(), M = new THREE.Matrix4(), M2 = new THREE.Matrix4(), sc = new V3();
+    for (const t of b.turrets) {
+      const tg = turretGeos(pal, t.kind), k = TURRET_KIND[t.kind], s = t.s || 1;
+      q.setFromUnitVectors(AX_Y, t.n); const f = new V3(0, 0, -1).applyQuaternion(q2.copy(q).invert()); q.multiply(q2.setFromAxisAngle(AX_Y, Math.atan2(-f.x, -f.z)));
+      M.compose(t.p, q, sc.set(s, s, s)); M2.multiplyMatrices(M, new THREE.Matrix4().makeRotationX(0.1).setPosition(0, k.gy, k.gz));
+      const hm = new THREE.Mesh(tg.head, VCM.lit), gm = new THREE.Mesh(tg.gun, VCM.lit);
+      M.decompose(hm.position, hm.quaternion, hm.scale); M2.decompose(gm.position, gm.quaternion, gm.scale); b.g.add(hm, gm);
+    }
+    return b;
+  }
+  bakeShip(b.g);
+  _shipCache[key] = b;
+  return Object.assign({}, b, { g: b.g.clone() });
+}
 
 // =====================================================================
 //  VIDA: espécies, flora e fauna alienígenas (construção das malhas)
@@ -2396,16 +2968,35 @@ function hostile(a, b) {
 }
 
 // =====================================================================
-//  NAVE — física com inércia, armas, dano (jogador e IA)
+//  NAVE — física com inércia, armas, dano (jogador e IA); capitais com subsistemas
 // =====================================================================
 const LASER_COL = { jogador: 0xff5a2a, patrulha: 0x4ab0ff, cacador: 0xffd23a, pirata: 0x7aff4a, mercante: 0xffffff };
 const CANNON_COL = { jogador: 0xffa040, patrulha: 0x9ad8ff, cacador: 0xffaa20, pirata: 0xc0ff60, mercante: 0xffe0a0 };
+const _tq1 = new Q4(), _tq2 = new Q4(), _tq3 = new Q4(), _tm1 = new THREE.Matrix4(), _tm2 = new THREE.Matrix4(), _tm3 = new THREE.Matrix4();
+const _tv1 = new V3(), _tv2 = new V3(), _tv3 = new V3(), _tv4 = new V3(), _tsc = new V3(), ZERO3 = new V3();
+const _cv1 = new V3(), _cv2 = new V3(), _cv3 = new V3(), _ccol = new THREE.Color();
+// contrato com Combate: G.playerSignature (0..1) encolhe o alcance em que a IA detecta/persegue o jogador; ship.jammedT cega a nave
+const playerSig = () => clamp(G.playerSignature == null ? 1 : G.playerSignature, 0.05, 1);
+const jammedVs = (s, t) => s.jammedT > 0 && t && t.isPlayer;
+const wrapA = a => { while (a > Math.PI) a -= TAU; while (a < -Math.PI) a += TAU; return a; };
+// segmento x caixa alinhada (espaço local): retorna t de entrada ∈ [0,1] ou -1
+function segBox(a, b, x) {
+  let t0 = 0, t1 = 1;
+  for (let i = 0; i < 3; i++) {
+    const o = i === 0 ? a.x : i === 1 ? a.y : a.z, d = (i === 0 ? b.x : i === 1 ? b.y : b.z) - o, c = x[i], h = x[i + 3];
+    if (Math.abs(d) < 1e-9) { if (o < c - h || o > c + h) return -1; continue; }
+    let ta = (c - h - o) / d, tb = (c + h - o) / d; if (ta > tb) { const q = ta; ta = tb; tb = q; }
+    if (ta > t0) t0 = ta; if (tb < t1) t1 = tb; if (t0 > t1) return -1;
+  }
+  return t0;
+}
 class Ship {
   constructor(type, faction, o = {}) {
+    if (!SHIP_TYPES[type]) type = 'corsario';
     this.type = type; this.def = SHIP_TYPES[type]; this.faction = faction; this.isPlayer = !!o.player; this.pal = o.pal || faction;
     const b = buildShip(type, this.pal);
     this.root = new THREE.Group(); this.visual = b.g; this.root.add(b.g);
-    this.guns = b.guns; this.engines = b.engines; this.turrets = b.turrets;
+    this.guns = b.guns; this.engines = b.engines;
     this.bottom = -new THREE.Box3().setFromObject(b.g).min.y;
     this.radius = this.def.radius; this.pos = this.root.position; this.quat = this.root.quaternion;
     this.vel = new V3(); this.angVel = new V3(); this.throttle = 0;
@@ -2416,65 +3007,238 @@ class Ship {
     this.missiles = o.missiles != null ? o.missiles : this.st.missiles;
     this.dmgMul = this.st.dmg * (o.dmgMul || 1); this.rateMul = o.rateMul || 1;
     this.ctrl = { pitch: 0, yaw: 0, roll: 0, sx: 0, sy: 0, thrust: 0, boost: false, fire1: false, fire2: false };
-    this.cool = this.guns.map(() => rand(0, 0.3)); this.mCool = 0; this.tCool = this.turrets.map(() => rand(0, 0.3));
-    this.alive = true; this.disabled = false; this.disT = 0; this.lastHit = -99; this.target = null; this.ai = null; this.hitBy = null;
+    this.cool = this.guns.map(() => rand(0, 0.3)); this.mCool = 0;
+    this.alive = true; this.disabled = false; this.disT = 0; this.lastHit = -99; this.target = null; this.targetSub = null; this.ai = null; this.hitBy = null;
     this.assist = true; this.boosting = false; this.name = o.name || this.def.nome; this.aimPoint = null; this.aimPt = new V3();
-    this.laserColor = LASER_COL[faction] || 0xff5a2a; this.cannonColor = CANNON_COL[faction] || 0xffa040;
-    this.engCol = new THREE.Color(PALETTES[this.pal].engine);
-    this.shieldM = shieldMesh(0x6fc8ff); this.shieldM.scale.setScalar(this.radius * 1.35); this.root.add(this.shieldM); this.shieldA = 0;
+    this.laserColor = this.def.alien ? 0x5affe0 : (LASER_COL[faction] || 0xff5a2a); this.cannonColor = this.def.alien ? 0xc08aff : (CANNON_COL[faction] || 0xffa040);
+    this.engCol = new THREE.Color(this.def.alien ? 0x5affe0 : (PALETTES[this.pal] || PALETTES.pirata).engine);
+    this.shieldM = shieldMesh(this.def.alien ? 0x8affe8 : 0x6fc8ff); this.shieldM.scale.setScalar(this.radius * 1.35); this.root.add(this.shieldM); this.shieldA = 0;
     this.glows = this.engines.map(e => { const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: this.engCol, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true })); s.position.copy(e.p); this.visual.add(s); return s; });
     this.bank = 0; this.crimeDone = false; this.smokeT = 0; this.canDisable = !this.isPlayer;
+    this.spins = []; b.g.traverse(c => { if (c.userData.spin) this.spins.push(c); });
+    this.engMul = 1; this.jammedT = 0; this.lockT = 0; this.locking = false; this.lockNeed = 0;
+    this.initTurrets(b.turrets);
+    if (this.def.capital) this.initCapital(b, k);
+    else if (this.def.grande && !this.isPlayer) this.initGrande();
+  }
+  // naves grandes (cargueiros, canhoneiras, corvetas, fragatas): um bloco de motores mirável; derrubá-lo desativa a nave sem destruí-la
+  initGrande() {
+    const c = new V3(); for (const e of this.engines) c.add(e.p); c.divideScalar(Math.max(1, this.engines.length)); c.z -= this.radius * 0.12;
+    const hp = this.maxHull * 0.32;
+    this.subs = [{ id: 'mot', kind: 'motor', nome: 'Bloco de motores', lp: c, r: Math.max(2.2, this.radius * 0.36), maxHp: hp, hp, alive: true, pos: new V3(), vel: this.vel, ship: this, down: 0, isSub: true }];
+    this.vents = []; this.grande = true; this.updateSubs(0);
+  }
+  // ---------- torretas instanciadas: 2 draw calls por tipo, qualquer número de torretas ----------
+  initTurrets(defs) {
+    this.turrets = []; this.tIM = {};
+    if (!defs || !defs.length) return;
+    defs.forEach((d, i) => {
+      const q = new Q4().setFromUnitVectors(AX_Y, d.n), f = _tv1.set(0, 0, -1).applyQuaternion(_tq1.copy(q).invert());
+      const yaw0 = Math.atan2(-f.x, -f.z);
+      this.turrets.push({ d, k: TURRET_KIND[d.kind], q, yaw0, yaw: yaw0, pitch: 0.06, cool: rand(0, 1), alive: true, i, slot: 0, sub: null, vis: true });
+    });
+    for (const kind of new Set(defs.map(d => d.kind))) {
+      const list = this.turrets.filter(t => t.d.kind === kind), tg = turretGeos(this.pal, kind);
+      const head = new THREE.InstancedMesh(tg.head, VCM.lit, list.length), gun = new THREE.InstancedMesh(tg.gun, VCM.lit, list.length);
+      const im = this.tIM[kind] = { head, gun };
+      list.forEach((t, j) => { t.slot = j; t.im = im; head.setColorAt(j, _ccol.setRGB(1, 1, 1)); gun.setColorAt(j, _ccol); });
+      this.visual.add(head, gun);
+    }
+    for (const t of this.turrets) this.turretMatrix(t);
+    for (const k in this.tIM) { const m = this.tIM[k]; for (const im of [m.head, m.gun]) { im.instanceMatrix.needsUpdate = true; im.computeBoundingSphere(); im.boundingSphere.radius += 6; } }
+  }
+  turretMatrix(t) {
+    const d = t.d, s = d.s || 1, im = t.im, pitch = t.alive ? t.pitch : -0.32;
+    _tq2.setFromAxisAngle(AX_Y, t.yaw); _tq3.copy(t.q).multiply(_tq2);
+    _tm1.compose(d.p, _tq3, _tsc.set(s, s, s));
+    _tm2.makeRotationX(pitch).setPosition(0, t.k.gy, t.k.gz);
+    _tm3.multiplyMatrices(_tm1, _tm2);
+    im.head.setMatrixAt(t.slot, _tm1); im.gun.setMatrixAt(t.slot, _tm3);
+  }
+  turretDead(t) {
+    t.alive = false; this.turretMatrix(t);
+    _ccol.setRGB(0.22, 0.2, 0.2); t.im.head.setColorAt(t.slot, _ccol); t.im.gun.setColorAt(t.slot, _ccol);
+    t.im.head.instanceColor.needsUpdate = t.im.gun.instanceColor.needsUpdate = true; t.im.head.instanceMatrix.needsUpdate = t.im.gun.instanceMatrix.needsUpdate = true;
+  }
+  turretRevive(t) {
+    t.alive = true; _ccol.setRGB(1, 1, 1); t.im.head.setColorAt(t.slot, _ccol); t.im.gun.setColorAt(t.slot, _ccol);
+    t.im.head.instanceColor.needsUpdate = t.im.gun.instanceColor.needsUpdate = true;
+  }
+  updateTurrets(dt, mode) {
+    if (!this.turrets.length) return;
+    const vis = this.pos.distanceToSquared(camera.position) < 3200 * 3200;
+    const tg = this.disabled || this.boardable ? null : mode.turretTarget(this);
+    _tq1.copy(this.quat).invert(); let moved = false;
+    for (const t of this.turrets) {
+      t.cool -= dt; if (!t.alive) continue;
+      let wy = t.yaw0, wp = 0.06, aim = false, dist = 0;
+      const K = t.k, s = t.d.s || 1;
+      if (tg) {
+        _tv1.copy(t.d.p).applyQuaternion(this.quat).add(this.pos);
+        dist = tg.pos.distanceTo(_tv1);
+        if (dist < K.range * (this.capital ? 1 : 1)) {
+          const tt = dist / PT[K.pt].speed;
+          _tv2.copy(tg.pos).addScaledVector(_tv3.subVectors(tg.vel || ZERO3, this.vel), tt).sub(_tv1).normalize();
+          _tv3.copy(_tv2).applyQuaternion(_tq1).applyQuaternion(_tq2.copy(t.q).invert());
+          if (_tv3.y > -0.12) { wy = Math.atan2(-_tv3.x, -_tv3.z); wp = clamp(Math.atan2(_tv3.y, Math.hypot(_tv3.x, _tv3.z)), -0.08, 1.35); aim = true; }
+        }
+      }
+      const dy = wrapA(wy - t.yaw), step = K.turn * dt;
+      if (Math.abs(dy) > 1e-3 || Math.abs(wp - t.pitch) > 1e-3) { t.yaw = wrapA(t.yaw + clamp(dy, -step, step)); t.pitch += clamp(wp - t.pitch, -step, step); moved = true; if (vis) this.turretMatrix(t); }
+      if (aim && Math.abs(dy) < 0.09 && Math.abs(wp - t.pitch) < 0.09 && t.cool <= 0) {
+        t.cool = K.rate * (this.isPlayer ? 1 : 1.35) * rand(0.9, 1.15);
+        const cp = Math.cos(t.pitch);
+        _tv2.set(-Math.sin(t.yaw) * cp, Math.sin(t.pitch), -Math.cos(t.yaw) * cp).applyQuaternion(t.q).applyQuaternion(this.quat);
+        const sp = this.isPlayer ? 0.008 : 0.024; _tv2.x += rand(-sp, sp); _tv2.y += rand(-sp, sp); _tv2.z += rand(-sp, sp); _tv2.normalize();
+        _tv4.copy(t.d.n).applyQuaternion(this.quat);
+        _tv1.copy(t.d.p).applyQuaternion(this.quat).add(this.pos).addScaledVector(_tv4, K.gy * s).addScaledVector(_tv2, (t.d.kind === 'pesada' ? 9 : 2.6) * s);
+        mode.proj.spawn(K.pt, _tv1, _tv2, this.vel, this, t.d.kind === 'pesada' ? this.cannonColor : this.laserColor, null, this.dmgMul);
+        if (vis) { _c1.setHex(this.laserColor); FX.add.emit(_tv1.x, _tv1.y, _tv1.z, this.vel.x, this.vel.y, this.vel.z, _c1, t.d.kind === 'pesada' ? 7 : 3, 0.08); }
+        const v = this.isPlayer ? 0.5 : Sfx.vol(_tv1.distanceTo(camera.position), t.d.kind === 'pesada' ? 260 : 100) * 0.6;
+        if (t.d.kind === 'pesada') Sfx.cannon(v * 0.8); else Sfx.laser(v, 1.3);
+      }
+    }
+    if (moved && vis) for (const k in this.tIM) { this.tIM[k].head.instanceMatrix.needsUpdate = true; this.tIM[k].gun.instanceMatrix.needsUpdate = true; }
+  }
+  // ---------- capitais ----------
+  initCapital(b, k) {
+    this.capital = true; this.canDisable = false; this.boardable = false; this.boxes = b.boxes; this.ext = b.ext.clone();
+    this.airlock = b.airlock; this.hangarDef = b.hangar || null; this.vents = b.vents || []; this.ventT = 0; this.fighters = []; this.launchedN = 0;
+    this.airlockPos = new V3(); this.beaconDef = b.beacon || null; this.subRepairK = this.isPlayer ? 1 : 0;
+    this.subs = b.subs.map(d => ({ id: d.id, kind: d.kind, nome: d.nome, lp: d.p, r: d.r, maxHp: d.hp * Math.max(0.7, k), hp: d.hp * Math.max(0.7, k), alive: true, pos: new V3(), vel: this.vel, ship: this, ti: d.ti, down: 0, isSub: true }));
+    for (const s of this.subs) if (s.kind === 'torreta') this.turrets[s.ti].sub = s;
+    this.engSubs = this.engines.map(e => e.sub ? e.sub.split('|') : null);
+    const E = this.ext; this.shieldM.scale.set(E.x * 1.22 + 6, E.y * 1.45 + 6, E.z * 1.1 + 6);
+    if (this.beaconDef) { this.beacon = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xff3a2a, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true })); this.beacon.scale.setScalar(9); this.beacon.position.copy(this.beaconDef); this.visual.add(this.beacon); }
+    this.updateSubs(0);
+  }
+  sub(id) { return this.subs && this.subs.find(s => s.id === id); }
+  subsAlive(kind) { let n = 0; for (const s of this.subs) if (s.kind === kind && s.alive) n++; return n; }
+  subsTotal(kind) { let n = 0; for (const s of this.subs) if (s.kind === kind) n++; return n; }
+  updateSubs(dt) {
+    for (const s of this.subs) {
+      s.pos.copy(s.lp).applyQuaternion(this.quat).add(this.pos);
+      if (!s.alive && this.isPlayer && this.alive) { s.down += dt; if (s.down > 22) this.reviveSub(s); }
+      else if (s.alive && this.isPlayer && s.hp < s.maxHp && G.time - this.lastHit > 6) s.hp = Math.min(s.maxHp, s.hp + s.maxHp * 0.03 * dt);
+    }
+    if (this.airlock) this.airlockPos.copy(this.airlock.p).applyQuaternion(this.quat).add(this.pos);
+    if (this.beacon) this.beacon.visible = (G.time * 0.8 + this.radius) % 1 < 0.12 && !this.boardable;
+    // fumaça e vapor das refinarias, faíscas dos sistemas destruídos
+    const camD = this.pos.distanceToSquared(camera.position);
+    if (dt > 0 && camD < 2500 * 2500) {
+      this.ventT -= dt;
+      if (this.ventT <= 0) {
+        this.ventT = 0.12;
+        for (const v of this.vents) { _cv1.copy(v).applyQuaternion(this.quat).add(this.pos); FX.smoke.emit(_cv1.x, _cv1.y, _cv1.z, this.vel.x + rand(-2, 2), this.vel.y + rand(5, 9), this.vel.z + rand(-2, 2), _c2.setRGB(0.5, 0.48, 0.46), rand(5, 8), rand(2.5, 4), 2.4, 0.3, 0, 0.35); }
+        for (const s of this.subs) if (!s.alive && Math.random() < 0.5) { FX.smoke.emit(s.pos.x, s.pos.y, s.pos.z, this.vel.x + rand(-3, 3), this.vel.y + rand(-3, 3), this.vel.z + rand(-3, 3), COL.smoke, s.r * 0.9, 2.2, 2, 0.5, 0, 0.6); if (Math.random() < 0.35) FX.sparks(s.pos, COL.spark, 4, 30, 1.6); }
+      }
+    }
+  }
+  reviveSub(s) {
+    s.alive = true; s.hp = s.maxHp * 0.35; s.down = 0;
+    if (s.kind === 'torreta') this.turretRevive(this.turrets[s.ti]);
+    if (s.kind === 'escudo' && this.maxShield <= 0) this.maxShield = this.st.shield * 0.5;
+    if (s.kind === 'motor') this.engMul = this.subsAlive('motor') / Math.max(1, this.subsTotal('motor'));
+    if (this.isPlayer) G.msg(`Equipe de reparos: ${s.nome} de volta ao serviço.`, 'good');
+  }
+  damageSub(sub, amt, src, point) {
+    if (!this.alive) return;
+    if (this.isPlayer && G.invuln > 0) return;
+    if (this.shield > 0 && sub.kind !== 'escudo') { this.damage(amt, src, point); return; }
+    this.lastHit = G.time; this.hitBy = src || this.hitBy;
+    const v = this.isPlayer ? 1 : Sfx.vol(point.distanceTo(camera.position), 200);
+    sub.hp -= amt; this.hull -= amt * 0.18; FX.sparks(point, COL.spark, 12, 55, 1.6); Sfx.hitHull(v);
+    if (this.isPlayer) G.onPlayerHit(amt, true, src);
+    else if (src && src.isPlayer) G.onPlayerHits(this, true);
+    if (this.ai && this.ai.onHit) this.ai.onHit(src);
+    if (sub.hp <= 0 && sub.alive) this.killSub(sub, src);
+    if (this.hull <= 0) this.explode(src);
+  }
+  killSub(sub, src) {
+    sub.alive = false; sub.hp = 0; sub.down = 0;
+    FX.explosion(sub.pos, sub.r / 5); G.shake(clamp(sub.r * 12 / (sub.pos.distanceTo(camera.position) + 30), 0, 0.5));
+    Sfx.explosion(sub.r / 7, this.isPlayer ? 1 : Sfx.vol(sub.pos.distanceTo(camera.position), 400));
+    const mine = src && src.isPlayer;
+    if (sub.kind === 'torreta') this.turretDead(this.turrets[sub.ti]);
+    else if (sub.kind === 'escudo' && !this.subsAlive('escudo')) { this.maxShield = 0; this.shield = 0; this.shieldA = 1; if (mine) G.msg(`Escudo da ${this.name} CAIU! Casco e sistemas expostos.`, 'good'); }
+    else if (sub.kind === 'motor' && this.grande) { if (!this.disabled) this.disable(src); }
+    else if (sub.kind === 'motor') { this.engMul = this.subsAlive('motor') / Math.max(1, this.subsTotal('motor')); if (mine && this.engMul <= 0) G.msg(`${this.name} imobilizada: motores destruídos.`, 'good'); }
+    if (this.targetSub === sub) this.targetSub = null;
+    if (mine && G.mode && G.mode.player && G.mode.player.targetSub === sub) G.mode.player.targetSub = null;
+    if (mine && !this.grande && sub.kind !== 'escudo' && !(sub.kind === 'motor' && this.engMul <= 0)) G.msg(`${sub.nome} da ${this.name} destruído.`, 'good');
+    if (this.isPlayer) { G.msg(`${sub.nome} avariado! A equipe de reparos leva uns 20 s.`, 'warn'); Sfx.alarm(); }
+    Bus.emit('capital:subsystem', this, sub, src);
+    if (!this.isPlayer && this.capital) this.checkNeutralized(src);
+  }
+  checkNeutralized(src) {
+    if (this.boardable) return;
+    for (const s of this.subs) if (s.alive && (s.kind === 'escudo' || s.kind === 'motor' || s.kind === 'torreta')) return;
+    this.boardable = true; this.throttle = 0; this.target = null; this.angVel.multiplyScalar(0.3);
+    this.angVel.z += rand(-0.03, 0.03);
+    if (src && src.isPlayer || (G.mode && G.mode.player && this.pos.distanceTo(G.mode.player.pos) < 4000)) G.msg(`${this.name} NEUTRALIZADA! Voe até a ECLUSA marcada e aperte [F] para abordar.`, 'good');
+    Bus.emit('capital:neutralized', this);
   }
   fwd(v) { return v.set(0, 0, -1).applyQuaternion(this.quat); }
   right(v) { return v.set(1, 0, 0).applyQuaternion(this.quat); }
   up(v) { return v.set(0, 1, 0).applyQuaternion(this.quat); }
   physics(dt, env) {
-    const st = this.st, c = this.ctrl;
-    if (this.disabled) { this.throttle = 0; this.vel.multiplyScalar(Math.max(0, 1 - 0.25 * dt)); }
+    const st = this.st, c = this.ctrl, em = this.engMul, still = this.boardable;
+    if (this.jammedT > 0) this.jammedT = Math.max(0, this.jammedT - dt);
+    if (this.disabled || still) { this.throttle = 0; this.vel.multiplyScalar(Math.max(0, 1 - (still ? 0.6 : 0.25) * dt)); if (still) this.angVel.multiplyScalar(Math.max(0, 1 - 0.4 * dt)); }
     else {
-      this.angVel.x = damp(this.angVel.x, c.pitch * st.turn, 7, dt);
-      this.angVel.y = damp(this.angVel.y, c.yaw * st.turn * 0.85, 7, dt);
-      this.angVel.z = damp(this.angVel.z, c.roll * st.roll, 6, dt);
+      const tk = this.capital ? Math.max(0.12, em) : 1;
+      this.angVel.x = damp(this.angVel.x, c.pitch * st.turn * tk, this.capital ? 2.2 : 7, dt);
+      this.angVel.y = damp(this.angVel.y, c.yaw * st.turn * 0.85 * tk, this.capital ? 2.2 : 7, dt);
+      this.angVel.z = damp(this.angVel.z, c.roll * st.roll * tk, this.capital ? 2 : 6, dt);
     }
     _q1.setFromEuler(_e1.set(this.angVel.x * dt, this.angVel.y * dt, this.angVel.z * dt)); this.quat.multiply(_q1).normalize();
-    this.boosting = c.boost && this.energy > 4 && !this.disabled;
+    this.boosting = c.boost && this.energy > 4 && !this.disabled && em > 0;
     if (this.boosting) this.energy -= 30 * dt; else this.energy = Math.min(st.energy, this.energy + st.regen * dt);
-    const cruise = env.cruise ? 6 : 1, maxSp = st.speed * env.speedMul * (this.boosting ? st.boostMul : 1) * cruise;
+    const cruise = env.cruise ? 6 : 1, maxSp = st.speed * env.speedMul * (this.boosting ? st.boostMul : 1) * cruise * em;
     this.fwd(_v1); this.right(_v2); this.up(_v3);
-    if (!this.disabled) {
+    if (!this.disabled && !still) {
       if (this.assist) {
-        _v4.copy(_v1).multiplyScalar(this.throttle * maxSp).addScaledVector(_v2, c.sx * st.speed * 0.6).addScaledVector(_v3, c.sy * st.speed * 0.6);
-        _v4.sub(this.vel); const maxDv = st.accel * dt * (this.boosting ? 2.2 : 1) * (cruise > 1 ? 5 : 1);
+        _v4.copy(_v1).multiplyScalar(this.throttle * maxSp).addScaledVector(_v2, c.sx * st.speed * 0.6 * em).addScaledVector(_v3, c.sy * st.speed * 0.6 * em);
+        _v4.sub(this.vel); const maxDv = st.accel * dt * (this.boosting ? 2.2 : 1) * (cruise > 1 ? 5 : 1) * Math.max(0.25, em);
         if (_v4.length() > maxDv) _v4.setLength(maxDv); this.vel.add(_v4);
       } else {
-        this.vel.addScaledVector(_v1, c.thrust * st.accel * dt * (this.boosting ? 2 : 1)).addScaledVector(_v2, c.sx * st.accel * 0.6 * dt).addScaledVector(_v3, c.sy * st.accel * 0.6 * dt);
+        this.vel.addScaledVector(_v1, c.thrust * st.accel * dt * (this.boosting ? 2 : 1) * em).addScaledVector(_v2, c.sx * st.accel * 0.6 * dt * em).addScaledVector(_v3, c.sy * st.accel * 0.6 * dt * em);
         const vm = st.speed * st.boostMul * env.speedMul * 1.15; if (this.vel.length() > vm) this.vel.setLength(vm);
       }
     }
     this.pos.addScaledVector(this.vel, dt);
-    this.bank = damp(this.bank, this.angVel.y * 0.35 - c.sx * 0.22, 5, dt); this.visual.rotation.z = this.bank;
-    if (G.time - this.lastHit > 3 && !this.disabled) this.shield = Math.min(this.maxShield, this.shield + this.maxShield * 0.12 * dt);
-    if (this.shieldA > 0) { this.shieldA = Math.max(0, this.shieldA - dt * 2.2); this.shieldM.material.uniforms.uA.value = this.shieldA; }
+    this.bank = damp(this.bank, (this.angVel.y * 0.35 - c.sx * 0.22) * (this.capital ? 0.25 : 1), 5, dt); this.visual.rotation.z = this.bank;
+    if (G.time - this.lastHit > 3 && !this.disabled && this.maxShield > 0) this.shield = Math.min(this.maxShield, this.shield + this.maxShield * (this.capital ? 0.05 : 0.12) * dt);
+    if (this.shieldA > 0) { this.shieldA = Math.max(0, this.shieldA - dt * 2.2); this.shieldM.material.uniforms.uA.value = this.shieldA * (this.capital ? 0.55 : 1); }
     this.shieldM.visible = this.shieldA > 0.01;
     // brilho e rastro dos motores
-    const lvl = this.disabled ? 0 : clamp(Math.max(Math.abs(this.throttle), Math.abs(c.thrust)) * 0.8 + (this.boosting ? 0.7 : 0) + (env.cruise ? 0.6 : 0) + 0.12, 0, 1.8);
+    const lvl = this.disabled || still ? 0 : clamp(Math.max(Math.abs(this.throttle), Math.abs(c.thrust)) * 0.8 + (this.boosting ? 0.7 : 0) + (env.cruise ? 0.6 : 0) + 0.12, 0, 1.8);
     const fl = 0.85 + Math.random() * 0.3;
-    for (let i = 0; i < this.engines.length; i++) { const e = this.engines[i], s = this.glows[i]; s.scale.setScalar(e.r * 2.1 * (0.3 + lvl) * fl); s.material.opacity = this.disabled ? 0 : 1; }
+    for (let i = 0; i < this.engines.length; i++) {
+      const e = this.engines[i], s = this.glows[i]; let on = !(this.disabled || still);
+      if (on && this.engSubs && this.engSubs[i]) { on = false; for (const id of this.engSubs[i]) { const sb = this.sub(id); if (sb && sb.alive) on = true; } }
+      s.scale.setScalar(e.r * 2.1 * (0.3 + lvl) * fl); s.material.opacity = on ? 1 : 0;
+    }
     const camD = this.pos.distanceToSquared(camera.position);
     if (!this.disabled && camD < 4000 * 4000 && lvl > 0.2) {
-      for (const e of this.engines) {
+      for (let i = 0; i < this.engines.length; i++) {
+        if (this.glows[i].material.opacity === 0) continue; const e = this.engines[i];
         _v5.copy(e.p).applyQuaternion(this.quat).add(this.pos);
         FX.add.emit(_v5.x, _v5.y, _v5.z, this.vel.x * 0.85 - _v1.x * 25 + rand(-2, 2), this.vel.y * 0.85 - _v1.y * 25 + rand(-2, 2), this.vel.z * 0.85 - _v1.z * 25 + rand(-2, 2), this.engCol, e.r * 1.5 * lvl, 0.25 + 0.35 * lvl, -0.6, 0.5);
       }
     }
+    if (this.spins.length && camD < 3000 * 3000) for (const sp of this.spins) sp.rotation.z += sp.userData.spin * dt;
     // dano visual
     this.smokeT -= dt;
     if ((this.hull < this.maxHull * 0.35 || this.disabled) && this.smokeT <= 0 && camD < 3000 * 3000) {
       this.smokeT = this.disabled ? 0.05 : 0.12;
-      randDir(_v5).multiplyScalar(this.radius * 0.5).add(this.pos);
-      FX.smoke.emit(_v5.x, _v5.y, _v5.z, this.vel.x * 0.5 + rand(-3, 3), this.vel.y * 0.5 + rand(-3, 3), this.vel.z * 0.5 + rand(-3, 3), COL.smoke, this.radius * 0.5, 1.6, 2, 0.6, 0, 0.6);
+      if (this.capital) { _v5.set(rand(-1, 1) * this.ext.x, rand(-1, 1) * this.ext.y, rand(-1, 1) * this.ext.z).multiplyScalar(0.6).applyQuaternion(this.quat).add(this.pos); }
+      else randDir(_v5).multiplyScalar(this.radius * 0.5).add(this.pos);
+      const sz = this.capital ? 9 : this.radius * 0.5;
+      FX.smoke.emit(_v5.x, _v5.y, _v5.z, this.vel.x * 0.5 + rand(-3, 3), this.vel.y * 0.5 + rand(-3, 3), this.vel.z * 0.5 + rand(-3, 3), COL.smoke, sz, 1.6, 2, 0.6, 0, 0.6);
       if (Math.random() < 0.4) FX.sparks(_v5, COL.spark, 3, 20, 0.8);
     }
+    if (this.subs) this.updateSubs(dt);
     if (this.disabled) { this.disT -= dt; if (this.disT <= 0) { this.hull = 0; this.explode(null, '— reator em colapso'); } }
   }
   weapons(dt, mode) {
@@ -2488,66 +3252,67 @@ class Ship {
         if (this.aimPoint) { _v3.subVectors(this.aimPoint, _v1).normalize(); if (_v3.dot(_v2) > (this.isPlayer && Touch.enabled ? 0.95 : 0.982)) _v2.copy(_v3); }
         const col = gun.t === 'canhao' ? this.cannonColor : this.laserColor;
         mode.proj.spawn(gun.t, _v1, _v2, this.vel, this, col, null, this.dmgMul);
-        _c1.setHex(col); FX.add.emit(_v1.x, _v1.y, _v1.z, this.vel.x, this.vel.y, this.vel.z, _c1, gun.t === 'canhao' ? 5 : 3, 0.07);
+        _c1.setHex(col); FX.add.emit(_v1.x, _v1.y, _v1.z, this.vel.x, this.vel.y, this.vel.z, _c1, gun.t === 'canhao' ? 5 : gun.t === 'plasma' ? 6 : 3, 0.07);
         const v = this.isPlayer ? 1 : Sfx.vol(_v1.distanceTo(camera.position), 120);
-        if (gun.t === 'canhao') Sfx.cannon(v); else Sfx.laser(v, this.isPlayer ? 1 : 0.8);
+        if (gun.t === 'canhao') Sfx.cannon(v); else if (gun.t === 'plasma') { if (Sfx.plasma) Sfx.plasma(v); else Sfx.blaster(v); } else Sfx.laser(v, this.isPlayer ? 1 : 0.8);
       }
     }
     this.mCool -= dt;
     if (c.fire2 && this.mCool <= 0 && this.missiles > 0 && !this.disabled) {
-      this.mCool = 0.7; this.missiles--;
+      this.mCool = this.capital ? 0.45 : 0.7; this.missiles--;
       _v1.set(0, -this.radius * 0.3, -this.radius * 0.3).applyQuaternion(this.quat).add(this.pos); this.fwd(_v2);
+      if (this.capital) _v1.copy(this.pos).addScaledVector(_v2, this.ext.z * 0.7).addScaledVector(this.up(_v3), this.ext.y * 0.5);
       let tg = this.target && this.target.alive ? this.target : null;
-      if (tg) { _v3.subVectors(tg.pos, this.pos).normalize(); if (_v3.dot(_v2) < 0.5) tg = null; }
+      if (jammedVs(this, tg)) tg = null;
+      if (tg && this.targetSub && this.targetSub.alive && this.targetSub.ship === tg) tg = this.targetSub;
+      if (tg) { _v3.subVectors(tg.pos, this.pos).normalize(); if (_v3.dot(_v2) < (this.capital ? -0.2 : 0.5)) tg = null; }
       const p = mode.proj.spawn('missil', _v1, _v2, this.vel, this, 0xffffff, tg, this.dmgMul);
       if (tg && tg.isPlayer) G.missileWarn = p;
       Sfx.missile(this.isPlayer ? 1 : Sfx.vol(_v1.distanceTo(camera.position), 150));
       if (this.isPlayer && !tg) G.msg('Míssil disparado sem trava (selecione um alvo com T).', 'info');
     }
-    for (let i = 0; i < this.turrets.length; i++) {
-      const t = this.turrets[i]; this.tCool[i] -= dt;
-      const tg = mode.turretTarget(this); if (!tg || this.disabled) continue;
-      _v1.copy(t.p).applyQuaternion(this.quat).add(this.pos);
-      const dist = tg.pos.distanceTo(_v1), tt = dist / PT.torreta.speed;
-      _v2.copy(tg.pos).addScaledVector(_v3.subVectors(tg.vel, this.vel), tt).sub(_v1).normalize();
-      _q2.copy(this.quat).invert(); _v4.copy(_v2).applyQuaternion(_q2);
-      t.head.rotation.y = Math.atan2(-_v4.x, -_v4.z);
-      if (this.tCool[i] <= 0 && _v4.y > -0.25) {
-        this.tCool[i] = PT.torreta.rate * (this.isPlayer ? 1 : 1.4);
-        _v2.x += rand(-0.015, 0.015); _v2.y += rand(-0.015, 0.015); _v2.z += rand(-0.015, 0.015); _v2.normalize();
-        _v1.addScaledVector(_v2, 3);
-        mode.proj.spawn('torreta', _v1, _v2, this.vel, this, this.laserColor, null, this.dmgMul);
-        Sfx.laser(this.isPlayer ? 0.5 : Sfx.vol(_v1.distanceTo(camera.position), 100) * 0.6, 1.3);
-      }
-    }
+    this.updateTurrets(dt, mode);
   }
   damage(amt, src, point) {
     if (!this.alive) return;
     if (this.isPlayer && G.invuln > 0) return;
     this.lastHit = G.time; this.hitBy = src || this.hitBy;
-    let toHull = amt; const v = this.isPlayer ? 1 : Sfx.vol(this.pos.distanceTo(camera.position), 150);
+    let toHull = amt; const v = this.isPlayer ? 1 : Sfx.vol(this.pos.distanceTo(camera.position), this.capital ? 300 : 150);
     if (this.shield > 0 && !this.disabled) {
       const a = Math.min(this.shield, amt); this.shield -= a; toHull -= a; this.shieldA = 0.9;
-      FX.sparks(point, COL.shield, 6, 30, 1.2); Sfx.hitShield(v);
+      FX.sparks(point, COL.shield, 6, 30, this.capital ? 2.4 : 1.2); Sfx.hitShield(v);
     }
-    if (toHull > 0) { this.hull -= toHull; FX.sparks(point, COL.spark, 10, 45, 1); Sfx.hitHull(v); }
+    if (toHull > 0) {
+      const before = this.hull; this.hull -= toHull; FX.sparks(point, COL.spark, 10, 45, this.capital ? 1.8 : 1); Sfx.hitHull(v);
+      // proteção contra excesso: o tiro que mataria uma nave ainda inteira a deixa desativada (dá para roubar); o próximo a destrói
+      if (this.hull <= 0 && this.canDisable && !this.disabled && !this.spared && before > this.maxHull * 0.15) { this.spared = true; this.hull = this.maxHull * 0.05; }
+    }
     if (this.isPlayer) G.onPlayerHit(amt, toHull > 0, src);
     else if (src && src.isPlayer) G.onPlayerHits(this, toHull > 0);
     if (this.ai && this.ai.onHit) this.ai.onHit(src);
-    if (!this.isPlayer && !this.disabled && this.hull > 0 && this.hull < this.maxHull * 0.15 && this.canDisable && Math.random() < 0.45) this.disable();
+    if (!this.isPlayer && !this.disabled && this.hull > 0 && this.hull < this.maxHull * 0.15 && this.canDisable) this.disable(src);
     if (this.hull <= 0) this.explode(src);
   }
-  disable() {
-    this.disabled = true; this.disT = 40; this.shield = 0; this.target = null;
-    this.angVel.set(rand(-0.3, 0.3), rand(-0.3, 0.3), rand(-0.7, 0.7));
-    G.msg(`${this.name} está DESATIVADA! Aproxime-se e aperte [F] para abordar (40 s até o reator colapsar).`, 'good');
+  disable(src) {
+    this.disabled = true; this.disT = 40; this.shield = 0; this.target = null; this.locking = false; this.lockT = 0;
+    this.angVel.set(rand(-0.3, 0.3), rand(-0.3, 0.3), rand(-0.7, 0.7)).multiplyScalar(this.grande ? 0.4 : 1);
+    const how = this.grande && this.subs && !this.subs[0].alive ? 'Motores destruídos: ' : '';
+    const txt = `${how}${this.name} está DESATIVADA! Aproxime-se e aperte ${Touch.enabled ? 'ABORDAR' : '[F]'} para roubá-la (40 s até o reator colapsar).`;
+    if (src && src.isPlayer) { G.msg(txt, 'good'); G.warn('NAVE DESATIVADA · ABORDE PARA ROUBAR'); } else G.msgNear(this, txt);
+    Bus.emit('ship:disabled', this, src);
   }
   explode(src, why) {
     if (!this.alive) return; this.alive = false;
-    FX.explosion(this.pos, this.radius / 7, G.mode && G.mode.isSurface);
     const d = this.pos.distanceTo(camera.position);
-    Sfx.explosion(this.radius / 8, this.isPlayer ? 1 : Sfx.vol(d, 300));
-    G.shake(clamp(this.radius * 20 / (d + 20), 0, this.isPlayer ? 1 : 0.6));
+    if (this.capital) {
+      for (const s of this.subs) FX.explosion(s.pos, s.r / 4);
+      FX.explosion(this.pos, Math.min(6, this.radius / 18)); FX.ring(this.pos, this.radius * 3, 0xffc080, 1.6); FX.flash(this.pos, 90000, 0xffaa60);
+      Sfx.explosion(4, this.isPlayer ? 1 : Sfx.vol(d, 900)); G.shake(clamp(this.radius * 12 / (d + 50), 0, 1));
+    } else {
+      FX.explosion(this.pos, this.radius / 7, G.mode && G.mode.isSurface);
+      Sfx.explosion(this.radius / 8, this.isPlayer ? 1 : Sfx.vol(d, 300));
+      G.shake(clamp(this.radius * 20 / (d + 20), 0, this.isPlayer ? 1 : 0.6));
+    }
     if (G.mode && G.mode.onShipDestroyed) G.mode.onShipDestroyed(this, src, why);
   }
   dispose() { this.root.parent && this.root.parent.remove(this.root); }
@@ -2583,8 +3348,9 @@ class AI {
   }
   update(dt, mode) {
     const s = this.s, c = s.ctrl; c.fire1 = c.fire2 = c.boost = false; c.sx = c.sy = c.roll = 0; s.aimPoint = null;
-    if (s.disabled) return;
+    if (s.disabled) { s.locking = false; s.lockT = 0; return; }
     this.t -= dt; this.scan -= dt; this.miss -= dt;
+    if (s.target && s.target.isPlayer && s.jammedT > 0) { s.target = null; s.locking = false; s.lockT = 0; if (this.state === 'attack') { this.state = 'evade'; this.t = rand(0.8, 1.6); randDir(this.dir); } }
     if (this.role !== 'mercante' && this.scan <= 0) {
       this.scan = 0.6; const nt = mode.findTarget(s, this.aggroR, this.role);
       if (nt && (!s.target || !s.target.alive || s.target.disabled || this.state === 'patrol')) { s.target = nt; if (this.state === 'patrol') this.state = 'attack'; }
@@ -2592,7 +3358,9 @@ class AI {
     if (mode.avoid(s, _v4)) { this.steer(_v4); s.throttle = 1; return; }
     if (this.role === 'mercante') return this.trader(dt, mode);
     const t = s.target;
-    if (!t || !t.alive || t.disabled || !hostile(s.faction, t.faction) || (t.isPlayer && mode.station && t.pos.distanceTo(mode.station.pos) < 650)) { s.target = null; if (this.state !== 'flee') this.state = 'patrol'; }
+    if (!t || !t.alive || t.disabled || !hostile(s.faction, t.faction) || (t.isPlayer && mode.station && t.pos.distanceTo(mode.station.pos) < 650)
+      || (t.isPlayer && t.pos.distanceTo(s.pos) > this.aggroR * playerSig() * 1.6)) { s.target = null; if (this.state !== 'flee') this.state = 'patrol'; }
+    if (!s.target || !s.target.isPlayer) { s.locking = false; s.lockT = 0; }
     switch (this.state) {
       case 'patrol': {
         if (this.leader && this.leader.alive) {
@@ -2617,7 +3385,12 @@ class AI {
         else if (r === 'cacador') { s.throttle = dist > 380 ? 1 : 0.65; c.boost = dist > 900 && s.energy > 40; }
         else s.throttle = 0.92;
         if (ang < 0.13 && dist < 1150) c.fire1 = true;
-        if (s.missiles > 0 && this.miss <= 0 && ang < 0.4 && dist > 260 && dist < 1400) { c.fire2 = true; this.miss = r === 'cacador' ? rand(5, 8) : rand(10, 18); }
+        if (t.isPlayer) { // travamento: precisa manter o jogador no cone por ~1,5-2 s antes de soltar o míssil
+          const inCone = s.missiles > 0 && this.miss <= 0 && ang < 0.45 && dist > 260 && dist < 1400;
+          s.locking = inCone; s.lockNeed = s.lockNeed || (r === 'cacador' ? 1.5 : rand(1.7, 2.0));
+          s.lockT = inCone ? s.lockT + dt : Math.max(0, (s.lockT || 0) - dt * 2);
+          if (inCone && s.lockT >= s.lockNeed) { c.fire2 = true; s.lockT = 0; s.locking = false; this.miss = r === 'cacador' ? rand(5, 8) : rand(10, 18); }
+        } else if (s.missiles > 0 && this.miss <= 0 && ang < 0.4 && dist > 260 && dist < 1400) { c.fire2 = true; this.miss = r === 'cacador' ? rand(5, 8) : rand(10, 18); }
         const minD = (r === 'patrulha' ? 230 : 120) + s.radius * 2 + t.radius;
         if (dist < minD) {
           this.state = 'break'; this.t = r === 'pirata' ? rand(2.6, 4) : rand(1.2, 2.2);
@@ -2647,6 +3420,55 @@ class AI {
     }
     _v2.subVectors(this.wp, s.pos); if (_v2.length() < 320) this.wp.copy(mode.lanePoint());
     this.steer(_v2.normalize(), 1.4); s.throttle = 0.55;
+  }
+}
+
+
+// IA de capitais: barata (varredura a cada 1 s), lenta, deixa as torretas trabalharem e lança caças do hangar
+class CapitalAI {
+  constructor(ship, role) {
+    this.s = ship; this.role = role; this.state = 'cruise'; this.scan = rand(0, 1); this.home = ship.pos.clone(); this.wp = new V3(); this.miss = rand(6, 10);
+    this.launchT = rand(2, 4); this.route = null; this.leader = null; this.offset = new V3(); this.newWp();
+  }
+  newWp() { if (this.route) { this.wp.copy(this.route()); return; } randDir(this.wp).multiplyScalar(rand(700, 1900)); this.wp.y *= 0.15; this.wp.add(this.home); }
+  steer(dir, k) { return AI.prototype.steer.call(this, dir, k); }
+  onHit(src) {
+    const s = this.s;
+    if (src && src.alive && !src.isSub && hostile(s.faction, src.faction) && (!s.target || !s.target.alive)) s.target = src;
+    if (src && src.isPlayer && this.role === 'mercante' && !this.called) { this.called = true; G.msgNear(s, `${s.name}: "Escolta, estamos sob ataque!"`); for (const o of G.mode.ships) if (o.ai && o.ai.leader === s && o.alive) { o.target = src; o.ai.state = 'attack'; } }
+  }
+  update(dt, mode) {
+    const s = this.s, c = s.ctrl; c.fire1 = c.fire2 = c.boost = false; c.sx = c.sy = 0; s.aimPoint = null; c.yaw = c.pitch = c.roll = 0;
+    if (s.boardable || s.disabled) { s.locking = false; s.lockT = 0; return; }
+    this.scan -= dt; this.miss -= dt; this.launchT -= dt;
+    if (jammedVs(s, s.target)) { s.target = null; s.locking = false; s.lockT = 0; }
+    if (this.scan <= 0) {
+      this.scan = 1;
+      const nt = mode.findTarget(s, 2600, this.role === 'mercante' ? 'turret' : this.role);
+      if (nt && (!s.target || !s.target.alive || s.target.disabled)) s.target = nt;
+    }
+    let t = s.target;
+    if (t && (!t.alive || t.disabled || !hostile(s.faction, t.faction) || t.pos.distanceTo(s.pos) > 4200 * (t.isPlayer ? playerSig() : 1))) { s.target = t = null; }
+    if (!t || !t.isPlayer) { s.locking = false; s.lockT = 0; }
+    let dist = t ? t.pos.distanceTo(s.pos) : 0;
+    if (mode.avoid(s, _v4)) { this.steer(_v4, 1.2); s.throttle = 0.6; }
+    else if (t && this.role !== 'mercante') {
+      _v1.subVectors(t.pos, s.pos).normalize();
+      if (dist > 1100) { this.steer(_v1, 1.2); s.throttle = 0.75; }
+      else { s.up(_v3); _v2.crossVectors(_v3, _v1).normalize(); if (_v2.dot(s.fwd(_v5)) < 0) _v2.negate(); _v2.addScaledVector(_v1, dist < 500 ? -0.4 : 0.15).normalize(); this.steer(_v2, 1.2); s.throttle = 0.4; }
+    } else {
+      _v2.subVectors(this.wp, s.pos); if (_v2.length() < 260) this.newWp();
+      this.steer(_v2.normalize(), 1); s.throttle = this.role === 'mercante' ? 0.55 : 0.4;
+    }
+    s.right(_v3); c.roll = clamp(-_v3.y * 2.5, -1, 1);
+    if (t) {
+      s.fwd(_v2); _v1.subVectors(t.pos, s.pos).normalize(); const dot = _v1.dot(_v2);
+      if (dot > 0.985 && dist < 1300) { s.aimPt.copy(t.pos); s.aimPoint = s.aimPt; c.fire1 = true; }
+      const can = s.missiles > 0 && this.miss <= 0 && dist < 1500 && dist > 300;
+      if (t.isPlayer) { s.locking = can; s.lockNeed = 2; s.lockT = can ? (s.lockT || 0) + dt : 0; if (can && s.lockT >= 2) { c.fire2 = true; s.lockT = 0; s.locking = false; this.miss = rand(7, 12); } }
+      else if (can) { c.fire2 = true; this.miss = rand(7, 12); }
+      if (this.launchT <= 0) { this.launchT = rand(6, 9); mode.launchFighter && mode.launchFighter(s, t); }
+    }
   }
 }
 
@@ -2680,7 +3502,7 @@ const Markers = {
       const parts = label.split(' · '); if (parts.length > 2) label = parts[0] + ' · ' + parts[parts.length - 1];
       showLbl = !off && (cls === 'ship' || Math.hypot(x - innerWidth / 2, y - innerHeight / 2) < Math.min(innerWidth, innerHeight) * 0.3);
     }
-    if (cls === 'ship' && off) showLbl = false;
+    if ((cls === 'ship' || cls === 'cap' || cls === 'sub') && off) showLbl = false;
     if (m._sl !== showLbl) { m._sl = showLbl; m._s.style.display = showLbl ? '' : 'none'; }
     m.style.transform = `translate(${x | 0}px,${y | 0}px)`; m._i.style.transform = `rotate(${rot | 0}deg)`;
     if (m._t !== label) { m._s.textContent = label; m._t = label; }
@@ -2705,6 +3527,8 @@ const Radar = {
       if (b.h && !edge) { g.strokeStyle = b.col; g.lineWidth = 1.5 * k; g.globalAlpha = 0.6; g.beginPath(); g.moveTo(px, py); g.lineTo(px, py - hy); g.stroke(); g.globalAlpha = 1; }
       g.fillStyle = b.col; const sz = (b.s || 5) * k * (edge ? 0.8 : 1);
       if (b.shape === 'sq') g.fillRect(px - sz, py - hy - sz, sz * 2, sz * 2);
+      else if (b.shape === 'cap') { g.beginPath(); g.moveTo(px, py - hy - sz * 1.3); g.lineTo(px + sz * 1.3, py - hy); g.lineTo(px, py - hy + sz * 1.3); g.lineTo(px - sz * 1.3, py - hy); g.closePath(); g.fill(); g.strokeStyle = 'rgba(0,0,0,.6)'; g.lineWidth = 1.5 * k; g.stroke(); }
+      else if (b.shape === 'sos') { g.strokeStyle = b.col; g.lineWidth = 2 * k; g.beginPath(); g.arc(px, py - hy, sz * (1.2 + 0.5 * pulse), 0, TAU); g.stroke(); g.beginPath(); g.arc(px, py - hy, sz * 0.5, 0, TAU); g.fill(); }
       else if (b.shape === 'tri') { g.beginPath(); g.moveTo(px, py - hy - sz * 1.4); g.lineTo(px - sz * 1.1, py - hy + sz); g.lineTo(px + sz * 1.1, py - hy + sz); g.closePath(); g.fill(); }
       else { g.beginPath(); g.arc(px, py - hy, sz, 0, TAU); g.fill(); }
       if (b.hot) { g.strokeStyle = b.col; g.lineWidth = 1.5 * k; g.globalAlpha = 0.7; g.beginPath(); g.arc(px, py - hy, sz * 1.9 * pulse, 0, TAU); g.stroke(); g.globalAlpha = 1; }
@@ -2737,6 +3561,7 @@ class SpaceMode {
     const sc = this.scene;
     while (sc.children.length) { const o = sc.children[0]; sc.remove(o); }
     this.ships = []; this.pickups = []; this.planets = []; this.asteroids = []; this.astMeshes = []; this.wrecks = []; this.station = null; this.player = null;
+    this.derelicts = []; this.boarding = null; this.reboot = null; this.leadPt = null;
   }
   load(gi, si, arrival) {
     this.clear();
@@ -2767,6 +3592,7 @@ class SpaceMode {
     this.camQ.copy(this.player.quat); this.vc.x = this.vc.y = 0;
     this.cruise = false; this.jump = null; this.entry = null; this.autoLand = null; this.hunterT = rand(50, 90); this.eventT = rand(35, 60); this.safe = false;
     this.spawnInitial();
+    if (this.fleetLoad) this.fleetLoad(arrival);
     Bus.emit('space:load', this, arrival);
   }
   replacePlayer(arr) {
@@ -2775,7 +3601,7 @@ class SpaceMode {
     for (const o of this.ships) if (o.target === old) o.target = null;
     for (const p of this.proj.list) if (p.target === old) p.target = null;
     this.player = G.makePlayerShip(); this.scene.add(this.player.root); this.ships.push(this.player);
-    this.placePlayer(arr); this.camQ.copy(this.player.quat); this.vc.x = this.vc.y = 0; this.cruise = false; this.jump = null;
+    this.placePlayer(arr); this.camQ.copy(this.player.quat); this.vc.x = this.vc.y = 0; this.cruise = false; this.jump = null; this.boarding = null; this.reboot = null;
   }
   placePlayer(arr) {
     const p = this.player;
@@ -2786,6 +3612,7 @@ class SpaceMode {
       p.vel.copy(_v1).multiplyScalar(clamp(arr.speed || 80, 60, p.st.speed * 1.4)); p.throttle = 0.7;
     } else if ((arr.type === 'station' || arr.type === 'title') && this.station) {
       p.pos.copy(this.station.bay); p.quat.setFromUnitVectors(_v2.set(0, 0, -1), this.station.out); p.vel.copy(this.station.out).multiplyScalar(40); p.throttle = 0.3;
+      if (p.capital) { p.pos.addScaledVector(this.station.out, p.ext.z + 90); p.vel.multiplyScalar(0.5); }
     } else {
       const anchor = this.station ? this.station.pos : this.planets[0].pos;
       randDir(_v1); _v1.y *= 0.3; _v1.normalize();
@@ -2822,10 +3649,12 @@ class SpaceMode {
     }
   }
   buildWreck(w) {
-    const key = `w${this.gi}-${this.si}-${w.id}`, b = buildShip(w.type, 'destroco', false), g = b.g;
-    const r = new RNG(hash(Universe.seed, key));
+    const key = `w${this.gi}-${this.si}-${w.id}`, r = new RNG(hash(Universe.seed, key));
+    let type = w.type; const td = SHIP_TYPES[type];
+    if (!td || td.alien || td.capital) type = ['vespa', 'corsario', 'mula', 'espectro', 'canhoneira', 'andarilha'][hash(key) % 6];
+    const b = buildShip(type, 'destroco', false), g = b.g;
     for (let i = g.children.length - 1; i >= 0; i--) if (r.c(0.22)) g.remove(g.children[i]);
-    bakeByMaterial(g);
+    bakeShip(g);
     g.position.copy(w.pos); g.rotation.set(r.r(0, TAU), w.rot, r.r(0, TAU)); g.scale.setScalar(1.15); this.scene.add(g);
     const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xff3a20, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true })); s.scale.setScalar(14); g.add(s);
     this.wrecks.push({ ...w, key, mesh: g, light: s, looted: !!G.d.looted[key] });
@@ -2849,7 +3678,12 @@ class SpaceMode {
   }
   spawnGroup(fac, n, center, warp = false) {
     const dng = this.sys.danger;
-    const pools = { patrulha: dng >= 3 ? ['leviata', 'corsario', 'vespa'] : ['corsario', 'vespa', 'corsario'], cacador: ['corsario', 'vespa', 'vespa'], pirata: ['vespa', 'corsario', dng >= 4 ? 'leviata' : 'mula', 'vespa'] };
+    const pools = {
+      patrulha: dng >= 3 ? ['corveta', 'corsario', 'vespa', 'leviata'] : dng >= 2 ? ['corveta', 'vespa', 'corsario'] : ['corsario', 'vespa', 'corsario'],
+      cacador: dng >= 3 ? ['espectro', 'espectro', 'corsario'] : ['espectro', 'corsario', 'vespa'],
+      pirata: [dng >= 2 && Math.random() < 0.5 ? 'canhoneira' : 'corsario', 'vespa', dng >= 4 ? 'leviata' : dng >= 3 ? 'canhoneira' : 'mula', 'vespa'],
+    };
+    if (!pools[fac]) pools[fac] = ['corsario', 'vespa'];
     let leader = null; const out = [];
     for (let i = 0; i < n; i++) {
       const type = i === 0 ? pools[fac][0] : pools[fac][1 + (i - 1) % (pools[fac].length - 1)];
@@ -2869,11 +3703,63 @@ class SpaceMode {
   spawnInitial() {
     const sys = this.sys, D = sys.detail, pl = this.player.pos;
     const far = (min) => { for (let i = 0; i < 20; i++) { const c = this.lanePoint().clone(); if (c.distanceTo(pl) > min) return c; } return _v1.copy(pl).add(randDir(_v2).multiplyScalar(min)).clone(); };
-    if (D.station) for (let i = 0, n = 1 + Math.floor(rand(0, 2.5)); i < n; i++) { const s = this.makeNPC(Math.random() < 0.75 ? 'mula' : 'corsario', 'mercante', far(900)); s.ai.wp.copy(this.lanePoint()); }
+    if (D.station) for (let i = 0, n = 1 + Math.floor(rand(0, 2.5)); i < n; i++) { const r = Math.random(), s = this.makeNPC(r < 0.62 ? 'mula' : r < 0.82 ? 'andarilha' : 'corsario', 'mercante', far(900)); s.ai.wp.copy(this.lanePoint()); }
     if (sys.faction === 'patrulha' || (D.station && Math.random() < 0.4)) this.spawnGroup('patrulha', 2 + (Math.random() < 0.5 ? 1 : 0), (this.station ? this.station.pos : far(1500)).clone().add(randDir(_v2).multiplyScalar(900)));
     if (sys.faction === 'pirata') { this.spawnGroup('pirata', 1 + Math.floor(rand(0, 2.5)), far(2200)); if (sys.danger >= 3) this.spawnGroup('pirata', 2, far(2500)); }
     else if (Math.random() < 0.45) this.spawnGroup('pirata', 1 + Math.floor(rand(0, 2)), far(2600));
     if (this.belt && Math.random() < 0.5) { const a = rand(0, TAU); this.spawnGroup('pirata', 2, new V3(Math.cos(a) * this.belt.r, 0, Math.sin(a) * this.belt.r)); }
+    this.spawnCapitals(far);
+  }
+  // naves capitais do sistema: cruzadores coloniais, naves-mãe piratas, colossos mineradores
+  spawnCapitals(far) {
+    const sys = this.sys, D = sys.detail, dng = sys.danger, home = this.gi === 0 && this.si === 0;
+    if (home || (this.belt && D.station && Math.random() < 0.3)) {
+      const c = home && this.station ? this.station.pos.clone().add(randDir(_v2).multiplyScalar(1).setY(0).normalize().multiplyScalar(1700)) : far(2400).clone();
+      const cap = this.spawnCapital('colosso', 'mercante', c, { escorts: home ? 1 : 2, escortFaction: 'patrulha', escortType: 'corveta' });
+      cap.ai.route = () => this.lanePoint().clone(); cap.ai.newWp();
+    }
+    if (sys.faction === 'patrulha' && ((dng >= 3 && Math.random() < 0.5) || (dng === 2 && Math.random() < 0.28))) {
+      const c = this.station ? this.station.pos.clone().add(randDir(_v2).multiplyScalar(1500)) : far(2000).clone();
+      this.spawnCapital('cruzador', 'patrulha', c, { escorts: 2 });
+    }
+    if (sys.faction === 'pirata' && ((dng >= 4 && Math.random() < 0.75) || (dng === 3 && Math.random() < 0.45))) this.spawnCapital('matriarca', 'pirata', far(3200).clone(), { escorts: 2 });
+  }
+  spawnCapital(type, fac, pos, opts = {}) {
+    if (!SHIP_TYPES[type] || !SHIP_TYPES[type].capital) type = 'cruzador';
+    const dng = this.sys ? this.sys.danger : 2, d = SHIP_TYPES[type];
+    const name = opts.name || (fac === 'pirata' ? `${d.nome} · ${pickR(PIRATE_GANGS)}` : fac === 'patrulha' ? `${d.nome} · Frota Colonial` : fac === 'mercante' ? `${d.nome} · ${pickR(TRADERS)}` : d.nome);
+    const s = new Ship(type, fac, { statMul: opts.statMul || (0.85 + 0.06 * dng), dmgMul: opts.dmgMul || (0.6 + 0.08 * dng), rateMul: 1.4, name, missiles: Math.ceil(d.missiles * 0.5) });
+    s.pos.copy(pos); s.quat.setFromEuler(_e1.set(0, opts.yaw != null ? opts.yaw : rand(0, TAU), 0));
+    for (const p of this.planets) { const m = p.radius * 1.4 + s.radius + 200; _v1.subVectors(s.pos, p.pos); const d = _v1.length(); if (d < m) s.pos.copy(p.pos).addScaledVector(_v1.divideScalar(d || 1), m); }
+    if (this.station && s.pos.distanceTo(this.station.pos) < s.radius + 500) s.pos.addScaledVector(_v1.subVectors(s.pos, this.station.pos).normalize(), s.radius + 500);
+    s.ai = new CapitalAI(s, fac); s.capital = true; this.scene.add(s.root); this.ships.push(s);
+    const n = opts.escorts || 0, ef = opts.escortFaction || fac;
+    for (let i = 0; i < n; i++) {
+      const et = opts.escortType || (fac === 'pirata' ? (i % 2 ? 'canhoneira' : 'corsario') : fac === 'patrulha' ? (i % 2 ? 'corsario' : 'corveta') : 'corveta');
+      const side = i % 2 ? 1 : -1, off = new V3(side * (s.ext.x + 70 + i * 25), rand(-15, 25), -s.ext.z * 0.3 + i * 40);
+      const e = this.makeNPC(et, ef, _v1.copy(off).applyQuaternion(s.quat).add(s.pos));
+      e.ai.leader = s; e.ai.offset.copy(off); e.quat.copy(s.quat); e.escortOf = s;
+    }
+    if (opts.warp) { FX.ring(s.pos, s.radius * 2.5, 0x9ad8ff, 1.6); FX.flash(s.pos, 60000, 0x9ad8ff); Sfx.jumpBoom(); }
+    Bus.emit('capital:spawned', s, this);
+    return s;
+  }
+  // caça lançado pelo hangar de uma capital
+  launchFighter(cap, target) {
+    const d = cap.def; if (!cap.hangarDef || !d.launch) return null;
+    const hs = cap.subs.find(x => x.kind === 'hangar'), br = cap.subs.find(x => x.kind === 'ponte');
+    if (!hs || !hs.alive || (br && !br.alive && !cap.forceLaunch)) return null;
+    cap.fighters = cap.fighters.filter(f => f.alive);
+    if (!cap.forceLaunch && (cap.fighters.length >= (d.launchMax || 3) || cap.launchedN >= (d.launchTotal || 6))) return null;
+    if (this.ships.length > 26) return null;
+    const type = d.launch[cap.launchedN % d.launch.length]; cap.launchedN++;
+    _v1.copy(cap.hangarDef.p).applyQuaternion(cap.quat).add(cap.pos); _v2.copy(cap.hangarDef.d).applyQuaternion(cap.quat);
+    const f = this.makeNPC(type, cap.faction, _v1, `${SHIP_TYPES[type].nome} · ala da ${d.nome}`);
+    f.quat.setFromUnitVectors(_v3.set(0, 0, -1), _v2); f.vel.copy(cap.vel).addScaledVector(_v2, 130); f.throttle = 1; f.noCollT = G.time + 2.5;
+    if (target && target.alive) { f.target = target; f.ai.state = 'attack'; }
+    f.ai.home.copy(cap.pos); cap.fighters.push(f);
+    if (_v1.distanceToSquared(camera.position) < 3000 * 3000) { FX.flash(_v1, 6000, cap.faction === 'pirata' ? 0x9dff6a : 0x6fd0ff); FX.sparks(_v1, COL.spark, 8, 30, 1.2); }
+    return f;
   }
   events(dt) {
     const npcs = this.ships.length - 1, nt = G.d.notoriety;
@@ -2894,6 +3780,11 @@ class SpaceMode {
       const roll = Math.random();
       if (roll < 0.45) { const s = this.makeNPC(Math.random() < 0.8 ? 'mula' : 'corsario', 'mercante', this.lanePoint().clone()); s.ai.wp.copy(this.lanePoint()); FX.ring(s.pos, 80, 0x9ad8ff, 1); G.msg(`Sinal de transponder: ${s.name} chegou ao sistema. Carga a bordo.`, 'info'); }
       else if (roll < 0.75) { this.player.fwd(_v1); const c = _v2.copy(this.player.pos).addScaledVector(_v1, 1600).add(randDir(_v3).multiplyScalar(500)).clone(); this.spawnGroup('pirata', 1 + Math.floor(rand(0, 2.2)), c, true); G.msg('Piratas rivais saltaram por perto. A concorrência é desleal.', 'warn'); }
+      else if (this.station && nt >= 4 && Math.random() < 0.35 && !this.ships.some(o => o.capital && o.faction === 'patrulha')) {
+        this.player.fwd(_v1); const c = _v2.copy(this.player.pos).addScaledVector(_v1, 2600).add(randDir(_v3).multiplyScalar(600)).clone();
+        const cap = this.spawnCapital('cruzador', 'patrulha', c, { escorts: 2, warp: true }); cap.target = this.player;
+        G.msg(`A Frota Colonial mandou um cruzador atrás de você: ${cap.name}. Sinta-se importante.`, 'warn');
+      }
       else if (this.station) { this.spawnGroup('patrulha', 2, this.station.pos.clone().add(randDir(_v2).multiplyScalar(1200)), true); G.msg('Uma patrulha colonial entrou no sistema.', 'info'); }
     }
   }
@@ -2903,25 +3794,33 @@ class SpaceMode {
     for (const o of this.ships) {
       if (o === s || !o.alive || o.disabled || !hostile(s.faction, o.faction)) continue;
       if (o.isPlayer && this.station && o.pos.distanceTo(this.station.pos) < 700) continue;
-      let d = o.pos.distanceTo(s.pos); if (role === 'cacador' && o.isPlayer) d *= 0.2;
+      if (o.isPlayer && s.jammedT > 0) continue;
+      let d = o.pos.distanceTo(s.pos); if (o.def.stealth && o.isPlayer && role !== 'turret') d /= (1 - o.def.stealth) * (G.time - o.lastHit < 4 ? 2 : 1);
+      if (o.isPlayer) d /= playerSig();
+      if (role === 'cacador' && o.isPlayer) d *= 0.2;
       if (d < bd) { bd = d; best = o; }
     }
     return best;
   }
   turretTarget(s) {
-    if (s.target && s.target.alive && !s.target.disabled && hostile(s.faction, s.target.faction) && s.target.pos.distanceTo(s.pos) < 850) return s.target;
-    if (!s._ttT || G.time > s._ttT) { s._ttT = G.time + 0.5; s._tt = this.findTarget(s, 750, 'turret'); }
+    const R = s.capital ? 1400 : 850;
+    if (s.jammedT > 0) { const t = s.target && s.target.alive && !s.target.isPlayer && hostile(s.faction, s.target.faction) && s.target.pos.distanceTo(s.pos) < R ? s.target : null; return t; }
+    if (s.target && s.target.alive && !s.target.disabled && hostile(s.faction, s.target.faction) && s.target.pos.distanceTo(s.pos) < R) return s.target;
+    const ag = s.aggressor; // autodefesa: quem atirou recentemente, mesmo sem hostilidade declarada
+    if (ag && ag.alive && G.time - s.aggrT < 25 && ag.pos.distanceTo(s.pos) < R && (ag.isPlayer || hostile(s.faction, ag.faction))) return ag;
+    if (!s._ttT || G.time > s._ttT) { s._ttT = G.time + 0.5; s._tt = this.findTarget(s, s.capital ? 1300 : 750, 'turret'); }
     return s._tt && s._tt.alive ? s._tt : null;
   }
   avoid(s, out) {
     for (const p of this.planets) { const d = s.pos.distanceTo(p.pos); if (d < p.radius + 260 + s.radius) { out.subVectors(s.pos, p.pos).normalize(); return true; } }
     if (s.pos.length() < this.sunR + 500) { out.copy(s.pos).normalize(); return true; }
-    if (this.station && s.pos.distanceTo(this.station.pos) < 200) { out.subVectors(s.pos, this.station.pos).normalize(); return true; }
+    if (this.station && s.pos.distanceTo(this.station.pos) < 200 + (s.capital ? s.radius * 1.5 : 0)) { out.subVectors(s.pos, this.station.pos).normalize(); return true; }
+    if (!s.capital && s.ai && s.ai.state === 'patrol') for (const o of this.ships) if (o.capital && o !== s && o.pos.distanceToSquared(s.pos) < (o.radius + 40) * (o.radius + 40)) { out.subVectors(s.pos, o.pos).normalize(); return true; }
     return false;
   }
   despawn(s, msg) {
     if (!s.alive) return; s.alive = false; s.dispose(); this.ships.splice(this.ships.indexOf(s), 1);
-    if (this.player.target === s) this.player.target = null;
+    if (this.player.target === s) { this.player.target = null; this.player.targetSub = null; }
     if (msg && s.pos.distanceTo(this.player.pos) < 6000) G.msg(msg, 'info');
   }
   onShipDestroyed(s, src, why) {
@@ -2929,12 +3828,14 @@ class SpaceMode {
     Bus.emit('ship:destroyed', s, src, this);
     s.dispose();
     if (s.isPlayer) { G.playerDied('space'); return; }
-    if (this.player.target === s) this.player.target = null;
+    if (this.player.target === s) { this.player.target = null; this.player.targetSub = null; }
+    if (this.boarding && this.boarding.ship === s && this.abortBoarding) this.abortBoarding(`A ${s.name} explodiu. Adeus, prêmio.`);
     const L = { mercante: [['especiarias', 1, 4], ['tecnologia', 0, 2], ['contrabando', 0, 2], ['minerio', 0, 2]], pirata: [['sucata', 1, 3], ['contrabando', 0, 2], ['tecnologia', 0, 1]], cacador: [['tecnologia', 1, 2], ['sucata', 1, 2]], patrulha: [['tecnologia', 1, 3], ['sucata', 1, 2]] }[s.faction] || [];
-    const k = s.type === 'mula' ? 1.8 : s.type === 'leviata' ? 2.2 : 1;
+    const k = s.capital ? 7 : s.type === 'mula' ? 1.8 : s.type === 'leviata' || s.type === 'corveta' ? 2.2 : s.type === 'canhoneira' ? 1.5 : 1;
     for (const [g, a, b] of L) { const q = Math.round(rand(a, b) * k); if (q > 0) this.spawnPickup(g, q, s.pos, randDir(_v2).multiplyScalar(rand(5, 25)).add(_v3.copy(s.vel).multiplyScalar(0.3))); }
     const cr = Math.round(rand(90, 220) * (1 + this.sys.danger * 0.35) * k * (s.faction === 'cacador' ? 1.6 : 1));
     this.spawnPickup('creditos', cr, s.pos, randDir(_v2).multiplyScalar(10));
+    if (s.capital) for (let i = 0; i < 4; i++) this.spawnPickup(pickR(['tecnologia', 'contrabando', 'sucata', 'tecnologia']), Math.ceil(rand(1, 4)), _v1.copy(s.pos).add(randDir(_v3).multiplyScalar(s.radius * 0.4)), randDir(_v2).multiplyScalar(rand(8, 30)));
     if (src && src.isPlayer) { G.d.stats.kills++; G.msg(`${s.name} destruída${why ? ' ' + why : ''}. Recolha o saque.`, 'good'); }
     else if (why) G.msgNear(s, `${s.name} explodiu ${why}.`);
   }
@@ -2942,6 +3843,13 @@ class SpaceMode {
     for (const s of this.ships) {
       if (s === p.owner || !s.alive || s.faction === p.faction) continue;
       if (s.pos.distanceToSquared(p.pos) > (s.radius + 60) * (s.radius + 60) + p.vel.lengthSq() * 0.0009) continue;
+      if (s.capital) { if (this.capitalHit(s, p)) return true; continue; }
+      if (s.grande && s.subs && !s.disabled && s.subs[0].alive && segHit(p.prev, p.pos, s.subs[0].pos, s.subs[0].r) >= 0) {
+        const pt = HITP.clone(); s.damageSub(s.subs[0], p.dmg, p.owner, pt);
+        if (p.d.homing || p.type === 'canhao') FX.explosion(pt, p.d.homing ? 0.6 : 0.2);
+        if (p.owner && p.owner.isPlayer) G.hitMarker();
+        return true;
+      }
       if (segHit(p.prev, p.pos, s.pos, s.radius * 1.05) >= 0) {
         const pt = HITP.clone(); s.damage(p.dmg, p.owner, pt);
         if (p.d.homing || p.type === 'canhao') FX.explosion(pt, p.d.homing ? 0.6 : 0.2);
@@ -2957,6 +3865,41 @@ class SpaceMode {
     if (this.station && p.pos.distanceToSquared(this.station.pos) < 60 * 60) { FX.sparks(p.pos, COL.spark, 4, 20); return true; }
     return false;
   }
+  // tiro contra capital: subsistemas (esferas) e casco (caixas) no espaço local da nave
+  capitalHit(s, p) {
+    _q2.copy(s.quat).invert();
+    const a = _cv1.copy(p.prev).sub(s.pos).applyQuaternion(_q2), b = _cv2.copy(p.pos).sub(s.pos).applyQuaternion(_q2);
+    let best = null, bt = 2, bb = 2;
+    for (const sub of s.subs) { if (!sub.alive) continue; const t = segHit(a, b, sub.lp, sub.r); if (t >= 0 && t < bt) { bt = t; best = sub; } }
+    for (const x of s.boxes) { const t = segBox(a, b, x); if (t >= 0 && t < bb) bb = t; }
+    if (!best && bb > 1) return false;
+    const useSub = best && bt <= bb + 0.03, t = useSub ? bt : bb;
+    const pt = _cv3.copy(a).lerp(b, t).applyQuaternion(s.quat).add(s.pos).clone();
+    if (useSub) s.damageSub(best, p.dmg, p.owner, pt); else s.damage(p.dmg, p.owner, pt);
+    if (p.d.homing || p.type === 'canhao' || p.type === 'pesada' || p.type === 'plasma') FX.explosion(pt, p.d.homing ? 0.8 : 0.25);
+    if (p.owner && p.owner.isPlayer) G.hitMarker();
+    if (p.owner && p.owner.alive && p.owner.faction !== s.faction && (p.owner.isPlayer || hostile(s.faction, p.owner.faction))) { s.aggressor = p.owner; s.aggrT = G.time; }
+    return true;
+  }
+  // empurra uma nave para fora das caixas de casco de uma capital
+  capPush(c, o) {
+    const R = c.radius + o.radius; if (c.pos.distanceToSquared(o.pos) > R * R) return;
+    if (o.noCollT && G.time < o.noCollT) return;
+    _q2.copy(c.quat).invert(); const L = _cv1.copy(o.pos).sub(c.pos).applyQuaternion(_q2), pr = o.capital ? o.radius * 0.5 : o.radius * 0.7;
+    let hit = false;
+    for (const x of c.boxes) {
+      const dx = L.x - x[0], dy = L.y - x[1], dz = L.z - x[2], px = x[3] + pr - Math.abs(dx), py = x[4] + pr - Math.abs(dy), pz = x[5] + pr - Math.abs(dz);
+      if (px <= 0 || py <= 0 || pz <= 0) continue;
+      hit = true;
+      if (px < py && px < pz) { L.x += Math.sign(dx || 1) * px; _cv2.set(Math.sign(dx || 1), 0, 0); }
+      else if (py < pz) { L.y += Math.sign(dy || 1) * py; _cv2.set(0, Math.sign(dy || 1), 0); }
+      else { L.z += Math.sign(dz || 1) * pz; _cv2.set(0, 0, Math.sign(dz || 1)); }
+    }
+    if (!hit) return;
+    o.pos.copy(L.applyQuaternion(c.quat)).add(c.pos); _cv2.applyQuaternion(c.quat);
+    const rv = _cv3.subVectors(o.vel, c.vel).dot(_cv2);
+    if (rv < 0) { o.vel.addScaledVector(_cv2, -rv * 1.3); if (-rv > 28) { o.damage(-rv * 0.35, c, o.pos); if (o.isPlayer) G.shake(0.5); } }
+  }
   collide(s, dt) {
     for (const p of this.planets) {
       const d = s.pos.distanceTo(p.pos), m = p.radius + s.radius;
@@ -2971,6 +3914,7 @@ class SpaceMode {
     }
     if (this.belt && this.inBelt(s.pos, 60)) for (const a of this.asteroids) {
       if (!a.alive) continue; const m = a.r + s.radius * 0.8, d2 = a.pos.distanceToSquared(s.pos);
+      if (d2 < m * m && s.capital && a.r < 45) { this.hitAsteroid(a, 1e6, a.pos); continue; }
       if (d2 < m * m) { const d = Math.sqrt(d2); _v1.subVectors(s.pos, a.pos).divideScalar(d || 1); s.pos.copy(a.pos).addScaledVector(_v1, m + 0.5); const vn = s.vel.dot(_v1); if (vn < 0) { s.vel.addScaledVector(_v1, -vn * 1.4); if (-vn > 25) s.damage(-vn * 0.25, null, s.pos); if (s.isPlayer) G.shake(0.4); } }
     }
   }
@@ -2997,17 +3941,25 @@ class SpaceMode {
     c.boost = key('ShiftLeft') || key('ShiftRight');
     c.fire1 = Input.l; c.fire2 = Input.rPressed;
     s.fwd(_v1); s.aimPoint = null;
-    const t = s.target;
+    const t = s.target, ts = s.targetSub && s.targetSub.alive && s.targetSub.ship === t ? s.targetSub : null, tp = ts ? ts.pos : t && t.pos;
     if (t && t.alive) {
-      const dist = t.pos.distanceTo(s.pos), tt = dist / PT.laser.speed;
-      this.leadPt = (this.leadPt || new V3()).copy(t.pos).addScaledVector(_v2.subVectors(t.vel, s.vel), tt);
+      const dist = tp.distanceTo(s.pos), tt = dist / PT.laser.speed;
+      this.leadPt = (this.leadPt || new V3()).copy(tp).addScaledVector(_v2.subVectors(t.vel, s.vel), tt);
       _v3.subVectors(this.leadPt, s.pos).normalize();
       if (_v3.dot(_v1) > (Touch.enabled ? 0.955 : 0.985)) { s.aimPt.copy(this.leadPt); s.aimPoint = s.aimPt; }
     }
     if (!s.aimPoint) { s.aimPt.copy(s.pos).addScaledVector(_v1, 700); s.aimPoint = s.aimPt; }
   }
   selectTarget() {
-    const s = this.player; s.fwd(_v1); const cand = [];
+    const s = this.player;
+    // alvo é uma capital: T alterna entre os subsistemas vivos (e depois volta para a nave inteira)
+    if (s.target && s.target.alive && s.target.subs && !s.target.disabled && s.target.pos.distanceTo(s.pos) < 6000 && !this.subCycleDone) {
+      const subs = s.target.subs.filter(x => x.alive), cur = s.targetSub && s.targetSub.alive ? subs.indexOf(s.targetSub) : -1;
+      if (subs.length && cur < subs.length - 1) { s.targetSub = subs[cur + 1]; Sfx.ui(); return; }
+      if (subs.length) { s.targetSub = null; Sfx.ui(); this.subCycleDone = true; G.msg('Mirando o casco inteiro. T de novo troca de alvo.', 'info'); return; }
+    }
+    this.subCycleDone = false; s.targetSub = null;
+    s.fwd(_v1); const cand = [];
     for (const o of this.ships) {
       if (o === s || !o.alive) continue; _v2.subVectors(o.pos, s.pos); const d = _v2.length(); if (d > 5000) continue;
       const dot = _v2.normalize().dot(_v1); if (dot < 0.2) continue;
@@ -3018,8 +3970,11 @@ class SpaceMode {
       let best = null, bd = 6000; for (const o of this.ships) { if (o === s || !o.alive || o.disabled || !hostile(o.faction, 'jogador')) continue; const d = o.pos.distanceTo(s.pos); if (d < bd) { bd = d; best = o; } }
       s.target = best; if (best) { Sfx.ui(); G.msg(`Alvo mais próximo: ${best.name} (${fmtDist(bd)}).`, 'info'); } else G.msg('Nenhum alvo por perto.', 'info'); return;
     }
-    let i = 0; if (cand[0].o === s.target && cand.length > 1) { const j = cand.findIndex(c => c.o === s.target); i = (j + 1) % cand.length; }
+    let i = 0; const j = cand.findIndex(c => c.o === s.target); if (j >= 0 && cand.length > 1) i = (j + 1) % cand.length;
     s.target = cand[i].o; Sfx.ui();
+    if (s.target.grande && s.target.subs && Sfx.gate('grandeHint', 30000)) G.msg(`${s.target.def.nome}: nave grande. Aperte ${Touch.enabled ? 'ALVO' : 'T'} de novo para mirar o BLOCO DE MOTORES: destruí-lo desativa a nave e você pode roubá-la.`, 'info');
+    else if (!s.target.capital && !s.target.grande && Sfx.gate('stealHint', 60000)) G.msg('Dica: abaixo de 15% de casco a nave fica DESATIVADA. Pare de atirar, encoste e aborde para roubá-la.', 'info');
+    if (s.target.capital && Sfx.gate('capHint', 20000)) G.msg(s.target.shield > 0 ? `Capital na mira: ${s.target.name}. Aperte T para mirar os SUBSISTEMAS. Comece pelos geradores de escudo.` : `Capital na mira: ${s.target.name}. T alterna entre os subsistemas.`, 'info');
   }
   cruiseBlock() {
     const s = this.player;
@@ -3046,6 +4001,7 @@ class SpaceMode {
       if (hit('KeyF')) this.interact();
       if (hit('KeyL')) {
         if (this.autoLand) { this.autoLand = null; G.msg('Piloto automático desligado.', 'info'); }
+        else if (s.capital) { G.msg('Naves capitais não pousam. Troque de nave no hangar de um Porto Livre.', 'warn'); Sfx.deny(); }
         else { const p = this.nearPlanet(3.2); if (p) { this.autoLand = p; this.cruise = false; G.msg(`Piloto automático: mergulhando em ${p.nome}. Mexa no manche ou freie para assumir.`, 'info'); Sfx.ui(); } else { G.msg('Nenhum planeta perto o bastante. Aproxime-se (o cruzeiro ajuda).', 'warn'); Sfx.deny(); } }
       }
       if (this.autoLand && !this.entry) {
@@ -3065,14 +4021,18 @@ class SpaceMode {
     }
     // colisão nave-nave (empurrão)
     for (let i = 0; i < this.ships.length; i++) for (let j = i + 1; j < this.ships.length; j++) {
-      const a = this.ships[i], b = this.ships[j], m = (a.radius + b.radius) * 0.8; _v1.subVectors(a.pos, b.pos); const d = _v1.length();
+      const a = this.ships[i], b = this.ships[j];
+      if (a.capital !== b.capital) { if (a.capital) this.capPush(a, b); else this.capPush(b, a); continue; }
+      const m = (a.radius + b.radius) * 0.8; _v1.subVectors(a.pos, b.pos); const d = _v1.length();
       if (d < m && d > 0.01) {
         _v1.divideScalar(d); const push = (m - d) * 0.5; a.pos.addScaledVector(_v1, push); b.pos.addScaledVector(_v1, -push);
         const rv = _v2.subVectors(a.vel, b.vel).dot(_v1); if (rv < 0) { a.vel.addScaledVector(_v1, -rv * 0.6); b.vel.addScaledVector(_v1, rv * 0.6); if (-rv > 30) { a.damage(-rv * 0.2, b, a.pos); b.damage(-rv * 0.2, a, b.pos); } }
       }
     }
+    if (s.capital && s.alive && !title) this.capitalHardDeck(s);
     if (!title) this.updateEntry(dt);
     if (G.mode !== this) return;
+    if (!title && this.fleetUpdate) this.fleetUpdate(dt);
     this.proj.update(dt, this);
     this.updatePickups(dt);
     if (!title) this.events(dt);
@@ -3092,11 +4052,26 @@ class SpaceMode {
     Sfx.engine(clamp(Math.abs(s.throttle) + (this.cruise ? 0.6 : 0), 0, 1.4), s.boosting, s.alive && !title);
     if (!title) Bus.emit('space:update', this, dt);
   }
+  // capitais não entram na atmosfera: um "teto" invisível as mantém em órbita
+  capitalHardDeck(s) {
+    for (const p of this.planets) {
+      _v1.subVectors(s.pos, p.pos); const d = _v1.length(), lim = p.radius * 1.36;
+      if (d < lim) {
+        _v1.divideScalar(d); s.pos.copy(p.pos).addScaledVector(_v1, lim); const vn = s.vel.dot(_v1); if (vn < 0) s.vel.addScaledVector(_v1, -vn);
+        this.autoLand = null; G.warn('NAVE CAPITAL: SEM REENTRADA ATMOSFÉRICA');
+        if (Sfx.gate('capAtm', 6000)) G.msg('Uma nave deste tamanho não pousa: pegue uma nave menor no hangar para descer.', 'warn');
+      }
+    }
+  }
   nearPlanet(k = 2.0) { let best = null, bd = 1e9; for (const p of this.planets) { const d = p.pos.distanceTo(this.player.pos) / p.radius; if (d < k && d < bd) { bd = d; best = p; } } return best; }
   // reentrada atmosférica contínua: plasma, tremor, céu do planeta tomando a tela
+  dockRange() { return 330 + (this.player.capital ? this.player.radius * 1.6 : 0); }
   interact() {
     const s = this.player;
-    if (this.station && s.pos.distanceTo(this.station.pos) < 330) { if (s.vel.length() > 90) { G.msg('Rápido demais para atracar. Reduza a velocidade.', 'warn'); return; } G.dock(); return; }
+    if (this.boarding || this.reboot) { G.msg(this.boarding ? 'A abordagem já está em curso. Aguente firme perto da eclusa!' : 'Religando os sistemas… aguente aí.', 'info'); return; }
+    if (this.station && s.pos.distanceTo(this.station.pos) < this.dockRange()) { if (s.vel.length() > 90) { G.msg('Rápido demais para atracar. Reduza a velocidade.', 'warn'); return; } G.dock(); return; }
+    const cap = this.boardableNear && this.boardableNear(); if (cap) { this.startBoarding(cap); return; }
+    const der = this.derelictNear && this.derelictNear(); if (der) { this.startReboot(der); return; }
     for (const o of this.ships) if (o !== s && o.alive && o.disabled && o.pos.distanceTo(s.pos) < o.radius + s.radius + 45) { G.capture(o, this); return; }
     for (const w of this.wrecks) if (!w.looted && w.pos.distanceTo(s.pos) < 80) { G.lootWreck(w, this); return; }
     G.msg('Nada para interagir aqui.', 'info');
@@ -3124,10 +4099,11 @@ class SpaceMode {
       camera.position.set(s.pos.x + Math.cos(this.titleAng) * r, s.pos.y + r * 0.3, s.pos.z + Math.sin(this.titleAng) * r);
       camera.lookAt(s.pos); camera.fov = 55; camera.updateProjectionMatrix(); return;
     }
-    if (s.alive) this.camQ.slerp(s.quat, 1 - Math.exp(-dt * (s.radius > 12 ? 5 : 8)));
-    const dist = s.radius * 2.7 + 10 + (s.boosting ? 3 : 0), h = s.radius * 0.75 + 2.4;
+    if (s.alive) this.camQ.slerp(s.quat, 1 - Math.exp(-dt * (s.capital ? 3 : s.radius > 12 ? 5 : 8)));
+    const dist = s.capital ? s.ext.z * 1.75 + 40 : s.radius * 2.7 + 10 + (s.boosting ? 3 : 0), h = s.capital ? s.ext.y * 2.3 + 24 : s.radius * 0.75 + 2.4;
     if (s.alive) this.camPos.set(0, h, dist).applyQuaternion(this.camQ).add(s.pos);
     camera.position.copy(this.camPos); camera.quaternion.copy(this.camQ);
+    if (s.capital) camera.rotateX(-0.28);
     G.applyShake(camera, dt);
     const tf = 68 + (innerHeight > innerWidth ? 16 : 0) + (this.entry ? this.entry.heat * 14 : 0) + (s.boosting ? 9 : 0) + (this.cruise ? 16 : 0) + (this.jump ? (1 - this.jump.t / this.jump.total) * 30 : 0);
     camera.fov = damp(camera.fov, tf, 3, dt); camera.updateProjectionMatrix();
@@ -3136,7 +4112,7 @@ class SpaceMode {
     const s = this.player, H = HUD;
     H.bars(s.hull, s.maxHull, s.shield, s.maxShield, s.energy, s.st.energy);
     const spd = s.vel.length(); this.safe = this.station_safe();
-    H.speed(spd, 'm/s', [this.cruise ? 'CRUZEIRO' : '', s.boosting ? 'IMPULSO' : '', s.assist ? 'ASSIST.' : 'INÉRCIA', this.safe ? 'ZONA SEGURA' : ''].filter(Boolean).join(' · '), s.throttle);
+    H.speed(spd, 'm/s', [this.cruise ? 'CRUZEIRO' : '', s.boosting ? 'IMPULSO' : '', s.assist ? 'ASSIST.' : 'INÉRCIA', this.safe ? 'ZONA SEGURA' : '', s.capital ? this.capStatus(s) : ''].filter(Boolean).join(' · '), s.throttle);
     H.common(`MÍSSEIS ${s.missiles}/${s.st.missiles}`, `${s.name}`);
     H.loc(this.sys.nome, `${this.gal.nome} · ${this.sys.star.nome} · Perigo ${'▲'.repeat(this.sys.danger)}`);
     H.route();
@@ -3147,29 +4123,46 @@ class SpaceMode {
     H.vcur(innerWidth / 2 + this.vc.x * R, innerHeight / 2 + this.vc.y * R, true);
     // alvo
     const t = s.target;
+    if (s.targetSub && (!s.targetSub.alive || s.targetSub.ship !== t)) s.targetSub = null;
+    const ts = s.targetSub;
     if (t && t.alive) {
-      const d = t.pos.distanceTo(s.pos);
-      H.target(t.name, FACTIONS[t.faction].nome + (t.disabled ? ' · DESATIVADA' : hostile(t.faction, 'jogador') ? ' · HOSTIL' : ' · neutro'), t.shield / t.maxShield, Math.max(0, t.hull) / t.maxHull, fmtDist(d));
-      H.tbox(t.pos, t.radius, t.disabled ? '#8dff7a' : hostile(t.faction, 'jogador') ? '#ff4d3a' : '#e8e0d0');
-      H.lead(this.leadPt && d < 1500 ? this.leadPt : null);
+      const d = t.pos.distanceTo(s.pos), hos = hostile(t.faction, 'jogador') || (t.capital && t.aggressor === s);
+      const crit = !t.capital && !t.disabled && t.canDisable && t.hull < t.maxHull * 0.4;
+      const st = t.capital && t.boardable ? ' · NEUTRALIZADA' : t.disabled ? ' · DESATIVADA · ABORDE!' : crit ? ' · CASCO CRÍTICO' : hos ? ' · HOSTIL' : ' · neutro';
+      if (crit && !t._critMsg && d < 2500) { t._critMsg = true; G.msg(`Casco crítico na ${t.name}: desative sem destruir para roubar. ${t.grande && t.subs && t.subs[0].alive ? 'Mire o bloco de motores (' + (Touch.enabled ? 'ALVO' : 'T') + ').' : 'Mais um ou dois tiros leves e pare.'}`, 'warn'); }
+      H.target(ts ? `${t.def.nome} ▸ ${ts.nome}` : t.name, (FACTIONS[t.faction] ? FACTIONS[t.faction].nome : t.faction) + st, t.maxShield > 0 ? t.shield / t.maxShield : 0, Math.max(0, t.hull) / t.maxHull, fmtDist(ts ? ts.pos.distanceTo(s.pos) : d));
+      const col = t.disabled || t.boardable ? '#8dff7a' : hos ? '#ff4d3a' : '#e8e0d0';
+      if (ts) H.tbox(ts.pos, ts.r * 1.3, '#ffb454'); else H.tbox(t.pos, t.capital ? t.ext.z * 0.75 : t.radius, col);
+      H.lead(this.leadPt && d < 1500 + (t.capital ? t.radius : 0) ? this.leadPt : null);
     } else { H.target(null); H.tbox(null); H.lead(null); }
+    if (this.subsHUD) this.subsHUD(t && t.alive && t.subs && !t.disabled ? t : null, ts);
     // marcadores
     Markers.begin();
     for (const p of this.planets) Markers.add(p.pos, `${p.nome} · ${BIOMES[p.biome].nome} · ${fmtDist(Math.max(0, p.pos.distanceTo(s.pos) - p.radius))}`, G.d.planetsVisited[`${this.gi}-${this.si}-${p.idx}`] ? '#8dff7a' : '#9fd8ff');
     if (this.station) Markers.add(this.station.pos, `${this.station.nome} · ${fmtDist(this.station.pos.distanceTo(s.pos))}`, '#ffb454');
-    for (const w of this.wrecks) { const d = w.pos.distanceTo(s.pos); if (d < 5000 && !w.looted) Markers.add(w.pos, `Destroço · ${fmtDist(d)}`, '#d0a0ff', d < 2500); }
+    for (const w of this.wrecks) { const d = w.pos.distanceTo(s.pos); if (d < 5000 && !w.looted && (String(w.id)[0] !== 'c' || d < 450)) Markers.add(w.pos, `Destroço · ${fmtDist(d)}`, '#d0a0ff', d < 2500); }
     let threats = 0;
     for (const o of this.ships) {
       if (o === s || !o.alive) continue; const d = o.pos.distanceTo(s.pos);
-      if (o.disabled) { Markers.add(o.pos, `ABORDAR · ${fmtDist(d)}`, '#8dff7a'); continue; }
+      if (o.disabled) { Markers.add(o.pos, `ABORDAR · ${o.def.nome} · ${fmtDist(d)}`, '#8dff7a', d < 4000); continue; }
+      if (o === t && o.grande && o.subs && o.subs[0].alive && o.subs[0] !== ts && d < 2000) Markers.add(o.subs[0].pos, '', '#ffb454', false, 'sub');
+      if (o.capital) {
+        if (o.boardable) { if (!this.boarding) Markers.add(o.airlockPos, `ECLUSA · ${o.def.nome} · ${fmtDist(o.airlockPos.distanceTo(s.pos))}`, '#8dff7a', true); continue; }
+        const hos = hostile(o.faction, 'jogador') || o.aggressor === s;
+        if (d < 9000) Markers.add(o.pos, `${o.def.nome.toUpperCase()} · ${fmtDist(d)}`, o === t ? '#ffffff' : hos ? '#ff7a5a' : '#e8e0d0', d < 6000, 'cap');
+        if (hos && d < 2500) threats += 2;
+        if (o === t && d < 3000) for (const sb of o.subs) if (sb.alive && sb !== ts) Markers.add(sb.pos, '', sb.kind === 'escudo' ? '#6fe3ff' : '#ffb454', false, 'sub');
+        continue;
+      }
       const hos = hostile(o.faction, 'jogador');
       if (hos && d < 3500) {
         if (d < 2500) threats++;
         Markers.add(o.pos, fmtDist(d), o === s.target ? '#ffffff' : '#ff4d3a', true, 'ship');
         if (!o._seen && d < 2200) { o._seen = true; Sfx.contact(); if (Sfx.gate('contactMsg', 5000)) G.msg(`Contato hostil: ${o.name} a ${fmtDist(d)}.`, 'warn'); }
-      } else if (!hos && d < 1600 && o.faction === 'mercante') Markers.add(o.pos, fmtDist(d), '#e8e0d0', false, 'ship');
+      } else if (!hos && d < 1600 && (o.faction === 'mercante' || o.faction === 'jogador')) Markers.add(o.pos, fmtDist(d), o.faction === 'jogador' ? '#ffb454' : '#e8e0d0', false, 'ship');
     }
     HUD.txt('threat', threats ? `⚠ ${threats} HOSTI${threats > 1 ? 'S' : 'L'} POR PERTO` : '');
+    if (this.fleetMarkers) this.fleetMarkers(s);
     Bus.emit('space:hud', this);
     Markers.end();
     // radar
@@ -3177,29 +4170,38 @@ class SpaceMode {
     for (const o of this.ships) {
       if (o === s) continue; _v4.subVectors(o.pos, s.pos);
       const b = radarBlip({}, _v4, _v1, _v2, _v3, range);
-      const hos = !o.disabled && hostile(o.faction, 'jogador');
-      b.col = o.disabled ? '#8dff7a' : hos ? '#ff4d3a' : o.faction === 'mercante' ? '#e8e0d0' : '#6fb0ff'; b.s = 5 + o.radius * 0.12; b.ring = o === s.target;
-      if (hos) { b.shape = 'tri'; b.hot = o.target === s; } blips.push(b);
+      const hos = !o.disabled && !o.boardable && (hostile(o.faction, 'jogador') || (o.capital && o.aggressor === s));
+      b.col = o.disabled || o.boardable ? '#8dff7a' : hos ? '#ff4d3a' : o.faction === 'mercante' ? '#e8e0d0' : o.faction === 'jogador' ? '#ffb454' : '#6fb0ff'; b.s = 5 + o.radius * 0.12; b.ring = o === s.target;
+      if (o.capital) { b.shape = 'cap'; b.s = 8; b.hot = hos && o.target === s; }
+      else if (hos) { b.shape = 'tri'; b.hot = o.target === s; }
+      blips.push(b);
     }
     for (const p of this.pickups) { _v4.subVectors(p.pos, s.pos); if (_v4.length() < range) { const b = radarBlip({}, _v4, _v1, _v2, _v3, range); b.col = '#ffd040'; b.s = 3; b.shape = 'sq'; blips.push(b); } }
     if (this.station) { _v4.subVectors(this.station.pos, s.pos); const b = radarBlip({}, _v4, _v1, _v2, _v3, range); b.col = '#ffb454'; b.s = 6; b.shape = 'sq'; blips.push(b); }
     for (const p of this.planets) { _v4.subVectors(p.pos, s.pos); const b = radarBlip({}, _v4, _v1, _v2, _v3, range); b.col = '#4a90ff'; b.s = 7; b.h = 0; blips.push(b); }
+    if (this.fleetBlips) this.fleetBlips(blips, _v1, _v2, _v3, range);
     Radar.draw(blips, '2,5 km');
     // prompts
     let pr = null;
     if (this.jump) H.cmsg(`SALTO EM ${Math.max(0, this.jump.t).toFixed(1)}`);
     else if (this.entry) H.cmsg('ENTRANDO NA ATMOSFERA');
     else H.cmsg('');
-    if (this.station && s.pos.distanceTo(this.station.pos) < 330) pr = '[F] Atracar em ' + this.station.nome;
+    const fp = this.fleetPrompt ? this.fleetPrompt(s) : null;
+    if (fp) pr = fp;
+    else if (this.station && s.pos.distanceTo(this.station.pos) < this.dockRange()) pr = '[F] Atracar em ' + this.station.nome;
     else {
       const dis = this.ships.find(o => o !== s && o.alive && o.disabled && o.pos.distanceTo(s.pos) < o.radius + s.radius + 45);
       if (dis) pr = `[F] Abordar e capturar ${dis.def.nome}`;
-      else { const w = this.wrecks.find(w => !w.looted && w.pos.distanceTo(s.pos) < 80); if (w) pr = '[F] Saquear destroço'; else { const p = this.nearPlanet(2.4); if (this.entry) pr = null; else if (this.autoLand) pr = `Piloto automático → ${this.autoLand.nome} · [L] Cancelar`; else if (p) pr = `[L] Pousar em ${p.nome} (${BIOMES[p.biome].nome}, ${String(p.grav).replace('.', ',')} g)`; } }
+      else { const w = this.wrecks.find(w => !w.looted && w.pos.distanceTo(s.pos) < 80); if (w) pr = '[F] Saquear destroço'; else { const p = this.nearPlanet(2.4); if (this.entry) pr = null; else if (this.autoLand) pr = `Piloto automático → ${this.autoLand.nome} · [L] Cancelar`; else if (p && s.capital) pr = `${p.nome}: capitais não pousam`; else if (p) pr = `[L] Pousar em ${p.nome} (${BIOMES[p.biome].nome}, ${String(p.grav).replace('.', ',')} g)`; } }
     }
     H.prompt(pr);
     H.jumpfx(this.jump ? (1 - this.jump.t / this.jump.total) : 0);
     // alerta de míssil
     if (G.missileWarn && G.missileWarn.life > 0 && G.missileWarn.target === s && this.proj.list.includes(G.missileWarn)) { G.warn(Touch.enabled ? '⚠ MÍSSIL TRAVADO · SOLTE ISCAS!' : '⚠ MÍSSIL TRAVADO · SOLTE ISCAS [G]'); Sfx.lockWarn(); } else G.missileWarn = null;
+  }
+  capStatus(s) {
+    const a = k => `${s.subsAlive(k)}/${s.subsTotal(k)}`;
+    return `TORRETAS ${a('torreta')} · GER. ${a('escudo')} · MOT. ${a('motor')}`;
   }
 }
 
@@ -5576,7 +6578,467 @@ const CORPO = (() => {
   return { buildFP, buildPirate, MAT, attach };
 })();
 
-// (módulo vazio — preenchido pelo agente responsável)
+// =====================================================================
+//  FROTA: naves abandonadas, cemitérios, abordagem de capitais, hangar
+// =====================================================================
+const HANGAR_MAX = 8;
+const DERELICT_TRAPS = { nenhuma: 'nenhuma', emboscada: 'emboscada', reator: 'reator', guardioes: 'guardioes' };
+
+// ---------- DOM e estilo ----------
+(() => {
+  const css = `
+body:not(.touch) #tinfo{top:230px}
+#tiSubs{margin-top:5px;border-top:1px solid rgba(255,180,84,.25);padding-top:4px}
+#tiSubs .sr{display:flex;align-items:center;gap:6px;margin:2px 0;font-size:10.5px;letter-spacing:.5px}
+#tiSubs .sr span{width:84px;opacity:.85;white-space:nowrap}
+#tiSubs .sr i{display:flex;gap:2px;flex:1}
+#tiSubs .sr b{flex:1;max-width:26px;height:7px;background:rgba(255,255,255,.1);border-radius:1px;overflow:hidden;position:relative}
+#tiSubs .sr b u{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#ff8a3a,#ffd27a)}
+#tiSubs .sr.escudo b u{background:linear-gradient(90deg,#2f8bff,#6fe3ff)}
+#tiSubs .sr b.x{background:rgba(255,60,40,.25)}
+#tiSubs .sr b.s{outline:1.5px solid #fff;outline-offset:1px}
+#tiSubs .sr.dead span{opacity:.4;text-decoration:line-through}
+#tiSubs em{display:block;font-style:normal;font-size:10px;margin-top:3px;color:#9fd8ff}
+#tiSubs em.ok{color:#8dff7a;font-weight:bold}
+#tiSubs em.sel{color:#ffb454}
+#fleetBar{position:absolute;left:50%;top:21%;transform:translateX(-50%);width:380px;display:none;text-align:center}
+#fleetBar .fbT{color:var(--amber);letter-spacing:3px;font-size:13px;font-weight:bold}
+#fleetBar .track{height:10px;margin:6px 0 4px}
+#fleetBar .fill{background:linear-gradient(90deg,#8dff7a,#e0ffb0);transition:width .2s linear}
+#fleetBar.warn .fill{background:linear-gradient(90deg,#ff6a4a,#ffb454)}
+#fleetBar .fbS{font-size:11.5px;opacity:.9}
+#fleetBar .fbW{font-size:11px;color:#ff9a7a;min-height:14px}
+.mk.sub i{width:7px;height:7px;left:-4px;top:-4px;border-width:1.5px;opacity:.85}
+.mk.sub span{display:none}
+.mk.cap i{width:14px;height:14px;left:-7px;top:-7px;border-width:2px}
+.mk.sos i{border-radius:50%;animation:sosP 1.1s infinite}
+@keyframes sosP{0%{box-shadow:0 0 0 0 currentColor}70%{box-shadow:0 0 0 9px rgba(0,0,0,0)}100%{box-shadow:0 0 0 0 rgba(0,0,0,0)}}
+.shipcard .tg{display:inline-block;font-size:10px;padding:0 5px;border-radius:3px;margin-left:4px;vertical-align:middle;font-weight:normal}
+.shipcard .tg.cap{background:rgba(111,227,255,.18);color:#9fe8ff}.shipcard .tg.rel{background:rgba(200,140,255,.22);color:#e0c0ff}
+.shipcard .ln{font-size:10.5px;opacity:.6;font-weight:normal}
+body.touch #tiSubs{display:flex;flex-wrap:wrap;justify-content:center;gap:2px 7px;border-top:none;margin-top:2px;padding-top:0}
+body.touch #tiSubs .sr{margin:0;gap:3px;font-size:8.5px}
+body.touch #tiSubs .sr span{width:auto}
+body.touch #tiSubs .sr i{flex:none;gap:1px}
+body.touch #tiSubs .sr b{flex:none;width:8px;height:5px}
+body.touch #tiSubs em{flex-basis:100%;text-align:center;font-size:9px;margin-top:0;text-shadow:0 0 3px #000}
+body.touch #fleetBar{top:auto;bottom:62px;width:270px;padding:4px 8px}
+body.touch #fleetBar .fbT{font-size:11px}
+body.touch #fleetBar .fbS,body.touch #fleetBar .fbW{font-size:10px}
+`;
+  const st = document.createElement('style'); st.textContent = css; document.head.appendChild(st);
+  const ti = $('tinfo'); if (ti) { const d = document.createElement('div'); d.id = 'tiSubs'; d.style.display = 'none'; ti.appendChild(d); }
+  const hud = $('hud'); if (hud) { const b = document.createElement('div'); b.id = 'fleetBar'; b.className = 'panel'; b.innerHTML = '<div class="fbT"></div><div class="track"><div class="fill"></div></div><div class="fbS"></div><div class="fbW"></div>'; hud.appendChild(b); }
+})();
+const FleetUI = {
+  bar: null, k: '',
+  show(title, frac, status, warn) {
+    if (!this.bar) { this.bar = $('fleetBar'); this.t = this.bar.querySelector('.fbT'); this.f = this.bar.querySelector('.fill'); this.s = this.bar.querySelector('.fbS'); this.w = this.bar.querySelector('.fbW'); }
+    if (this.bar.style.display !== 'block') this.bar.style.display = 'block';
+    if (this.t.textContent !== title) this.t.textContent = title;
+    this.f.style.width = (clamp(frac, 0, 1) * 100).toFixed(1) + '%';
+    if (this.s.textContent !== status) this.s.textContent = status;
+    const w = warn || ''; if (this.w.textContent !== w) this.w.textContent = w;
+    this.bar.classList.toggle('warn', !!warn);
+  },
+  hide() { if (this.bar && this.bar.style.display !== 'none') this.bar.style.display = 'none'; },
+};
+
+// ---------- painel de subsistemas no quadro do alvo ----------
+const SUB_ROWS = [['escudo', 'GERADORES', 'GER'], ['motor', 'MOTORES', 'MOT'], ['torreta', 'TORRETAS', 'TOR'], ['ponte', 'PONTE', 'PON'], ['hangar', 'HANGAR', 'HAN']];
+SpaceMode.prototype.subsHUD = function (cap, ts) {
+  const el = $('tiSubs'); if (!el) return;
+  if (!cap) { if (el._k !== '') { el._k = ''; el.innerHTML = ''; el.style.display = 'none'; } return; }
+  let key = (cap.boardable ? 'B' : cap.shield > 0 ? 'S' : 'N') + (ts ? ts.id : '-');
+  for (const s of cap.subs) key += s.alive ? Math.ceil(s.hp / s.maxHp * 12) : 'x';
+  if (key === el._k) return; el._k = key;
+  let h = '';
+  const tc = Touch.enabled; key += tc ? 't' : '';
+  for (const [kind, lbl, sh] of SUB_ROWS) {
+    const list = cap.subs.filter(s => s.kind === kind); if (!list.length) continue;
+    const alive = list.filter(s => s.alive).length;
+    h += `<div class="sr ${kind}${alive ? '' : ' dead'}"><span>${tc ? sh : `${lbl} ${alive}/${list.length}`}</span><i>`;
+    for (const s of list) h += `<b class="${s.alive ? '' : 'x'}${s === ts ? ' s' : ''}"><u style="width:${s.alive ? Math.max(4, s.hp / s.maxHp * 100).toFixed(0) : 0}%"></u></b>`;
+    h += '</i></div>';
+  }
+  if (cap.grande) h += `<em class="${ts ? 'sel' : ''}">${ts ? '▶ ' + ts.nome + ' · destrua para desativar' : 'Mire os motores (' + (tc ? 'ALVO' : 'T') + ') para desativar e roubar'}</em>`;
+  else if (cap.boardable) h += '<em class="ok">ABORDÁVEL · VÁ ATÉ A ECLUSA [F]</em>';
+  else if (ts) h += `<em class="sel">▶ ${ts.nome}</em>`;
+  else if (cap.shield > 0) h += `<em>Escudo ativo: mire os geradores (${Touch.enabled ? 'ALVO' : 'T'})</em>`;
+  else h += '<em>Sem escudo: derrube torretas e motores</em>';
+  el.innerHTML = h; el.style.display = '';
+};
+
+// ---------- naves abandonadas ----------
+SpaceMode.prototype.spawnDerelict = function (type, pos, opts = {}) {
+  if (!SHIP_TYPES[type]) type = 'mula';
+  const def = SHIP_TYPES[type], key = opts.key || null;
+  if (key && G.d && G.d.found && G.d.found[key] && !opts.force) return null;
+  const b = buildShip(type, 'abandonada', false); bakeShip(b.g);
+  const root = new THREE.Group(); root.add(b.g); root.position.copy(pos);
+  const r = new RNG(hash(Universe.seed, key || ('d' + Math.random())));
+  root.quaternion.setFromEuler(_e1.set(r.r(-0.6, 0.6), r.r(0, TAU), r.r(-1.2, 1.2)));
+  const alien = !!def.alien, sig = opts.sig || (alien ? 'desconhecido' : 'socorro');
+  const mkS = (col, sc) => { const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: col, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true })); s.scale.setScalar(sc); return s; };
+  const beacon = mkS(alien ? 0xb07aff : 0xffb030, def.radius * 1.6); beacon.position.set(0, def.radius * 0.35, 0); b.g.add(beacon);
+  const lights = [];
+  for (let i = 0; i < 3; i++) { const l = mkS(0xff3020, Math.max(3, def.radius * 0.4)); l.position.set(r.r(-0.5, 0.5) * def.radius, r.r(-0.2, 0.3) * def.radius, r.r(-0.6, 0.6) * def.radius); b.g.add(l); lights.push(l); }
+  this.scene.add(root);
+  const o = {
+    derelict: true, type, def, name: opts.name || (alien ? `${def.nome} (sinal desconhecido)` : `${def.nome} à deriva`), pos: root.position, quat: root.quaternion, root,
+    radius: def.radius, ext: b.ext || null, key, trap: DERELICT_TRAPS[opts.trap] || (alien ? 'guardioes' : 'nenhuma'), hull: opts.hull != null ? opts.hull : r.r(0.22, 0.42),
+    sig, alive: true, state: 'idle', spin: new V3(r.r(-0.04, 0.04), r.r(-0.05, 0.05), r.r(-0.06, 0.06)), beacon, lights, capital: !!def.capital, vel: new V3(), sparkT: 0,
+    label: opts.label || null, onTaken: opts.onTaken || null, faction: 'abandonada',
+  };
+  this.derelicts.push(o); Bus.emit('derelict:spawned', o, this);
+  return o;
+};
+SpaceMode.prototype.removeDerelict = function (o) {
+  o.alive = false; o.state = 'done'; if (o.root.parent) o.root.parent.remove(o.root);
+  const i = this.derelicts.indexOf(o); if (i >= 0) this.derelicts.splice(i, 1);
+};
+SpaceMode.prototype.derelictNear = function () {
+  const s = this.player; let best = null, bd = 1e9;
+  for (const o of this.derelicts) { if (!o.alive || o.state !== 'idle') continue; const d = o.pos.distanceTo(s.pos) - o.radius - s.radius; if (d < 55 && d < bd) { bd = d; best = o; } }
+  return best;
+};
+SpaceMode.prototype.boardableNear = function () {
+  const s = this.player;
+  for (const o of this.ships) if (o.capital && o.alive && o.boardable && !o.isPlayer && o.airlockPos.distanceTo(s.pos) < 75 + s.radius) return o;
+  return null;
+};
+SpaceMode.prototype.startReboot = function (o) {
+  const s = this.player;
+  if (G.d.hangar.length >= HANGAR_MAX) { G.msg(`Hangar cheio (máx. ${HANGAR_MAX} naves). Venda alguma num Porto Livre antes de pegar outra.`, 'warn'); Sfx.deny(); return; }
+  if (s.vel.length() > 60) { G.msg('Rápido demais para acoplar. Reduza a velocidade.', 'warn'); Sfx.deny(); return; }
+  this.reboot = { o, t: 0, dur: o.capital ? 14 : o.def.alien ? 11 : 7, away: 0, trapped: false, sparkT: 0 };
+  o.state = 'reboot'; s.throttle = 0; Sfx.ui(); Sfx.dock && Sfx.dock();
+  G.msg(o.def.alien ? 'Acoplando à relíquia. Os painéis acendem sozinhos quando você chega perto. Isso é normal? Isso não é normal.' : `Cabo de energia conectado à ${o.def.nome}. Religando os sistemas…`, 'info');
+  Bus.emit('derelict:reboot', o, this);
+};
+const REBOOT_TXT = ['Conectando o cabo de energia…', 'Drenando o reator frio…', 'Reiniciando o computador de bordo…', 'Senha do dono anterior: "1234". Sério.', 'Motores respondendo!'];
+const RELIC_TXT = ['Os glifos do casco estão… respirando.', 'Algo do outro lado está lendo VOCÊ.', 'O reator canta numa frequência que dá dor de dente.', 'A nave aceitou o novo capitão. Acho.', 'Sistemas alienígenas em sincronia!'];
+SpaceMode.prototype.updateReboot = function (dt) {
+  const R = this.reboot, o = R.o, s = this.player;
+  if (!o.alive || !s.alive) { this.reboot = null; if (o.alive) o.state = 'idle'; FleetUI.hide(); return; }
+  const d = o.pos.distanceTo(s.pos) - o.radius - s.radius, far = d > 260;
+  if (far) { R.away += dt; if (R.away > 8) { this.reboot = null; o.state = 'idle'; G.msg('O cabo de energia arrebentou. Aproxime-se de novo e aperte F.', 'warn'); FleetUI.hide(); return; } }
+  else { R.away = 0; R.t += dt; }
+  const k = R.t / R.dur;
+  if (!R.trapped && k > 0.42) {
+    R.trapped = true; const tr = o.trap;
+    if (tr === 'emboscada' || tr === 'guardioes') {
+      s.fwd(_v1); const c = _v2.copy(o.pos).add(randDir(_v3).multiplyScalar(900)).clone();
+      const fac = tr === 'guardioes' ? 'cacador' : 'pirata', n = tr === 'guardioes' ? 2 : 2 + (this.sys.danger >= 3 ? 1 : 0);
+      const grp = this.spawnGroup(fac, n, c, true); for (const g of grp) { g.target = s; g.ai.state = 'attack'; }
+      G.msg(tr === 'guardioes' ? 'A assinatura de energia da relíquia atraiu caçadores de recompensa. Termine o religamento!' : 'Era isca! Piratas saltaram ao redor da nave abandonada. Segure as pontas até o religamento terminar!', 'warn');
+      Bus.emit('derelict:trap', o, tr, this);
+    } else if (tr === 'reator') {
+      FX.explosion(_v1.copy(o.pos).add(randDir(_v2).multiplyScalar(o.radius * 0.5)), 0.9); G.shake(0.6);
+      s.damage(s.maxShield * 0.6 + 12, null, s.pos); R.dur += 3;
+      G.msg('O reator engasgou e cuspiu plasma! Mais três segundos de religamento.', 'warn'); Bus.emit('derelict:trap', o, tr, this);
+    }
+  }
+  R.sparkT -= dt;
+  if (R.sparkT <= 0 && !far) {
+    R.sparkT = 0.18; _v1.set(rand(-0.5, 0.5), rand(-0.3, 0.3), rand(-0.5, 0.5)).multiplyScalar(o.radius).applyQuaternion(o.quat).add(o.pos);
+    FX.sparks(_v1, o.def.alien ? COL.shield : COL.spark, 5, 26, 1.1);
+    _v2.lerpVectors(s.pos, o.pos, Math.random()); FX.add.emit(_v2.x, _v2.y, _v2.z, 0, 0, 0, o.def.alien ? COL.shield : COL.spark, 1.6, 0.25);
+  }
+  const T = o.def.alien ? RELIC_TXT : REBOOT_TXT, txt = T[Math.min(T.length - 1, Math.floor(k * T.length))];
+  FleetUI.show(o.def.alien ? 'SINCRONIA ALIENÍGENA' : 'RELIGANDO SISTEMAS', k, `${o.name} · ${Math.floor(clamp(k, 0, 0.99) * 100)}%`, far ? `FORA DE ALCANCE — volte para perto (${Math.max(0, 8 - R.away).toFixed(0)} s)` : txt);
+  if (k >= 1) {
+    this.reboot = null; FleetUI.hide();
+    const ok = G.takeShip(o, {
+      hull: o.hull, via: 'abandonada', missiles: Math.ceil(o.def.missiles * 0.3),
+      name: o.def.alien ? `${o.def.nome}` : null,
+      msg: old => o.def.alien ? `A ${o.def.nome} é sua. Ninguém sabe quem a construiu, nem por quê. A ${old} foi rebocada para o hangar.` : `Sistemas religados! A ${o.def.nome} é sua: casco frágil, mas é sua. A ${old} foi rebocada para o hangar.`,
+    });
+    if (!ok) o.state = 'idle';
+  }
+};
+SpaceMode.prototype.updateDerelicts = function (dt) {
+  const t = G.time;
+  for (const o of this.derelicts) {
+    if (!o.alive) continue;
+    const near = o.pos.distanceToSquared(camera.position) < 3500 * 3500;
+    if (near) { _q1.setFromEuler(_e1.set(o.spin.x * dt, o.spin.y * dt, o.spin.z * dt)); o.quat.multiply(_q1); }
+    const ph = (t * (o.sig === 'desconhecido' ? 0.6 : 1.1) + o.radius) % 1;
+    o.beacon.material.opacity = o.state === 'reboot' ? 1 : ph < 0.18 ? 1 : 0.12; o.beacon.visible = true;
+    for (let i = 0; i < o.lights.length; i++) o.lights[i].visible = ((t * 1.7 + i * 0.37) % 1) < 0.4;
+    o.sparkT -= dt;
+    if (near && o.sparkT <= 0) { o.sparkT = rand(0.5, 1.6); _v1.set(rand(-0.5, 0.5), rand(-0.3, 0.3), rand(-0.6, 0.6)).multiplyScalar(o.radius).applyQuaternion(o.quat).add(o.pos); FX.sparks(_v1, COL.spark, 4, 18, 0.9); if (Math.random() < 0.5) FX.puff(_v1, COL.smoke, 2, o.radius * 0.2, 2); }
+  }
+  if (this.cemetery && this.cemetery.debris) this.cemetery.debris.rotation.y += dt * 0.004;
+  const pm = relicMats(false).hull; pm.emissiveIntensity = pm.userData.base * (0.75 + 0.35 * Math.sin(t * 2.1));
+  const dm = relicMats(true).hull; dm.emissiveIntensity = dm.userData.base * (0.6 + 0.6 * Math.max(0, Math.sin(t * 0.9)));
+};
+
+// ---------- abordagem de capitais ----------
+const BOARD_TXT = ['Cortando a eclusa com maçarico…', 'Tripulação resistindo no convés 2…', 'Invadindo a casa de máquinas…', 'Hackeando a ponte de comando…', 'Trocando a bandeira. A nossa é mais bonita.'];
+SpaceMode.prototype.startBoarding = function (cap) {
+  const s = this.player;
+  if (G.d.hangar.length >= HANGAR_MAX) { G.msg(`Hangar cheio (máx. ${HANGAR_MAX} naves). Venda alguma num Porto Livre antes.`, 'warn'); Sfx.deny(); return; }
+  if (s.vel.distanceTo(cap.vel) > 60) { G.msg('Rápido demais para acoplar na eclusa. Reduza a velocidade.', 'warn'); Sfx.deny(); return; }
+  const br = cap.subs.find(x => x.kind === 'ponte'), hs = cap.subs.find(x => x.kind === 'hangar');
+  const dur = br && !br.alive ? 10 : 15;
+  this.boarding = { ship: cap, t: 0, dur, away: 0, waves: [0.06, 0.38, 0.7], wi: 0, perWave: hs ? (hs.alive ? 2 : 1) : 2 };
+  s.throttle = 0; Sfx.dock && Sfx.dock(); G.shake(0.3);
+  G.msg(`Acoplado na eclusa da ${cap.name}. A tripulação vai lançar tudo o que tem: aguente ${dur} s por perto!${br && !br.alive ? ' (Ponte destruída: abordagem mais rápida.)' : ''}`, 'warn');
+  Bus.emit('capital:boarding', cap, this);
+};
+SpaceMode.prototype.abortBoarding = function (msg) {
+  const B = this.boarding; if (!B) return; this.boarding = null; FleetUI.hide();
+  if (msg) G.msg(msg, 'warn'); Bus.emit('capital:boardingAborted', B.ship, this);
+};
+SpaceMode.prototype.updateBoarding = function (dt) {
+  const B = this.boarding, c = B.ship, s = this.player;
+  if (!c.alive || !s.alive) { this.abortBoarding(c.alive ? null : 'A capital foi destruída durante a abordagem.'); return; }
+  const d = c.airlockPos.distanceTo(s.pos), far = d > 340;
+  if (far) { B.away += dt; if (B.away > 10) { this.abortBoarding(`Você se afastou e a tripulação da ${c.def.nome} selou a eclusa. Volte e aperte F de novo.`); return; } }
+  else { B.away = Math.max(0, B.away - dt * 2); B.t += dt; }
+  const k = B.t / B.dur;
+  if (B.wi < B.waves.length && k >= B.waves[B.wi]) {
+    B.wi++;
+    let n = B.perWave + (this.sys.danger >= 4 ? 1 : 0), launched = 0;
+    if (c.hangarDef) { c.forceLaunch = true; for (let i = 0; i < n; i++) if (this.launchFighter(c, s)) launched++; c.forceLaunch = false; }
+    if (!launched) {
+      const fac = c.faction === 'mercante' ? 'patrulha' : c.faction === 'patrulha' ? 'patrulha' : 'pirata';
+      s.fwd(_v1); const grp = this.spawnGroup(fac, Math.max(1, n - (B.wi === 1 ? 1 : 0)), _v2.copy(c.pos).add(randDir(_v3).multiplyScalar(c.radius + 700)).clone(), true);
+      for (const g of grp) { g.target = s; g.ai.state = 'attack'; }
+      if (fac === 'patrulha') { G.provoked = true; }
+      G.msg(B.wi === 1 ? `A ${c.def.nome} pediu socorro! Reforços saltando.` : 'Mais reforços no radar!', 'warn');
+    } else G.msg(B.wi === 1 ? `Caças de defesa saindo do hangar da ${c.def.nome}!` : 'Nova onda de caças saindo do hangar!', 'warn');
+  }
+  if (!far && Math.random() < dt * 6) { _v1.copy(c.airlockPos).add(randDir(_v2).multiplyScalar(3)); FX.sparks(_v1, COL.spark, 6, 30, 1.2); }
+  const txt = BOARD_TXT[Math.min(BOARD_TXT.length - 1, Math.floor(k * BOARD_TXT.length))];
+  FleetUI.show(`ABORDAGEM · ${c.def.nome.toUpperCase()}`, k, `${Math.floor(clamp(k, 0, 0.99) * 100)}% · ${txt}`, far ? `LONGE DA ECLUSA — volte (${Math.max(0, 10 - B.away).toFixed(0)} s)` : '');
+  if (k >= 1) {
+    this.boarding = null; FleetUI.hide();
+    const fac = c.faction, hullF = clamp(c.hull / c.maxHull, 0.3, 1);
+    const ok = G.takeShip(c, {
+      hull: hullF, via: 'abordagem', missiles: Math.ceil(c.def.missiles * 0.4),
+      msg: old => `${c.def.nome.toUpperCase()} TOMADA! A tripulação anterior foi gentilmente convidada a usar as cápsulas de fuga. A ${old} foi rebocada para o hangar.`,
+      after: () => {
+        if (fac === 'patrulha' || fac === 'mercante') { G.d.notoriety = Math.min(5, G.d.notoriety + (fac === 'patrulha' ? 2 : 1)); G.d.notT = 0; G.provoked = true; G.msg(`Roubo de ${fac === 'patrulha' ? 'propriedade colonial' : 'patrimônio corporativo'}: notoriedade ${'★'.repeat(G.d.notoriety)}. Valeu a pena.`, 'warn'); Bus.emit('crime', c); }
+        if (c.type === 'colosso') { const a = Math.min(G.cargoFree(), 140); if (a > 0) G.collect('minerio', a, true); const b = Math.min(G.cargoFree(), 24); if (b > 0) G.collect('tecnologia', b, true); G.msg(`O porão veio cheio: ${a} de minério refinado${b ? ` e ${b} peças de tecnologia` : ''}.`, 'good'); }
+        G.d.stats.capitals = (G.d.stats.capitals || 0) + 1;
+      },
+    });
+    if (!ok) this.boarding = null;
+  }
+};
+
+// ---------- entrada no sistema: sinais de socorro, cemitérios e a relíquia ----------
+function relicSystem() { // a relíquia única fica num sistema distante da galáxia inicial
+  const gal = Universe.galaxy(0), o = gal.systems[0];
+  let best = 1, bd = -1;
+  gal.systems.forEach((s, i) => { if (i === 0 || s.gate) return; const d = Universe.dist(o, s) + (hash(Universe.seed, 'rel', i) % 7); if (d > bd) { bd = d; best = i; } });
+  return best;
+}
+function isCemetery(gi, si) {
+  if (si === 0) return false;
+  const n = Universe.galaxy(gi).systems.length;
+  if (si === 1 + (hash(Universe.seed, 'cemit0', gi) % (n - 1))) return true;
+  return hash(Universe.seed, 'cemit', gi, si) % 100 < 14;
+}
+// cabo de energia / garra de acoplagem entre o jogador e a nave sendo religada ou abordada
+const CABLE = (() => {
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+  const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color: 0xffc070, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false }));
+  l.frustumCulled = false; l.visible = false; return l;
+})();
+function cableTo(a, b, col) {
+  const P = CABLE.geometry.attributes.position; P.setXYZ(0, a.x, a.y, a.z); P.setXYZ(1, b.x, b.y, b.z); P.needsUpdate = true;
+  CABLE.material.color.setHex(col); CABLE.material.opacity = 0.55 + Math.random() * 0.4; CABLE.visible = true;
+}
+SpaceMode.prototype.fleetLoad = function (arrival) {
+  this.cemetery = null; this.scene.add(CABLE); CABLE.visible = false;
+  const d = G.d; if (!d) return; d.found = d.found || {};
+  const gi = this.gi, si = this.si, sys = this.sys, r = new RNG(hash(Universe.seed, 'frota', gi, si)), outer = sys.detail.outer;
+  const clear = p => { for (let k = 0; k < 6; k++) { let bad = false; for (const pl of this.planets) if (pl.pos.distanceTo(p) < pl.radius + 450) bad = true; if (this.station && this.station.pos.distanceTo(p) < 700) bad = true; if (!bad) break; p.y += 700; } return p; };
+  const spot = (a0, a1) => { const a = r.r(0, TAU), dd = r.r(a0, a1); return clear(new V3(Math.cos(a) * dd, r.r(-220, 220), Math.sin(a) * dd)); };
+  const home = gi === 0 && si === 0;
+  if (home) {
+    const base = this.station ? this.station.pos : this.planets[0].pos;
+    _v1.crossVectors(base, AX_Y).normalize();
+    this.spawnDerelict('mula', clear(base.clone().addScaledVector(_v1, 2300).add(new V3(0, 900, 0))), { key: 'casa-mula', trap: 'nenhuma', name: 'Mula "Teimosa" à deriva', hull: 0.45 });
+  } else if (r.c(0.42)) {
+    const type = r.w({ vespa: 3, corsario: 3, mula: 3, andarilha: 2, espectro: 2, canhoneira: 2, corveta: 1 });
+    this.spawnDerelict(type, spot(2600, outer), { key: `d${gi}-${si}`, trap: r.w({ nenhuma: 4, emboscada: 4, reator: 2 }) });
+  }
+  if (isCemetery(gi, si)) this.buildCemetery(spot(3000, Math.max(3600, outer - 500)), r);
+  if (gi === 0 && si === relicSystem() && !d.found.reliquia && !d.hangar.some(h => h.type === 'reliquia')) {
+    const p = spot(outer * 0.75, outer + 1400); this.relicPos = p;
+    this.spawnDerelict('reliquia', p, { key: 'reliquia', trap: 'guardioes', hull: 0.55 });
+  }
+};
+SpaceMode.prototype.buildCemetery = function (c, r) {
+  const sc = this.scene, key = `c${this.gi}-${this.si}`, cem = { pos: c, hulks: [], debris: null, key };
+  const hulk = (type, p, rot, cutK) => {
+    const b = buildShip(type, 'abandonada', false), g = b.g, len = SHIP_TYPES[type].len, cut = cutK * len * 0.5;
+    const A = new THREE.Group(), B = new THREE.Group();
+    for (const ch of g.children.slice()) { if (r.c(0.16) && !ch.userData.keep) continue; (ch.position.z < cut ? A : B).add(ch); }
+    bakeShip(A); bakeShip(B);
+    const root = new THREE.Group(); root.position.copy(p); root.rotation.copy(rot); root.add(A, B); sc.add(root);
+    A.position.set(r.r(-20, 20), r.r(-30, 30), -r.r(40, 90)); A.rotation.set(r.r(-0.5, 0.5), r.r(-0.6, 0.6), r.r(-0.8, 0.8));
+    B.rotation.set(r.r(-0.1, 0.1), 0, r.r(-0.3, 0.3));
+    cem.hulks.push(root);
+  };
+  const caps = ['cruzador', 'matriarca', 'colosso'];
+  for (let i = 0; i < 2; i++) hulk(r.p(caps), c.clone().add(new V3(r.r(-500, 500), r.r(-120, 120), r.r(-500, 500))), new THREE.Euler(r.r(-0.4, 0.4), r.r(0, TAU), r.r(-0.6, 0.6)), r.r(-0.3, 0.3));
+  // detritos (um único InstancedMesh)
+  const n = QUALITY === 'alta' ? 220 : 140, geo = new THREE.IcosahedronGeometry(1, 0), im = new THREE.InstancedMesh(geo, shipMats('destroco').hull, n);
+  const q = new Q4(), s3 = new V3(), p3 = new V3();
+  for (let i = 0; i < n; i++) {
+    randDir(p3).multiplyScalar(r.r(30, 750)); p3.y *= 0.35; q.setFromEuler(_e1.set(r.r(0, TAU), r.r(0, TAU), r.r(0, TAU))); const k = r.c(0.1) ? r.r(6, 14) : r.r(0.8, 4);
+    s3.set(k * r.r(0.5, 1.6), k * r.r(0.2, 0.7), k * r.r(0.6, 2)); _m1.compose(p3, q, s3); im.setMatrixAt(i, _m1);
+  }
+  im.instanceMatrix.needsUpdate = true; im.computeBoundingSphere();
+  const dg = new THREE.Group(); dg.position.copy(c); dg.add(im); sc.add(dg); cem.debris = dg;
+  // destroços menores saqueáveis e naves recuperáveis
+  const small = ['vespa', 'corsario', 'mula', 'espectro', 'canhoneira', 'andarilha', 'corveta', 'leviata'];
+  for (let i = 0, nw = r.i(4, 6); i < nw; i++) this.buildWreck({ id: 'c' + i, pos: c.clone().add(new V3(r.r(-650, 650), r.r(-150, 150), r.r(-650, 650))), type: r.p(small), rot: r.r(0, TAU) });
+  for (let i = 0, nd = r.i(1, 2); i < nd; i++) this.spawnDerelict(r.p(small), c.clone().add(new V3(r.r(-550, 550), r.r(-120, 120), r.r(-550, 550))), { key: `${key}-${i}`, trap: r.w({ emboscada: 5, nenhuma: 3, reator: 2 }) });
+  this.cemetery = cem;
+  Bus.emit('cemetery:spawned', cem, this);
+};
+
+// ---------- marcadores, radar e prompts ----------
+SpaceMode.prototype.fleetMarkers = function (s) {
+  const scan = !!s.def.scan;
+  for (const o of this.derelicts) {
+    if (!o.alive || o.state === 'done') continue; const d = o.pos.distanceTo(s.pos);
+    if (d > (scan ? 1e9 : 14000)) continue;
+    const alien = o.sig === 'desconhecido';
+    const lbl = o.label || (alien ? 'SINAL DESCONHECIDO' : d < 1500 ? o.name.toUpperCase() : 'SINAL DE SOCORRO');
+    Markers.add(o.pos, `${lbl} · ${fmtDist(d)}`, alien ? '#c89aff' : '#ffcf5a', true, 'sos');
+  }
+  if (this.cemetery) { const d = this.cemetery.pos.distanceTo(s.pos); if (d > 1200) Markers.add(this.cemetery.pos, `CEMITÉRIO DE NAVES · ${fmtDist(d)}`, '#b8b0c8', d < 16000); }
+  if (this.boarding) { const c = this.boarding.ship; Markers.add(c.airlockPos, `ECLUSA · ${fmtDist(c.airlockPos.distanceTo(s.pos))}`, '#8dff7a', true); }
+};
+SpaceMode.prototype.fleetBlips = function (blips, f, r, u, range) {
+  const s = this.player;
+  for (const o of this.derelicts) { if (!o.alive) continue; _v4.subVectors(o.pos, s.pos); const b = radarBlip({}, _v4, f, r, u, range); b.col = o.sig === 'desconhecido' ? '#c89aff' : '#ffcf5a'; b.s = 4.5; b.shape = 'sos'; blips.push(b); }
+  if (this.cemetery) { _v4.subVectors(this.cemetery.pos, s.pos); const b = radarBlip({}, _v4, f, r, u, range); b.col = '#9890a8'; b.s = 5; b.shape = 'sq'; blips.push(b); }
+};
+SpaceMode.prototype.fleetPrompt = function (s) {
+  if (this.boarding) return `Abordagem em curso · fique perto da eclusa`;
+  if (this.reboot) return `Religando ${this.reboot.o.def.nome} · fique por perto`;
+  const cap = this.boardableNear(); if (cap) return `[F] Abordar ${cap.def.nome} pela eclusa`;
+  const der = this.derelictNear(); if (der) return `[F] Religar sistemas · ${der.def.nome}`;
+  for (const o of this.ships) if (o.capital && o.boardable && o.alive) { const d = o.airlockPos.distanceTo(s.pos); if (d < 700) return `Eclusa da ${o.def.nome} a ${fmtDist(d)}`; }
+  return null;
+};
+SpaceMode.prototype.fleetUpdate = function (dt) {
+  CABLE.visible = false;
+  if (this.boarding) this.updateBoarding(dt);
+  else if (this.reboot) this.updateReboot(dt);
+  else FleetUI.hide();
+  const s = this.player;
+  if (this.boarding && s.alive && this.boarding.ship.airlockPos.distanceTo(s.pos) < 340) cableTo(s.pos, this.boarding.ship.airlockPos, 0x8dff7a);
+  else if (this.reboot && s.alive && this.reboot.away === 0) cableTo(s.pos, this.reboot.o.pos, this.reboot.o.def.alien ? 0x6affe0 : 0xffc070);
+  this.updateDerelicts(dt);
+};
+
+// ---------- tomar posse de uma nave (captura, abordagem ou abandonada) ----------
+Object.assign(G, {
+  hangarMax: HANGAR_MAX,
+  takeShip(o, opts = {}) {
+    const m = this.space;
+    if (this.d.hangar.length >= HANGAR_MAX) { this.msg(`Hangar cheio (máx. ${HANGAR_MAX} naves). Venda alguma num Porto Livre.`, 'warn'); Sfx.deny(); return false; }
+    this.syncShip();
+    const type = o.type, def = SHIP_TYPES[type];
+    return this.fade('#000000', () => {
+      const old = this.ship();
+      this.d.hangar.push({ type, upg: {}, hull: clamp(opts.hull != null ? opts.hull : 0.35, 0.1, 1), missiles: opts.missiles != null ? opts.missiles : Math.max(2, o.missiles || 0), name: opts.name || `${def.nome} "${pickR(SHIP_NICK)}"` });
+      this.d.active = this.d.hangar.length - 1;
+      const pos = o.pos.clone(), quat = o.quat.clone();
+      if (o.derelict) m.removeDerelict(o); else m.despawn(o);
+      m.replacePlayer({ type: 'here', pos, quat });
+      this.msg(opts.msg ? opts.msg(old.name) : `Nave tomada! A ${old.name} foi rebocada para o hangar.`, 'good');
+      this.d.stats.loot++; Sfx.dock();
+      o.via = opts.via || 'captura';
+      if (o.key) this.d.found[o.key] = 1;
+      if (opts.after) opts.after();
+      if (o.onTaken) { try { o.onTaken(m.player); } catch (e) { console.error(e); } }
+      if (o.via !== 'abandonada') Bus.emit('ship:captured', type, o);
+      Bus.emit('ship:stolen', type, o);
+      this.save();
+    }, 700);
+  },
+  capture(o, m) {
+    this.takeShip(o, { hull: 0.35, via: 'captura', missiles: Math.max(2, o.missiles), msg: old => `Abordagem concluída! A tripulação anterior saiu pela câmara de vácuo. De traje: somos piratas, não monstros. A ${old} foi rebocada para o hangar.` });
+  },
+});
+Bus.on('save:ready', d => { d.found = d.found || {}; });
+if (G.playerSignature == null) G.playerSignature = 1; // contrato com Combate (0..1)
+
+// ---------- Porto Livre: hangar com capitais e relíquias ----------
+Station.hangar = function () {
+  const d = G.d; let h = `<h3>SUAS NAVES (${d.hangar.length}/${HANGAR_MAX})</h3>`;
+  const tag = t => t.capital ? '<span class="tg cap">CAPITAL</span>' : t.alien ? '<span class="tg rel">RELÍQUIA</span>' : '';
+  d.hangar.forEach((s, i) => {
+    const t = SHIP_TYPES[s.type], st = shipStats(s.type, s.upg), act = i === d.active;
+    h += `<div class="shipcard"><div class="nm">${s.name}${tag(t)}<br><span class="dim" style="font-size:11px;font-weight:normal">${t.papel}</span> <span class="ln">· ${t.len} m</span></div><div class="st">Casco ${Math.round(st.hull)} (${Math.round(s.hull * 100)}%) · Escudo ${Math.round(st.shield)} · Vel. ${Math.round(st.speed)} · Carga ${st.cargo} · Salto ${st.jump} al${t.capital ? ' · não pousa em planetas' : ''}</div>`;
+    h += act ? '<span class="tag" style="color:var(--amber)">PILOTANDO</span>' : `<span class="btn sm" data-a="fly:${i}">Pilotar</span><span class="btn sm red" data-a="sellship:${i}">Vender ₡${fmt(shipValue(s))}</span>`;
+    h += '</div>';
+  });
+  h += '<h3>NAVES À VENDA</h3>';
+  for (const k in SHIP_TYPES) {
+    const t = SHIP_TYPES[k]; if (t.vendavel === false) continue;
+    const st = shipStats(k, {}), extra = t.stealth ? ' · furtiva' : t.scan ? ' · sensores de longo alcance' : '';
+    h += `<div class="shipcard"><div class="nm">${t.nome}<br><span class="dim" style="font-size:11px;font-weight:normal">${t.papel}</span> <span class="ln">· ${t.len} m</span></div><div class="st">Casco ${st.hull} · Escudo ${st.shield} · Vel. ${st.speed} · Manobra ${t.turn} · Carga ${st.cargo} · Mísseis ${st.missiles} · Salto ${st.jump} al${extra}</div><span class="btn sm ${d.credits < t.preco || d.hangar.length >= HANGAR_MAX ? 'dis' : ''}" data-a="buy:${k}">Comprar ₡${fmt(t.preco)}</span></div>`;
+  }
+  return h + `<p class="dim" style="font-size:12px">Máximo de ${HANGAR_MAX} naves no hangar. Capitais e relíquias não se compram: se tomam. Neutralize escudos, motores e torretas e aborde pela eclusa. Naves à deriva (sinal de socorro no radar) podem ser religadas com F.</p>`;
+};
+{
+  const _act = Station.act;
+  Station.act = function (a) {
+    const [cmd, x] = a.split(':'), d = G.d;
+    if (cmd === 'buy') {
+      const t = SHIP_TYPES[x];
+      if (!t || t.vendavel === false || d.hangar.length >= HANGAR_MAX) { Sfx.deny(); this.render(); return; }
+      if (d.credits < t.preco) { Sfx.deny(); this.render(); return; }
+      d.credits -= t.preco; Sfx.coin();
+      d.hangar.push({ type: x, upg: {}, hull: 1, missiles: t.missiles, name: `${t.nome} "${pickR(SHIP_NICK)}"` });
+      G.msg(`Nova nave no hangar: ${t.nome}. Selecione "Pilotar" para usá-la.`, 'good');
+      G.save(); this.render(); return;
+    }
+    return _act.call(this, a);
+  };
+  const _open = Station.open;
+  Station.open = function () {
+    _open.call(this);
+    const gal = Universe.galaxy(G.d.g), r = new RNG(hash(G.d.seed, 'boato-frota', G.d.g, G.d.s, Math.floor(G.d.playTime / 300)));
+    const cem = gal.systems.filter((s, i) => isCemetery(G.d.g, i));
+    if (G.d.g === 0 && !G.d.found.reliquia && r.c(0.55)) { this.rumors[0] = `Um explorador jura ter captado um sinal que não é humano nos confins de ${gal.systems[relicSystem()].nome}. Ele não dormiu desde então.`; G.d.relicHint = true; }
+    if (cem.length && r.c(0.6)) this.rumors[1] = `Tem um cemitério de naves em ${r.p(cem).nome}. Metade das carcaças ainda tem dono. A outra metade tem armadilha.`;
+    if (r.c(0.4)) this.rumors[2] = r.p(['Capitais têm subsistemas. Derruba os geradores primeiro, depois os motores. Aí é só bater na porta da eclusa.', 'Se a ponte de uma capital cai, a tripulação entra em pânico e entrega a nave mais rápido.', 'Hangar destruído significa menos caças na sua cola durante a abordagem. De nada.', 'A Andarilha ouve sinal de socorro do outro lado do sistema. Ótima para catar nave abandonada.']);
+    this.render();
+  };
+}
+MapUI.infoExtra.push((view, sel) => {
+  const vis = !!G.d.visited[`${view}-${sel}`]; let h = '';
+  if (vis && isCemetery(view, sel)) h += '<div class="row"><span class="dim">Detectado</span><span style="color:#c8c0d8">Cemitério de naves</span></div>';
+  if (view === 0 && sel === relicSystem() && G.d.relicHint && !G.d.found.reliquia) h += '<div class="row"><span class="dim">Boato</span><span style="color:#c89aff">Sinal desconhecido ◇</span></div>';
+  return h;
+});
+MapUI.decorators.push((g, view, pts) => {
+  if (view === 0 && G.d.relicHint && !G.d.found.reliquia) { const p = pts[relicSystem()], t = performance.now() / 600; g.strokeStyle = `rgba(200,154,255,${0.55 + 0.35 * Math.sin(t)})`; g.lineWidth = 1.5; g.beginPath(); g.arc(p.x, p.y, 20, 0, TAU); g.stroke(); g.fillStyle = '#c89aff'; g.font = 'bold 12px Consolas,monospace'; g.fillText('?', p.x - 3.5, p.y - 22); }
+  for (let i = 0; i < pts.length; i++) if (G.d.visited[`${view}-${i}`] && isCemetery(view, i)) { const p = pts[i]; g.strokeStyle = '#b8b0c8'; g.lineWidth = 2; g.beginPath(); g.moveTo(p.x - 20, p.y - 7); g.lineTo(p.x - 20, p.y + 7); g.moveTo(p.x - 24, p.y - 3); g.lineTo(p.x - 16, p.y - 3); g.stroke(); }
+});
+// atalho de depuração (testes automatizados)
+window.CORSARIO_FROTA = { Bus, SHIP_TYPES, Ship, FleetUI, HANGAR_MAX, isCemetery, relicSystem };
+
+// capitais nunca disparam a reentrada atmosférica (vale para qualquer versão do updateEntry)
+{
+  const _ue = SpaceMode.prototype.updateEntry;
+  SpaceMode.prototype.updateEntry = function (dt) {
+    if (this.player && this.player.capital) { if (this.entry) this.entry = null; return; }
+    return _ue.call(this, dt);
+  };
+}
 // =====================================================================
 //  CONTRAMEDIDAS: iscas (flares) que enganam mísseis travados no jogador
 // =====================================================================
