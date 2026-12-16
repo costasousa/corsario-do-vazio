@@ -1,9 +1,11 @@
-const V = 'corsario-6c56b32ac7';
+const V = 'corsario-d24d37fa6f';
 const FILES = [
  "./",
  "./index.html",
  "./manifest.webmanifest",
  "./lib/three.module.js",
+ "./lib/jsm/geometries/RoundedBoxGeometry.js",
+ "./lib/jsm/utils/BufferGeometryUtils.js",
  "./icons/icon-180.png",
  "./icons/icon-192.png",
  "./icons/icon-512.png",

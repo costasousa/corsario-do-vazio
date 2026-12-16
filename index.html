@@ -4596,122 +4596,985 @@ SurfaceMode.prototype.creatureAI = function (c, dt, P, pe) {
 };
 
 // =====================================================================
-//  JOGADOR A PÉ (corpo, câmera, armas, interação)
+//  JOGADOR A PÉ — o capitão em pessoa
+//  Corpo procedural com esqueleto (uma SkinnedMesh = 1 draw call), animação por IK
+//  (passada sem deslizar, pés plantados, mira com as duas mãos, abas do casaco e
+//  fitas da bandana com mola), câmera sobre o ombro com colisão, mira por raio,
+//  1ª pessoa com braços (tecla V / botão VISTA) e embarque/desembarque animados.
 // =====================================================================
-function buildViewmodel() {
-  const g = new THREE.Group(), m = shipMats('jogador');
-  mk(g, new THREE.BoxGeometry(0.085, 0.11, 0.4), m.dark, 0, 0, 0);
-  mk(g, new THREE.BoxGeometry(0.05, 0.03, 0.34), m.accent, 0, 0.068, -0.01);
-  mk(g, zCyl(0.026, 0.032, 0.3, 10), m.metal, 0, 0.012, -0.33);
-  mk(g, new THREE.TorusGeometry(0.034, 0.008, 6, 12), m.glow, 0, 0.012, -0.47);
-  for (const x of [-1, 1]) mk(g, new THREE.BoxGeometry(0.01, 0.026, 0.22), m.glow, x * 0.045, 0.01, -0.04);
-  mk(g, new THREE.BoxGeometry(0.06, 0.13, 0.065), m.hull, 0, -0.1, 0.11, 0.3, 0, 0);
-  mk(g, zCyl(0.016, 0.016, 0.06, 8), m.glow, 0.046, -0.02, 0.12);
-  g.scale.setScalar(0.7); g.position.set(0.22, -0.2, -0.62); g.visible = false;
-  g.traverse(o => { if (o.isMesh) o.renderOrder = 10; });
-  return g;
-}
+import { RoundedBoxGeometry as CorpoRBox } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { mergeVertices as corpoMergeVerts } from 'three/addons/utils/BufferGeometryUtils.js';
 
+function buildViewmodel() { return CORPO.buildFP(); }
 
-SurfaceMode.prototype.footDamage = function (amt, src, pt) {
-  const f = this.foot; if (!f.alive || G.invuln > 0) return;
-  f.hp -= amt * (1 - Math.min(0.45, G.d.suit * 0.08)); f.lastHit = G.time;
-  G.onPlayerHit(amt, true, src); Sfx.hitHull(0.6);
-  if (f.hp <= 0) { f.hp = 0; f.alive = false; G.playerDied('foot'); }
-};
-SurfaceMode.prototype.disembark = function () {
-  const s = this.ship, gh = Math.max(this.groundAt(s.pos.x, s.pos.z), this.hasWater && !this.B.lava ? this.sea : -1e9);
-  if (s.vel.length() > 28 || s.pos.y - gh > 28) { G.msg('Desça e reduza a velocidade para desembarcar (abaixo de 28 m de altitude).', 'warn'); Sfx.deny(); return; }
-  if (this.hasWater && !this.B.ice && this.heightAt(s.pos.x, s.pos.z) < this.sea - 1) { G.msg('Pousar na água? Nem os piratas são tão desesperados. Ache terra firme.', 'warn'); Sfx.deny(); return; }
-  if (this.B.lava && this.heightAt(s.pos.x, s.pos.z) < this.sea + 0.5) { G.msg('Isso é lava. Escolha outro lugar.', 'warn'); Sfx.deny(); return; }
-  s.fwd(_v1); const yaw = Math.atan2(-_v1.x, -_v1.z);
-  s.quat.setFromEuler(_e1.set(0, yaw, 0)); s.vel.set(0, 0, 0); s.throttle = 0; s.angVel.set(0, 0, 0); s.visual.rotation.z = 0; s.bank = 0;
-  s.pos.y = this.groundAt(s.pos.x, s.pos.z) + s.bottom + 0.35;
-  for (const g of s.glows) g.scale.setScalar(0.01);
-  const f = this.foot; s.right(_v2); f.pos.copy(s.pos).addScaledVector(_v2, s.radius + 3); f.pos.y = this.groundAt(f.pos.x, f.pos.z) + 0.1;
-  f.vel.set(0, 0, 0); f.yaw = yaw; f.pitch = 0; this.onFoot = true; this.viewmodel.visible = true; f.alive = true;
-  Sfx.dock(); G.msg(`Você pisou em ${this.planet.nome}. Cuidado com o que tem dente.`, 'info');
-};
-SurfaceMode.prototype.board = function () {
-  this.onFoot = false; this.viewmodel.visible = false; const s = this.ship;
-  s.vel.set(0, 6, 0); s.throttle = 0; this.camQ.copy(s.quat); this.vc.x = this.vc.y = 0; Sfx.dock();
-};
-SurfaceMode.prototype.footInteract = function () {
-  const f = this.foot, s = this.ship;
-  if (f.pos.distanceTo(s.pos) < s.radius + 7) { this.board(); return; }
-  for (const c of this.crates) if (!c.opened && f.pos.distanceTo(c.pos) < 3.6) {
-    const r = new RNG(hash(Universe.seed, c.key)), items = [];
-    for (let i = 0, n = r.i(1, 3); i < n; i++) items.push([r.p(['tecnologia', 'contrabando', 'especiarias', 'sucata', 'tecnologia']), r.i(1, 2 + Math.floor(this.danger / 2))]);
-    const tot = items.reduce((a, b) => a + b[1], 0);
-    if (G.cargoFree() < tot) { G.msg(`Porão sem espaço (precisa de ${tot}). A ganância tem limites físicos.`, 'warn'); Sfx.deny(); return; }
-    for (const [k, q] of items) G.collect(k, q, true);
-    const cr = Math.round(r.r(80, 260) * (1 + this.danger * 0.3)); G.collect('creditos', cr, true);
-    G.msg(`Caixa arrombada: ${items.map(([k, q]) => q + '× ' + GOODS[k].nome).join(', ')} e ₡${fmt(cr)}.`, 'good'); Sfx.pickup();
-    c.opened = true; G.d.looted[c.key] = 1; Bus.emit('crate:opened', c, this); c.mesh.material = OUT_MATS.crateOpen; if (c.beacon) c.beacon.visible = false; G.d.stats.loot++;
-    return;
+const CORPO = (() => {
+  const ARM_A = 0.29, ARM_B = 0.26, LEG_A = 0.43, LEG_B = 0.43, ANKLE = 0.1;
+  const UP = new V3(0, 1, 0), AX_X = new V3(1, 0, 0);
+  const MUZ = new V3(0, 0.045, -0.41);           // boca do blaster no referencial da mão direita
+  const NOZ = [new V3(-0.105, -0.16, 0.235), new V3(0.105, -0.16, 0.235)]; // bocais do jetpack (osso do peito)
+  const adiff = (a, b) => ((a - b + Math.PI) % TAU + TAU) % TAU - Math.PI;
+
+  // ---------- material único: cor, metal, rugosidade, painel e emissão por vértice ----------
+  // [cor, metal, rugosidade, quanto do PANEL aparece, emissão]
+  const PAL = {
+    armor: [0x646a74, 0.55, 0.4, 1, 0], armorD: [0x353940, 0.5, 0.46, 0.7, 0], red: [0xa8322a, 0.3, 0.45, 0.5, 0],
+    coat: [0x5c1d19, 0.04, 0.66, 0.12, 0], lining: [0x241b1d, 0, 0.9, 0, 0], gold: [0xd9a640, 0.95, 0.28, 0, 0],
+    suit: [0x2a2c33, 0.15, 0.7, 0.3, 0], leather: [0x5e3c25, 0.05, 0.6, 0.08, 0], boot: [0x2d221b, 0.12, 0.48, 0.06, 0],
+    rubber: [0x141416, 0, 0.95, 0, 0], metal: [0xb4b8be, 0.92, 0.25, 0, 0], gun: [0x2b2e35, 0.65, 0.35, 0.45, 0],
+    cloth: [0xa4271f, 0, 0.8, 0, 0], glow: [0xff9a38, 0, 1, 0, 1.5], visor: [0xff8a1c, 0.3, 0.15, 0, 1.05],
+  };
+  const PK = {}; for (const k in PAL) { const p = PAL[k]; PK[k] = [new THREE.Color(p[0]), p[1], p[2], p[3], p[4]]; }
+  const flash = { value: 0 };
+  const MAT = new THREE.MeshStandardMaterial({ vertexColors: true, map: PANEL, metalness: 0.4, roughness: 0.5 });
+  MAT.onBeforeCompile = sh => {
+    sh.uniforms.uFlash = flash;
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute vec4 aMat;\nvarying vec4 vMat;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n\tvMat = aMat;');
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec4 vMat;\nuniform float uFlash;')
+      .replace('#include <map_fragment>', '#ifdef USE_MAP\n\tvec4 sampledDiffuseColor = texture2D( map, vMapUv );\n\tdiffuseColor.rgb *= mix( vec3( 1.0 ), sampledDiffuseColor.rgb * 2.1, vMat.z );\n#endif')
+      .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = vMat.x;')
+      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = vMat.y;')
+      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n\ttotalEmissiveRadiance += vColor.rgb * vMat.w + vec3( 0.9, 0.06, 0.03 ) * uFlash;');
+  };
+  MAT.customProgramCacheKey = () => 'corpo-capitao-1';
+
+  // ---------- montagem: peças rígidas presas a ossos, assadas numa geometria só ----------
+  const _M = new THREE.Matrix4(), _E = new THREE.Euler(), _Q = new Q4(), _P = new V3(), _S = new V3();
+  class Rig {
+    constructor() { this.parts = []; }
+    add(bone, geo, mat, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1, o = {}) {
+      const m = new THREE.Matrix4().compose(_P.set(x, y, z), _Q.setFromEuler(_E.set(rx, ry, rz)), _S.set(sx, sy, sz));
+      this.parts.push({ bone, geo, mat, m, uv: o.uv || 0.5, flip: !!o.flip }); return this;
+    }
+    addM(bone, geo, mat, m, o = {}) { this.parts.push({ bone, geo, mat, m, uv: o.uv || 0.5, flip: !!o.flip }); return this; }
   }
-  for (const a of this.artifacts) if (!a.taken && f.pos.distanceTo(a.pos) < 4.8) {
-    if (!G.collect('artefato', 1, true)) { G.msg('Porão cheio. Até artefatos milenares precisam de espaço.', 'warn'); Sfx.deny(); return; }
-    a.taken = true; G.d.looted[a.key] = 1; Bus.emit('artifact:taken', a, this); a.mesh.visible = false; FX.ring(a.pos, 10, 0xb080ff, 0.8); Sfx.pickup();
-    G.msg('Artefato Alienígena coletado! Colecionadores pagam fortunas. Ou matam por isso.', 'good'); G.d.stats.loot++;
-    return;
+  function mergeRig(parts, spaceOf, boneIndex) {
+    const gs = []; let n = 0, ni = 0;
+    for (const p of parts) {
+      const g = p.geo.clone();
+      if (!g.attributes.normal) g.computeVertexNormals();
+      if (!g.index) { const c = g.attributes.position.count, ix = []; for (let i = 0; i < c; i++) ix.push(i); g.setIndex(ix); }
+      _M.multiplyMatrices(spaceOf(p), p.m); g.applyMatrix4(_M);
+      gs.push(g); n += g.attributes.position.count; ni += g.index.count;
+    }
+    const pos = new Float32Array(n * 3), nor = new Float32Array(n * 3), uv = new Float32Array(n * 2), col = new Float32Array(n * 3), mat = new Float32Array(n * 4);
+    const idx = n > 65535 ? new Uint32Array(ni) : new Uint16Array(ni);
+    const si = boneIndex ? new Uint16Array(n * 4) : null, sw = boneIndex ? new Float32Array(n * 4) : null;
+    let o = 0, oi = 0;
+    parts.forEach((p, i) => {
+      const g = gs[i], c = g.attributes.position.count, K = PK[p.mat], U = g.attributes.uv, N = g.attributes.normal.array, I = g.index.array, bi = boneIndex ? boneIndex(p) : 0;
+      pos.set(g.attributes.position.array, o * 3);
+      for (let k = 0; k < c * 3; k++) nor[o * 3 + k] = p.flip ? -N[k] : N[k];
+      for (let k = 0; k < I.length; k += 3) { idx[oi + k] = I[k] + o; idx[oi + k + 1] = I[k + (p.flip ? 2 : 1)] + o; idx[oi + k + 2] = I[k + (p.flip ? 1 : 2)] + o; }
+      for (let k = 0; k < c; k++) {
+        const j = o + k;
+        if (U) { uv[j * 2] = U.getX(k) * p.uv; uv[j * 2 + 1] = U.getY(k) * p.uv; }
+        col[j * 3] = K[0].r; col[j * 3 + 1] = K[0].g; col[j * 3 + 2] = K[0].b;
+        mat[j * 4] = K[1]; mat[j * 4 + 1] = K[2]; mat[j * 4 + 2] = K[3]; mat[j * 4 + 3] = K[4];
+        if (si) { si[j * 4] = bi; sw[j * 4] = 1; }
+      }
+      o += c; oi += I.length; g.dispose();
+    });
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3)); geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2)); geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    geo.setAttribute('aMat', new THREE.BufferAttribute(mat, 4)); geo.setIndex(new THREE.BufferAttribute(idx, 1));
+    if (si) { geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(si, 4)); geo.setAttribute('skinWeight', new THREE.BufferAttribute(sw, 4)); }
+    geo.computeBoundingSphere(); return geo;
   }
-  G.msg('Nada para interagir aqui.', 'info');
-};
-SurfaceMode.prototype.footUpdate = function (dt) {
-  const f = this.foot; if (!f.alive) return;
-  const sens = 0.0022 * Input.sens;
-  f.yaw -= Input.dx * sens; f.pitch = clamp(f.pitch - Input.dy * sens, -1.45, 1.45);
-  const fx = (key('KeyD') ? 1 : 0) - (key('KeyA') ? 1 : 0), fz = (key('KeyW') ? 1 : 0) - (key('KeyS') ? 1 : 0), run = key('ShiftLeft') || key('ShiftRight');
-  const sy = Math.sin(f.yaw), cy = Math.cos(f.yaw);
-  let wx = -sy * fz + cy * fx, wz = -cy * fz - sy * fx; const wl = Math.hypot(wx, wz); if (wl > 1) { wx /= wl; wz /= wl; }
-  const wet = this.hasWater && !this.B.ice && !this.B.lava && f.pos.y < this.sea - 0.7;
-  const sp = (run ? 13 : 7.5) * (wet ? 0.45 : 1), acc = f.onGround || wet ? 14 : 3.5;
-  f.vel.x = damp(f.vel.x, wx * sp, acc, dt); f.vel.z = damp(f.vel.z, wz * sp, acc, dt);
-  const g = 18 * this.grav;
-  if (f.onGround && hit('Space')) { f.vel.y = 7.5 / Math.sqrt(this.grav); f.onGround = false; }
-  else if (!f.onGround && key('Space') && f.jet > 0 && !wet) {
-    f.vel.y = Math.min(f.vel.y + (g + 16) * dt, 11); f.jet -= 30 * dt; Sfx.jet();
-    _v1.set(f.pos.x, f.pos.y + 0.4, f.pos.z); FX.add.emit(_v1.x + rand(-0.2, 0.2), _v1.y, _v1.z + rand(-0.2, 0.2), rand(-1, 1), -12, rand(-1, 1), COL.fire[1], 0.7, 0.3, 1, 1);
+
+  // atalhos de geometria
+  const rbox = (w, h, d, r = 0.015, s = 0) => corpoMergeVerts(new CorpoRBox(w, h, d, s || (Math.max(w, h, d) > 0.15 ? 2 : 1), r), 1e-5);
+  const sph = (r, ws = 14, hs = 10, ps = 0, pl = TAU, ts = 0, tl = Math.PI) => new THREE.SphereGeometry(r, ws, hs, ps, pl, ts, tl);
+  const cyl = (rt, rb, h, seg = 12, open = false, ts = 0, tl = TAU) => new THREE.CylinderGeometry(rt, rb, h, seg, 1, open, ts, tl);
+  const tor = (r, t, rs = 5, ts = 18, arc = TAU) => new THREE.TorusGeometry(r, t, rs, ts, arc);
+  const flat = g => g.rotateX(Math.PI / 2);                // anel deitado (eixo Y)
+  const along = (g, x, y, z) => g.applyQuaternion(new Q4().setFromUnitVectors(UP, new V3(x, y, z).normalize())); // +Y da peça -> direção
+
+  // ---------- peças do corpo ----------
+  const GAP = 0.95; // abertura do casaco na frente (rad)
+  function coatBand(r, bone, rt, rb, h, y, zs = 0.8) {
+    const ts = Math.PI + GAP / 2, tl = TAU - GAP;
+    r.add(bone, cyl(rt, rb, h, 20, true, ts, tl), 'coat', 0, y, 0, 0, 0, 0, 1, 1, zs, { uv: 0.6 });
+    r.add(bone, cyl(rt - 0.006, rb - 0.006, h, 20, true, ts, tl), 'lining', 0, y, 0, 0, 0, 0, 1, 1, zs, { flip: true });
   }
-  if (f.onGround) f.jet = Math.min(100, f.jet + 22 * dt);
-  f.vel.y -= g * dt;
-  if (wet) { f.vel.y += (g * 1.08 + (this.sea - 0.9 - f.pos.y) * 5) * dt; f.vel.y *= 1 - 2 * dt; if (key('Space')) f.vel.y = 3; }
-  f.pos.addScaledVector(f.vel, dt);
-  const roof = this.pushOut(f.pos, 0.55);
-  let gh = this.groundAt(f.pos.x, f.pos.z); if (roof !== null) gh = Math.max(gh, roof);
-  if (f.pos.y <= gh) { if (f.vel.y < -17) this.footDamage((-f.vel.y - 17) * 4, null, f.pos); f.pos.y = gh; f.vel.y = 0; f.onGround = true; }
-  else f.onGround = f.pos.y - gh < 0.08;
-  if (f.pos.y < gh - 4) f.pos.y = gh;
-  if (this.B.lava && f.pos.y < this.sea + 0.4) { this.footDamage(35 * dt, null, f.pos); G.warn('LAVA! SAIA DAÍ'); }
-  const hs = Math.hypot(f.vel.x, f.vel.z);
-  if (f.onGround && hs > 2) { const pb = f.bob; f.bob += dt * hs * 1.25; if (Math.floor(pb / Math.PI) !== Math.floor(f.bob / Math.PI)) Sfx.step(); }
-  f.fireT -= dt; f.fire2T -= dt; f.recoil = Math.max(0, f.recoil - dt * 6);
-  camera.getWorldDirection(_v3);
-  if (Input.l && f.fireT <= 0) {
-    f.fireT = PT.blaster.rate; f.recoil = 1;
-    this.viewmodel.updateMatrixWorld(); _v1.set(0, 0.012, -0.5); this.viewmodel.localToWorld(_v1);
-    _v2.copy(camera.position).addScaledVector(_v3, 60).sub(_v1).normalize();
-    this.proj.spawn('blaster', _v1, _v2, null, f, 0xff7a3a, null, 1 + G.d.suit * 0.06);
-    FX.add.emit(_v1.x, _v1.y, _v1.z, 0, 0, 0, COL.fire[0], 0.35, 0.06); Sfx.blaster();
+  function torsoParts(r, B) {
+    // quadril, cinto, faixa e sabre
+    r.add(B.hips, cyl(0.155, 0.13, 0.2, 12), 'suit', 0, -0.06, 0, 0, 0, 0, 1, 1, 0.8);
+    r.add(B.hips, sph(0.085, 10, 8), 'suit', 0, -0.13, 0, 0, 0, 0, 1.2, 0.8, 1);
+    r.add(B.hips, cyl(0.19, 0.19, 0.066, 22), 'leather', 0, 0.02, 0, 0, 0, 0, 1, 1, 0.8, { uv: 0.3 });
+    r.add(B.hips, rbox(0.082, 0.06, 0.024, 0.008), 'gold', 0, 0.02, -0.153);
+    r.add(B.hips, rbox(0.042, 0.03, 0.028, 0.006), 'leather', 0, 0.02, -0.153);
+    for (const s of [-1, 1]) r.add(B.hips, rbox(0.06, 0.07, 0.045, 0.012), 'leather', s * 0.168, -0.005, -0.075, 0, s * 0.55, 0);
+    r.add(B.hips, rbox(0.07, 0.075, 0.05, 0.014), 'leather', 0.1, -0.005, 0.14, 0, -0.5, 0);
+    r.add(B.hips, sph(0.034, 8, 6), 'cloth', -0.18, 0.025, -0.06);
+    r.add(B.hips, rbox(0.045, 0.2, 0.012, 0.005), 'cloth', -0.193, -0.085, -0.06, 0.05, 0.3, 0.12);
+    r.add(B.hips, rbox(0.04, 0.16, 0.012, 0.005), 'cloth', -0.2, -0.07, -0.03, -0.1, 0.4, 0.22);
+    const d = new V3(-0.14, -0.84, 0.52).normalize(), hx = -0.235, hy0 = 0.0, hz = 0.035;
+    const at = (k) => [hx + d.x * k, hy0 + d.y * k, hz + d.z * k];
+    r.add(B.hips, along(rbox(0.05, 0.5, 0.024, 0.011), d.x, d.y, d.z), 'leather', ...at(0.3));
+    r.add(B.hips, along(rbox(0.056, 0.06, 0.03, 0.012), d.x, d.y, d.z), 'gold', ...at(0.54));
+    r.add(B.hips, along(rbox(0.056, 0.035, 0.03, 0.01), d.x, d.y, d.z), 'gold', ...at(0.07));
+    r.add(B.hips, along(rbox(0.11, 0.018, 0.04, 0.008), d.x, d.y, d.z), 'gold', ...at(0.035));
+    r.add(B.hips, along(cyl(0.014, 0.016, 0.12, 8), d.x, d.y, d.z), 'leather', ...at(-0.03));
+    r.add(B.hips, sph(0.021, 8, 6), 'gold', ...at(-0.095));
+    // abdômen
+    r.add(B.spine, cyl(0.15, 0.152, 0.24, 12), 'suit', 0, 0.04, 0, 0, 0, 0, 1, 1, 0.75);
+    r.add(B.spine, rbox(0.15, 0.075, 0.04, 0.015), 'armorD', 0, -0.012, -0.112, 0, 0, 0, 1, 1, 1, { uv: 0.3 });
+    r.add(B.spine, rbox(0.16, 0.08, 0.04, 0.015), 'armorD', 0, 0.075, -0.118, 0, 0, 0, 1, 1, 1, { uv: 0.3 });
+    coatBand(r, B.spine, 0.19, 0.185, 0.22, 0.03);
+    // peito: traje, peitoral, casaco, gola, lapelas
+    r.add(B.chest, cyl(0.168, 0.152, 0.36, 12), 'suit', 0, 0.1, 0, 0, 0, 0, 1, 1, 0.75);
+    r.add(B.chest, sph(1, 18, 10, Math.PI, Math.PI, 0.1 * Math.PI, 0.62 * Math.PI), 'armor', 0, 0.13, -0.01, 0, 0, 0, 0.15, 0.2, 0.15, { uv: 0.9 });
+    r.add(B.chest, rbox(0.04, 0.21, 0.02, 0.008), 'red', 0, 0.13, -0.157);
+    r.add(B.chest, cyl(0.016, 0.016, 0.01, 12), 'glow', 0.072, 0.2, -0.143, Math.PI / 2 - 0.35, 0, 0);
+    r.add(B.chest, rbox(0.05, 0.012, 0.01, 0.004), 'glow', -0.07, 0.205, -0.144, 0, 0, 0);
+    coatBand(r, B.chest, 0.208, 0.19, 0.34, 0.11);
+    r.add(B.chest, sph(0.208, 20, 6, 0, TAU, 0, 0.44 * Math.PI), 'coat', 0, 0.272, 0, 0, 0, 0, 1, 0.42, 0.8, { uv: 0.6 });
+    r.add(B.chest, cyl(0.118, 0.09, 0.14, 16, true, Math.PI + 0.55, TAU - 1.1), 'coat', 0, 0.355, 0.012, -0.14, 0, 0, 1, 1, 0.92);
+    r.add(B.chest, cyl(0.112, 0.084, 0.14, 16, true, Math.PI + 0.55, TAU - 1.1), 'cloth', 0, 0.355, 0.012, -0.14, 0, 0, 1, 1, 0.92, { flip: true });
+    for (const s of [-1, 1]) {
+      r.add(B.chest, rbox(0.055, 0.26, 0.014, 0.006), 'coat', s * 0.083, 0.16, -0.157, 0, -s * 0.38, s * 0.17);
+      r.add(B.chest, rbox(0.006, 0.25, 0.016, 0.002), 'gold', s * 0.106, 0.16, -0.15, 0, -s * 0.38, s * 0.17);
+      for (let k = 0; k < 3; k++) r.add(B.chest, sph(0.011, 6, 4), 'gold', s * 0.122, 0.035 + k * 0.075, -0.142 + k * 0.004);
+    }
+    // jetpack
+    const bz = 0.205;
+    r.add(B.chest, rbox(0.25, 0.31, 0.11, 0.03), 'armorD', 0, 0.115, bz - 0.02, 0, 0, 0, 1, 1, 1, { uv: 0.5 });
+    r.add(B.chest, rbox(0.17, 0.2, 0.03, 0.01), 'armor', 0, 0.125, bz + 0.035, 0, 0, 0, 1, 1, 1, { uv: 0.6 });
+    for (const s of [-1, 1]) {
+      const x = s * 0.105, z = bz + 0.03;
+      r.add(B.chest, cyl(0.054, 0.054, 0.26, 16), 'armorD', x, 0.11, z, 0, 0, 0, 1, 1, 1, { uv: 0.4 });
+      r.add(B.chest, cyl(0.057, 0.057, 0.07, 16), 'red', x, 0.15, z, 0, 0, 0, 1, 1, 1, { uv: 0.4 });
+      r.add(B.chest, rbox(0.012, 0.15, 0.01, 0.004), 'glow', x + s * 0.035, 0.08, z + 0.041, 0, -s * 0.7, 0);
+      r.add(B.chest, sph(0.054, 16, 6, 0, TAU, 0, Math.PI / 2), 'metal', x, 0.24, z);
+      r.add(B.chest, flat(tor(0.055, 0.006, 4, 16)), 'metal', x, 0.06, z);
+      r.add(B.chest, cyl(0.046, 0.054, 0.05, 16), 'metal', x, -0.045, z);
+      r.add(B.chest, cyl(0.03, 0.05, 0.085, 16, true), 'armorD', x, -0.112, z);
+      r.add(B.chest, cyl(0.028, 0.047, 0.085, 16, true), 'armorD', x, -0.112, z, 0, 0, 0, 1, 1, 1, { flip: true });
+      r.add(B.chest, cyl(0.03, 0.03, 0.006, 12), 'glow', x, -0.08, z);
+      r.add(B.chest, flat(tor(0.05, 0.0055, 4, 18)), 'glow', x, -0.153, z);
+    }
+    for (let k = 0; k < 3; k++) r.add(B.chest, rbox(0.022, 0.012, 0.012, 0.004), k ? 'glow' : 'red', -0.03 + k * 0.03, 0.25, bz + 0.035);
+    r.add(B.chest, cyl(0.004, 0.005, 0.22, 5), 'metal', -0.1, 0.36, bz + 0.03, -0.12, 0, 0.08);
+    r.add(B.chest, sph(0.011, 6, 4), 'glow', -0.109, 0.47, bz + 0.043);
+    // ombreira de capitão (esquerda) com franja dourada; protetor menor na direita
+    const px = -0.215, py = 0.248, tz = 0.4;
+    r.add(B.chest, sph(0.114, 18, 8, 0, TAU, 0, Math.PI / 2), 'red', px, py, 0, 0, 0, tz, 1, 0.72, 1.1, { uv: 0.5 });
+    r.add(B.chest, sph(0.09, 16, 6, 0, TAU, 0, Math.PI / 2), 'armor', px, py + 0.012, 0, 0, 0, tz, 1, 0.72, 1.1, { uv: 0.5 });
+    r.add(B.chest, flat(tor(0.114, 0.01, 5, 24)), 'gold', px, py, 0, 0, 0, tz, 1, 1, 1.1);
+    for (let k = 0; k < 11; k++) {
+      const a = Math.PI * 0.5 + (k / 10) * Math.PI, x = Math.cos(a) * 0.114, z = Math.sin(a) * 0.125;
+      r.add(B.chest, cyl(0.0065, 0.006, 0.075, 5), 'gold', px + x * Math.cos(tz), py + x * Math.sin(tz) - 0.04, z);
+    }
+    r.add(B.chest, sph(0.088, 14, 6, 0, TAU, 0, Math.PI / 2), 'armor', 0.205, py - 0.008, 0, 0, 0, -0.32, 1, 0.7, 1.05, { uv: 0.5 });
+    r.add(B.chest, flat(tor(0.088, 0.007, 4, 20)), 'red', 0.205, py - 0.008, 0, 0, 0, -0.32, 1, 1, 1.05);
+    // pescoço e lenço
+    r.add(B.neck, cyl(0.052, 0.058, 0.12, 10), 'suit', 0, 0.03, 0);
+    r.add(B.neck, flat(tor(0.064, 0.027, 6, 16)), 'cloth', 0, -0.01, 0.0, 0, 0, 0, 1, 1, 1.05);
+    // capacete com viseira luminosa e bandana
+    const hy = 0.118;
+    r.add(B.head, sph(0.132, 22, 16), 'armor', 0, hy, 0.01, 0, 0, 0, 1, 1.06, 1.1, { uv: 0.7 });
+    r.add(B.head, sph(0.1365, 22, 5, 1.5 * Math.PI - 1.18, 2.36, 0.405 * Math.PI, 0.16 * Math.PI), 'visor', 0, hy, 0.01, 0, 0, 0, 1, 1.06, 1.1);
+    r.add(B.head, sph(0.14, 22, 2, 1.5 * Math.PI - 1.26, 2.52, 0.36 * Math.PI, 0.05 * Math.PI), 'armorD', 0, hy, 0.01, 0, 0, 0, 1, 1.06, 1.1);
+    r.add(B.head, rbox(0.165, 0.085, 0.1, 0.03), 'armorD', 0, 0.04, -0.062, 0.18, 0, 0, 1, 1, 1, { uv: 0.4 });
+    for (const k of [-1, 0, 1]) r.add(B.head, rbox(0.012, 0.045, 0.01, 0.004), 'suit', k * 0.03, 0.035, -0.118, 0.18, 0, 0);
+    for (const s of [-1, 1]) {
+      r.add(B.head, cyl(0.046, 0.046, 0.03, 16).rotateZ(Math.PI / 2), 'metal', s * 0.136, hy - 0.005, 0.015);
+      r.add(B.head, tor(0.028, 0.005, 4, 14).rotateY(Math.PI / 2), 'glow', s * 0.152, hy - 0.005, 0.015);
+    }
+    r.add(B.head, cyl(0.004, 0.005, 0.2, 5), 'metal', 0.152, hy + 0.11, 0.05, -0.28, 0, -0.1);
+    r.add(B.head, sph(0.01, 6, 4), 'glow', 0.162, hy + 0.205, 0.078);
+    r.add(B.head, flat(tor(0.134, 0.017, 6, 26)), 'cloth', 0, hy + 0.055, 0.012, 0.2, 0, 0, 1.0, 1, 1.12);
+    r.add(B.head, sph(0.032, 8, 6), 'cloth', 0, hy + 0.03, 0.162);
+    // fitas da bandana (2 ossos com mola)
+    r.add(B.tail1, rbox(0.05, 0.15, 0.01, 0.004), 'cloth', -0.014, -0.068, 0, 0, 0, 0.12);
+    r.add(B.tail1, rbox(0.044, 0.13, 0.01, 0.004), 'cloth', 0.017, -0.06, 0.006, 0, 0, -0.2);
+    r.add(B.tail2, rbox(0.046, 0.14, 0.009, 0.004), 'cloth', -0.02, -0.065, 0, 0, 0, 0.1);
+    r.add(B.tail2, rbox(0.038, 0.11, 0.009, 0.004), 'cloth', 0.026, -0.05, 0.004, 0, 0, -0.22);
   }
-  if (Input.r && f.fire2T <= 0) {
-    f.fire2T = PT.chumbo.rate; f.recoil = 2;
-    this.viewmodel.updateMatrixWorld(); _v1.set(0, 0.012, -0.5); this.viewmodel.localToWorld(_v1);
-    for (let i = 0; i < 9; i++) { _v2.copy(camera.position).addScaledVector(_v3, 40).sub(_v1).normalize(); _v2.x += rand(-0.07, 0.07); _v2.y += rand(-0.05, 0.05); _v2.z += rand(-0.07, 0.07); _v2.normalize(); this.proj.spawn('chumbo', _v1, _v2, null, f, 0xffc04a, null, 1 + G.d.suit * 0.06); }
-    FX.add.emit(_v1.x, _v1.y, _v1.z, 0, 0, 0, COL.fire[0], 0.8, 0.08); Sfx.shotgun(); G.shake(0.12);
+  // abas do casaco: [ângulo central (de −Z para +X), comprimento, frente?]
+  const FLAPS = [[-Math.PI / 4, 0.46, 1, -1], [Math.PI / 4, 0.46, 1, 1], [-3 * Math.PI / 4, 0.58, 0, -1], [3 * Math.PI / 4, 0.58, 0, 1]];
+  const FR0 = 0.18, FR1 = 0.27, FOV = 0.07, FZ = 0.82;
+  function flapParts(r, B, flapBones) {
+    FLAPS.forEach(([a, h], i) => {
+      const fb = flapBones[i]; fb.updateMatrix();
+      const inv = new THREE.Matrix4().copy(fb.matrix).invert(); // a geometria é feita no espaço do quadril
+      const ts = Math.PI - a - (Math.PI / 4 + FOV), tl = Math.PI / 2 + 2 * FOV;
+      const mk2 = (rt, rb) => cyl(rt, rb, h, 7, true, ts, tl).translate(0, -h / 2, 0).scale(1, 1, FZ);
+      r.addM(fb, mk2(FR0, FR1), 'coat', inv, { uv: 0.6 });
+      r.addM(fb, mk2(FR0 - 0.007, FR1 - 0.007), 'lining', inv, { flip: true });
+      const c = tl / 2, t = Math.atan2(-Math.cos(a), Math.sin(a));
+      r.addM(fb, flat(tor(FR1, 0.008, 4, 10, tl)).rotateY(c - t).translate(0, -h, 0).scale(1, 1, FZ), 'gold', inv);
+    });
   }
-  if (G.time - f.lastHit > 5) f.hp = Math.min(f.maxHp, f.hp + 6 * dt);
-  camera.position.set(f.pos.x, f.pos.y + 1.65 + Math.sin(f.bob * 2) * 0.05 * (f.onGround ? 1 : 0), f.pos.z);
-  camera.rotation.set(f.pitch + f.recoil * 0.02, f.yaw, 0, 'YXZ');
-  G.applyShake(camera, dt);
-  this.viewmodel.position.set(0.22 + Math.cos(f.bob) * 0.008, -0.2 + Math.abs(Math.sin(f.bob)) * 0.008, -0.62 + f.recoil * 0.04);
-  f.c.set(f.pos.x, f.pos.y + 0.9, f.pos.z);
-  const ff = innerHeight > innerWidth ? 90 : 75; if (Math.abs(camera.fov - ff) > 0.01) { camera.fov = damp(camera.fov, ff, 6, dt); camera.updateProjectionMatrix(); }
-  if (hit('KeyF')) this.footInteract();
-  if (hit('KeyL')) G.msg('Volte para a nave (F perto dela) para decolar.', 'info');
-  if (hit('KeyM')) G.msg('O mapa estelar só funciona a bordo, no espaço.', 'info');
-};
+  function armParts(r, up, fo, side) {
+    r.add(up, sph(0.067, 12, 8), 'coat', 0, -0.01, 0);
+    r.add(up, cyl(0.067, 0.058, 0.28, 14), 'coat', 0, -0.145, 0, 0, 0, 0, 1, 1, 1, { uv: 0.5 });
+    r.add(fo, sph(0.058, 12, 8), 'coat', 0, 0, 0);
+    r.add(fo, cyl(0.057, 0.05, 0.16, 14), 'coat', 0, -0.08, 0);
+    r.add(fo, cyl(0.045, 0.04, 0.12, 10), 'suit', 0, -0.2, 0);
+    r.add(fo, cyl(0.066, 0.083, 0.105, 16, true), 'coat', 0, -0.19, 0);
+    r.add(fo, cyl(0.06, 0.077, 0.105, 16, true), 'lining', 0, -0.19, 0, 0, 0, 0, 1, 1, 1, { flip: true });
+    r.add(fo, flat(tor(0.081, 0.0075, 4, 20)), 'gold', 0, -0.242, 0);
+    r.add(fo, flat(tor(0.066, 0.006, 4, 18)), 'gold', 0, -0.14, 0);
+    for (const k of [0, 1]) r.add(fo, sph(0.009, 6, 4), 'gold', side * 0.07, -0.17 - k * 0.035, 0.03);
+    if (side < 0) r.add(fo, rbox(0.052, 0.036, 0.012, 0.004), 'glow', 0, -0.185, -0.076, 0.0, 0, 0);
+  }
+  function armPartsFP(r, up, fo, side) {
+    r.add(up, cyl(0.06, 0.054, 0.28, 12), 'coat', 0, -0.145, 0);
+    r.add(fo, sph(0.054, 10, 8), 'coat', 0, 0, 0);
+    r.add(fo, cyl(0.053, 0.047, 0.2, 14), 'coat', 0, -0.1, 0, 0, 0, 0, 1, 1, 1, { uv: 0.4 });
+    r.add(fo, cyl(0.052, 0.058, 0.05, 14), 'coat', 0, -0.205, 0);
+    r.add(fo, flat(tor(0.058, 0.005, 4, 18)), 'gold', 0, -0.23, 0);
+    r.add(fo, flat(tor(0.052, 0.004, 4, 18)), 'gold', 0, -0.18, 0);
+    r.add(fo, cyl(0.04, 0.038, 0.05, 10), 'suit', 0, -0.245, 0);
+    if (side < 0) r.add(fo, rbox(0.045, 0.03, 0.01, 0.004), 'glow', 0, -0.2, -0.056);
+  }
+  // mão no referencial de empunhadura: −Z = para onde a arma aponta, +Y = cima, origem = pulso
+  function handParts(r, h, side) {
+    r.add(h, rbox(0.074, 0.088, 0.098, 0.03), 'leather', 0, -0.03, -0.068);
+    r.add(h, rbox(0.068, 0.026, 0.075, 0.012), 'armorD', 0, 0.008, -0.05);
+    r.add(h, rbox(0.07, 0.04, 0.035, 0.012), 'leather', 0, -0.006, 0.006);
+    r.add(h, new THREE.CapsuleGeometry(0.0155, 0.04, 3, 8).rotateX(Math.PI / 2), 'leather', -side * 0.04, 0.008, -0.09, 0, side * 0.15, 0);
+    for (let k = 0; k < 4; k++) r.add(h, sph(0.014, 6, 4), 'leather', -0.027 + k * 0.018, -0.03, -0.118);
+  }
+  function gunParts(r, h) {
+    const y = 0.045;
+    r.add(h, rbox(0.048, 0.068, 0.2, 0.014), 'gun', 0, y, -0.12, 0, 0, 0, 1, 1, 1, { uv: 0.4 });
+    r.add(h, rbox(0.036, 0.024, 0.17, 0.008), 'red', 0, y + 0.043, -0.125);
+    r.add(h, rbox(0.032, 0.115, 0.048, 0.01), 'leather', 0, -0.03, -0.066, 0.22, 0, 0);
+    r.add(h, tor(0.022, 0.0045, 4, 10, Math.PI).rotateY(Math.PI / 2).rotateX(Math.PI), 'gun', 0, 0.01, -0.118);
+    r.add(h, cyl(0.017, 0.017, 0.15, 12).rotateX(Math.PI / 2), 'metal', 0, y, -0.29);
+    for (let k = 0; k < 3; k++) r.add(h, tor(0.023, 0.006, 4, 14), 'glow', 0, y, -0.25 - k * 0.035);
+    r.add(h, cyl(0.026, 0.024, 0.045, 14).rotateX(Math.PI / 2), 'gun', 0, y, -0.38);
+    r.add(h, tor(0.017, 0.005, 4, 14), 'glow', 0, y, -0.403);
+    r.add(h, cyl(0.018, 0.018, 0.1, 10).rotateX(Math.PI / 2), 'red', 0, y - 0.04, -0.2);
+    r.add(h, rbox(0.01, 0.012, 0.08, 0.004), 'glow', 0.019, y - 0.04, -0.2);
+    r.add(h, cyl(0.014, 0.014, 0.09, 10).rotateX(Math.PI / 2), 'gun', 0, y + 0.074, -0.1);
+    r.add(h, rbox(0.012, 0.02, 0.03, 0.004), 'gun', 0, y + 0.052, -0.1);
+    r.add(h, cyl(0.011, 0.011, 0.004, 10).rotateX(Math.PI / 2), 'glow', 0, y + 0.074, -0.147);
+    r.add(h, rbox(0.022, 0.03, 0.03, 0.006), 'gun', 0, y + 0.048, 0.0, -0.3, 0, 0);
+  }
+  function legParts(r, th, sh, ft, side) {
+    r.add(th, sph(0.088, 12, 8), 'suit', 0, -0.01, 0);
+    r.add(th, cyl(0.086, 0.066, 0.4, 14), 'suit', 0, -0.2, 0, 0, 0, 0, 1, 1, 1, { uv: 0.4 });
+    r.add(th, rbox(0.1, 0.2, 0.035, 0.012), 'armor', 0, -0.2, -0.068, 0.06, 0, 0, 1, 1, 1, { uv: 0.4 });
+    if (side > 0) {
+      r.add(th, rbox(0.05, 0.17, 0.085, 0.015), 'leather', 0.09, -0.19, 0.005);
+      r.add(th, flat(tor(0.08, 0.009, 4, 18)), 'leather', 0, -0.25, 0);
+      r.add(th, rbox(0.03, 0.075, 0.045, 0.01), 'gun', 0.09, -0.08, 0.02, -0.25, 0, 0);
+      r.add(th, sph(0.008, 6, 4), 'glow', 0.107, -0.06, 0.02);
+    }
+    r.add(sh, sph(0.066, 12, 8), 'suit', 0, 0, 0);
+    r.add(sh, rbox(0.095, 0.11, 0.055, 0.022), 'armor', 0, -0.015, -0.058, 0, 0, 0, 1, 1, 1, { uv: 0.4 });
+    r.add(sh, rbox(0.03, 0.09, 0.012, 0.005), 'red', 0, -0.015, -0.088);
+    r.add(sh, cyl(0.063, 0.06, 0.16, 12), 'suit', 0, -0.08, 0);
+    r.add(sh, cyl(0.071, 0.065, 0.28, 14), 'boot', 0, -0.29, 0, 0, 0, 0, 1, 1, 1, { uv: 0.3 });
+    r.add(sh, cyl(0.093, 0.077, 0.08, 16, true), 'leather', 0, -0.158, 0);
+    r.add(sh, cyl(0.087, 0.071, 0.08, 16, true), 'lining', 0, -0.158, 0, 0, 0, 0, 1, 1, 1, { flip: true });
+    r.add(sh, rbox(0.075, 0.19, 0.03, 0.01), 'armor', 0, -0.3, -0.066, 0, 0, 0, 1, 1, 1, { uv: 0.4 });
+    r.add(sh, flat(tor(0.07, 0.008, 4, 16)), 'leather', 0, -0.36, 0);
+    r.add(sh, rbox(0.02, 0.025, 0.012, 0.004), 'gold', side * 0.072, -0.36, 0, 0, side * Math.PI / 2, 0);
+    r.add(ft, sph(0.062, 10, 8), 'boot', 0, -0.01, 0);
+    r.add(ft, rbox(0.105, 0.085, 0.25, 0.035), 'boot', 0, -0.05, -0.055);
+    r.add(ft, rbox(0.1, 0.05, 0.075, 0.02), 'metal', 0, -0.053, -0.152);
+    r.add(ft, rbox(0.114, 0.03, 0.272, 0.01), 'rubber', 0, -0.085, -0.055);
+    r.add(ft, rbox(0.09, 0.03, 0.07, 0.01), 'rubber', 0, -0.075, 0.045);
+  }
+
+  // ---------- o capitão (terceira pessoa) ----------
+  function flameGeo() {
+    const parts = [[0.05, 0.46, [1, 0.62, 0.25], [0.5, 0.08, 0.0]], [0.024, 0.28, [1, 0.95, 0.8], [0.9, 0.4, 0.1]]], list = [];
+    for (const [rad, len, c0, c1] of parts) {
+      const g = new THREE.ConeGeometry(rad, len, 12, 1, true).rotateX(Math.PI).translate(0, -len / 2, 0).toNonIndexed();
+      const P = g.attributes.position, col = new Float32Array(P.count * 3);
+      for (let i = 0; i < P.count; i++) { const t = clamp(-P.getY(i) / len, 0, 1), k = 1 - t; for (let j = 0; j < 3; j++) col[i * 3 + j] = (c0[j] * (1 - t) + c1[j] * t) * k; }
+      g.setAttribute('color', new THREE.BufferAttribute(col, 3)); list.push(g);
+    }
+    return mergeGeos(list);
+  }
+  const FLAME_MAT = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: false });
+  const SHADOW_MAT = new THREE.MeshBasicMaterial({
+    color: 0x000000, transparent: true, depthWrite: false, opacity: 0.55, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
+    alphaMap: canvasTex(64, 64, (g, w) => { g.fillStyle = '#000'; g.fillRect(0, 0, w, w); const gr = g.createRadialGradient(w / 2, w / 2, 0, w / 2, w / 2, w / 2); gr.addColorStop(0, '#fff'); gr.addColorStop(0.4, '#bbb'); gr.addColorStop(1, '#000'); g.fillStyle = gr; g.fillRect(0, 0, w, w); }, false),
+  });
+
+  function buildPirate() {
+    const B = {}, bones = [];
+    const bone = (name, parent, x, y, z) => { const b = new THREE.Bone(); b.name = name; b.position.set(x, y, z); if (parent) parent.add(b); B[name] = b; bones.push(b); return b; };
+    bone('hips', null, 0, 1.0, 0); bone('spine', B.hips, 0, 0.1, 0); bone('chest', B.spine, 0, 0.2, 0);
+    bone('neck', B.chest, 0, 0.27, 0); bone('head', B.neck, 0, 0.08, 0);
+    bone('tail1', B.head, 0, 0.148, 0.17); bone('tail2', B.tail1, 0, -0.14, 0);
+    for (const s of [-1, 1]) {
+      const k = s < 0 ? 'L' : 'R';
+      bone('upper' + k, B.chest, s * 0.2, 0.2, 0.01); bone('fore' + k, B['upper' + k], 0, -ARM_A, 0); bone('hand' + k, B['fore' + k], 0, -ARM_B, 0);
+      bone('thigh' + k, B.hips, s * 0.105, -0.04, 0); bone('shin' + k, B['thigh' + k], 0, -LEG_A, 0); bone('foot' + k, B['shin' + k], 0, -LEG_B, 0);
+    }
+    const flaps = FLAPS.map(([a], i) => { const b = bone('flap' + i, B.hips, Math.sin(a) * FR0, 0, -Math.cos(a) * FR0 * FZ); b.rotation.set(0, -a, 0); return b; });
+    const flapRest = flaps.map(b => b.quaternion.clone());
+    B.hips.updateMatrixWorld(true);
+    const r = new Rig();
+    torsoParts(r, B); flapParts(r, B, flaps);
+    armParts(r, B.upperL, B.foreL, -1); armParts(r, B.upperR, B.foreR, 1);
+    handParts(r, B.handL, -1); handParts(r, B.handR, 1); gunParts(r, B.handR);
+    legParts(r, B.thighL, B.shinL, B.footL, -1); legParts(r, B.thighR, B.shinR, B.footR, 1);
+    const geo = mergeRig(r.parts, p => p.bone.matrixWorld, p => bones.indexOf(p.bone));
+    const mesh = new THREE.SkinnedMesh(geo, MAT); mesh.frustumCulled = false; mesh.name = 'capitao';
+    mesh.add(B.hips); mesh.updateMatrixWorld(true); mesh.bind(new THREE.Skeleton(bones));
+    const root = new THREE.Group(); root.add(mesh); root.name = 'capitaoRaiz';
+    const fg = flameGeo(), flames = NOZ.map(p => { const f = new THREE.Mesh(fg, FLAME_MAT); f.position.copy(p); f.visible = false; f.renderOrder = 7; f.frustumCulled = false; B.chest.add(f); return f; });
+    const shadow = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 1.15).rotateX(-Math.PI / 2), SHADOW_MAT); shadow.renderOrder = 1; shadow.frustumCulled = false;
+    return { root, mesh, B, flaps, flapRest, flames, shadow, verts: geo.attributes.position.count };
+  }
+
+  // ---------- braços em primeira pessoa (viewmodel) ----------
+  function buildFP() {
+    const vm = new THREE.Group(); vm.name = 'bracos1p'; vm.visible = false;
+    const grip = new THREE.Group(); vm.add(grip);
+    const r = new Rig();
+    const mkArm = (wrist, dirToWrist, upDir, side) => {   // monta antebraço e braço por trás do pulso
+      const fo = new THREE.Group(); fo.position.copy(wrist).addScaledVector(dirToWrist, -ARM_B); fo.quaternion.setFromUnitVectors(_P.set(0, -1, 0), dirToWrist); grip.add(fo);
+      const up = new THREE.Group(); _S.copy(upDir).applyQuaternion(_Q.copy(fo.quaternion).invert());
+      up.position.copy(_S).multiplyScalar(-ARM_A); up.quaternion.setFromUnitVectors(_P.set(0, -1, 0), _S); fo.add(up);
+      armPartsFP(r, up, fo, side); return [fo, up];
+    };
+    const hL = new THREE.Group(); hL.position.set(-0.062, -0.052, -0.05); hL.rotation.set(0.12, -0.55, -0.45, 'YXZ'); grip.add(hL);
+    handParts(r, grip, 1); gunParts(r, grip); handParts(r, hL, -1);
+    const extra = [...mkArm(new V3(0, 0, 0), new V3(-0.25, 0.55, -0.8).normalize(), new V3(-0.2, 0.3, -1).normalize(), 1),
+      ...mkArm(hL.position, new V3(0.45, 0.5, -0.75).normalize(), new V3(0.3, 0.3, -1).normalize(), -1)];
+    grip.updateMatrixWorld(true);
+    const inv = new THREE.Matrix4().copy(grip.matrixWorld).invert(), tmp = new THREE.Matrix4();
+    const mesh = new THREE.Mesh(mergeRig(r.parts, p => tmp.multiplyMatrices(inv, p.bone.matrixWorld)), MAT);
+    for (const e of [hL, ...extra]) e.parent && e.parent.remove(e);
+    mesh.renderOrder = 10; mesh.frustumCulled = false; grip.add(mesh);
+    vm.userData.grip = grip;
+    return vm;
+  }
+
+  // ---------- estado ----------
+  function newState() {
+    const foot = () => ({ x: 0, z: 0, yaw: 0, t: -1, fx: 0, fz: 0, tx: 0, tz: 0, fy: 0, lift: 0, init: false, prevPhi: 0 });
+    return {
+      yaw: 0, yawRate: 0, hipYaw: 0, phase: 0, gaitW: 0, airW: 0, airT: 0, jetW: 0, jetOn: false, aimW: 0, aimHold: 0, runW: 0,
+      sprint: false, turning: false, landY: 0, landV: 0, hitT: 0, hitX: 0, hitZ: 0, leanX: 0, leanZ: 0, plx: 0, plz: 0, accX: 0, accZ: 0,
+      feet: [foot(), foot()], stepCd: 0, flaps: FLAPS.map(() => ({ a: 0.05, v: 0 })), tail: { x: 0.2, z: 0, vx: 0, vz: 0, x2: 0.1, vx2: 0 },
+      deathT: -1, viewK: 0, vk: 0, camK: 1, pivotY: null, kick: 0, recoil: 0, swayX: 0, swayY: 0, fpBob: 0, wasGround: true, fallV: 0,
+      aim: new V3(), camFwd: new V3(0, 0, -1), foe: false, exit: null, board: null, camBlend: null, scale: 1, flipT: 0, dustT: 0,
+    };
+  }
+  let btn = null;
+  function ensureBtn() {
+    if (btn || typeof Touch === 'undefined' || !Touch.el || !Touch.el.tTop) return;
+    btn = document.createElement('b'); btn.className = 'tb'; btn.id = 'tView'; btn.dataset.k = 'KeyV'; btn.textContent = '1ª PESSOA';
+    Touch.el.tTop.appendChild(btn); Touch.bindBtn(btn);
+  }
+  const css = document.createElement('style');
+  css.textContent = '#tView{display:none!important}#tView.show{display:flex!important}#xhair.foe{border-color:#ff5a46}#xhair.foe::before,#xhair.foe::after{background:#ff5a46;box-shadow:0 35px 0 #ff5a46}#xhair.foe::after{box-shadow:35px 0 0 #ff5a46}';
+  document.head.appendChild(css);
+  // linha nova na tela de controles
+  (() => {
+    const box = document.querySelectorAll('#sCtrl .ctrls'); const foot = box[box.length - 2];
+    if (foot) foot.insertAdjacentHTML('beforeend', '<b>V</b><span>Alterna entre 3ª pessoa (câmera sobre o ombro) e 1ª pessoa</span>');
+    const tl = document.querySelector('#ctrlTouch .ctrls'); if (tl) tl.insertAdjacentHTML('beforeend', '<b>1ª / 3ª PESSOA</b><span>Botão no topo, a pé: troca a câmera</span>');
+  })();
+
+  function attach(m) {
+    if (!m.pirate) m.pirate = buildPirate();
+    m.body = newState();
+    const P = m.pirate; m.scene.add(P.root); m.scene.add(P.shadow); P.root.visible = false; P.shadow.visible = false; P.root.scale.setScalar(1);
+    flash.value = 0; ensureBtn();
+  }
+  Bus.on('surface:load', m => attach(m));
+  Bus.on('player:died', () => { const h = document.querySelector('#sDead h2'); if (h) h.textContent = G.mode === G.surface && G.surface.onFoot ? 'CAPITÃO ABATIDO' : 'NAVE PERDIDA'; });
+  Bus.on('save:ready', d => { if (d.footView !== 'fps' && d.footView !== 'tps') d.footView = 'tps'; });
+  let btnShown = null, btnTxt = null;
+  Bus.on('frame', () => {
+    if (!btn) return; const m = G.mode, on = G.state === 'surface' && m && m.isSurface && m.onFoot;
+    if (on !== btnShown) { btnShown = on; btn.classList.toggle('show', on); }
+    const t = G.d && G.d.footView === 'fps' ? '3ª PESSOA' : '1ª PESSOA'; if (t !== btnTxt) { btnTxt = t; btn.textContent = t; }
+  });
+
+  // ---------- temporários próprios (nada de alocação por quadro) ----------
+  const TV = {}; for (const k of ['a', 'b', 'c', 'd', 'p', 'u', 'l', 'j', 'x', 'y', 'z', 'from', 'af', 'ar', 'au', 'bf', 'br', 'ga', 'gl', 'gr', 'gp', 'gd', 'dl', 'dr', 'da', 'sr', 'sl', 'wl', 'wf', 'pol', 'pol2', 'ft0', 'ft1', 'piv', 'cd', 'ct', 'fp', 'cr', 'cu', 'muz', 'fd', 'e1', 'e2', 'oc']) TV[k] = new V3();
+  const TQ = {}; for (const k of ['hips', 'spine', 'chest', 'a', 'b', 'c', 'gun', 'hl', 'hl2', 'root', 'foot']) TQ[k] = new Q4();
+  const TM = new THREE.Matrix4(), TE = new THREE.Euler();
+
+  // direção do membro (−Y local) + frente (−Z local) -> quaternion no mundo
+  function limbQ(dir, front, out) {
+    TV.y.copy(dir).negate(); TV.z.copy(front).addScaledVector(dir, -front.dot(dir));
+    if (TV.z.lengthSq() < 1e-8) TV.z.set(1, 0, 0).addScaledVector(dir, -dir.x);
+    TV.z.normalize().negate(); TV.x.crossVectors(TV.y, TV.z);
+    TM.makeBasis(TV.x, TV.y, TV.z); return out.setFromRotationMatrix(TM);
+  }
+  // IK de 2 ossos (lei dos cossenos): resultado em TV.u (1º osso) e TV.l (2º osso)
+  function ik2(root, target, pole, a, b) {
+    TV.d.subVectors(target, root); let D = TV.d.length();
+    if (D < 1e-5) { TV.d.set(0, -1, 0); D = 1e-5; } else TV.d.divideScalar(D);
+    D = clamp(D, Math.abs(a - b) + 0.02, (a + b) * 0.999);
+    const ca = clamp((a * a + D * D - b * b) / (2 * a * D), -1, 1), sa = Math.sqrt(1 - ca * ca);
+    TV.p.copy(pole).addScaledVector(TV.d, -pole.dot(TV.d));
+    if (TV.p.lengthSq() < 1e-8) TV.p.set(0, 0, -1).addScaledVector(TV.d, TV.d.z);
+    TV.p.normalize();
+    TV.u.copy(TV.d).multiplyScalar(ca).addScaledVector(TV.p, sa);
+    TV.j.copy(root).addScaledVector(TV.u, a);
+    TV.l.copy(root).addScaledVector(TV.d, D).sub(TV.j).normalize();
+  }
+  function solveLimb(upB, loB, endB, parentQ, root, target, pole, a, b, front, endQ) {
+    ik2(root, target, pole, a, b);
+    limbQ(TV.u, front, TQ.a); limbQ(TV.l, front, TQ.b);
+    upB.quaternion.copy(parentQ).invert().multiply(TQ.a);
+    loB.quaternion.copy(TQ.a).invert().multiply(TQ.b);
+    endB.quaternion.copy(TQ.b).invert().multiply(endQ);
+  }
+  function footGround(m, x, z, base) {
+    let h = m.groundAt(x, z); const top = m.solidTop(x, z); if (top !== null && top <= base + 0.6) h = Math.max(h, top);
+    return clamp(h - base, -0.5, 0.5);
+  }
+
+  // ---------- animação procedural ----------
+  function animate(m, dt) {
+    const f = m.foot, S = m.body, P = m.pirate, B = P.B, live = !S.exit && !S.board;
+    const vx = f.vel.x, vz = f.vel.z, hs = Math.hypot(vx, vz), onG = f.onGround && live;
+    // orientação do corpo
+    const moving = hs > 0.9 && onG;
+    let ty = S.yaw;
+    if (!live) ty = S.forceYaw;
+    else if (S.sprint && hs > 1) ty = Math.atan2(-vx, -vz);
+    else if (S.aimHold > 0 || moving || !onG) ty = f.yaw;
+    else { const d = adiff(f.yaw, S.yaw); if (Math.abs(d) > 1.05) S.turning = true; if (S.turning) { ty = f.yaw; if (Math.abs(d) < 0.08) S.turning = false; } }
+    const py = S.yaw; S.yaw = angDamp(S.yaw, ty, S.sprint ? 9 : moving ? 12 : 8, dt);
+    S.yawRate = damp(S.yawRate, adiff(S.yaw, py) / Math.max(dt, 1e-4), 8, dt);
+    const cy = Math.cos(S.yaw), sy = Math.sin(S.yaw);
+    const lvx = vx * cy - vz * sy, lvz = vx * sy + vz * cy;
+    S.accX = damp(S.accX, (lvx - S.plx) / Math.max(dt, 1e-3), 6, dt); S.accZ = damp(S.accZ, (lvz - S.plz) / Math.max(dt, 1e-3), 6, dt); S.plx = lvx; S.plz = lvz;
+    // pesos
+    S.airT = onG ? 0 : S.airT + dt;
+    S.airW = damp(S.airW, !onG && (S.airT > 0.12 || f.vel.y > 1.5 || !live) ? 1 : 0, onG ? 18 : 9, dt);
+    S.jetW = damp(S.jetW, S.jetOn ? 1 : 0, S.jetOn ? 10 : 5, dt);
+    S.runW = damp(S.runW, smooth(7.8, 12, hs) * (onG ? 1 : 0), 6, dt);
+    S.aimW = damp(S.aimW, S.aimHold > 0 ? 1 : 0, S.aimHold > 0 ? 18 : 4, dt);
+    S.gaitW = damp(S.gaitW, moving ? 1 : 0, moving ? 10 : 6, dt);
+    const run = smooth(3, 11, hs), aw = S.aimW, rw = S.runW * (1 - aw);
+    // inclinação (curvas, aceleração, corrida)
+    const tlx = onG ? clamp(lvz * 0.014 + S.accZ * 0.006, -0.32, 0.12) : -0.12 * S.jetW + clamp(lvz * 0.01, -0.2, 0.1);
+    const tlz = onG ? clamp(S.yawRate * hs * 0.016 - S.accX * 0.005 - lvx * 0.006, -0.3, 0.3) : clamp(-lvx * 0.02, -0.25, 0.25);
+    S.leanX = damp(S.leanX, tlx, 7, dt); S.leanZ = damp(S.leanZ, tlz, 7, dt);
+    P.root.position.copy(f.pos); P.root.rotation.set(S.leanX, S.yaw, S.leanZ, 'YXZ'); P.root.scale.setScalar(S.scale);
+    // aterrissagem (mola)
+    S.landV += (-S.landY * 170 - S.landV * 15) * dt; S.landY = clamp(S.landY + S.landV * dt, -0.42, 0.12);
+    S.hitT = Math.max(0, S.hitT - dt); S.stepCd -= dt;
+    // ---- pés ----
+    let mx = 0, mz = -1; if (hs > 0.05) { mx = lvx / hs; mz = lvz / hs; }
+    const stepLen = clamp(0.3 + hs * 0.19, 0.35, 2.45) * lerp(1, 0.78, Math.abs(mx)) * (mz > 0.3 ? 0.85 : 1), D = stepLen * 2;
+    if (onG) S.phase = (S.phase + hs * dt / D) % 1;
+    const st = lerp(0.6, 0.36, run), liftH = lerp(0.09, 0.27, run), width = lerp(0.11, 0.075, run), L = st * D / 2;
+    const sw = lerp(0.12, 0.15, aw), sf = lerp(0.035, 0.1, aw), px = f.pos.x, pz = f.pos.z, base = f.pos.y;
+    let minG = 0;
+    for (let i = 0; i < 2; i++) {
+      const F = S.feet[i], side = i ? 1 : -1, phi = (S.phase + i * 0.5) % 1;
+      let u, lift = 0, pitch = 0;
+      if (phi < st) u = 1 - 2 * phi / st;
+      else { const w = (phi - st) / (1 - st); u = -1 + 2 * w * w * (3 - 2 * w); lift = Math.sin(Math.PI * w) * liftH; pitch = (w < 0.5 ? -0.75 * Math.sin(w * TAU) : 0.4 * Math.sin((w - 0.5) * TAU)) * (0.4 + 0.6 * run); }
+      if (moving && phi < F.prevPhi) { Sfx.step(); if (hs > 9 && QUALITY === 'alta') FX.puff(TV.a.set(px + mx * 0.3, base + 0.1, pz + mz * 0.3), m.C.low, 2, 0.6, 1.2); }
+      F.prevPhi = phi;
+      const gx = side * width + mx * u * L, gz = mz * u * L;
+      const gwx = px + gx * cy + gz * sy, gwz = pz - gx * sy + gz * cy;
+      // pés plantados (parado): só dá um passo quando o pé fica longe do lugar de descanso
+      const rx = side * sw, rz = side * sf, dwx = px + rx * cy + rz * sy, dwz = pz - rx * sy + rz * cy;
+      if (S.gaitW > 0.55 || !F.init || !onG) { F.x = gwx; F.z = gwz; F.yaw = S.yaw; F.t = -1; F.lift = 0; F.init = true; }
+      else if (F.t < 0) {
+        const dd = Math.hypot(F.x - dwx, F.z - dwz), ye = Math.abs(adiff(F.yaw, S.yaw));
+        if ((dd > 0.17 || ye > 0.5) && S.feet[1 - i].t < 0 && S.stepCd <= 0) { F.t = 0; F.fx = F.x; F.fz = F.z; F.fy = F.yaw; S.stepCd = 0.06; }
+      }
+      if (F.t >= 0) {
+        F.t += dt / 0.21; const k = smooth(0, 1, Math.min(1, F.t));
+        F.x = lerp(F.fx, dwx, k); F.z = lerp(F.fz, dwz, k); F.yaw = F.fy + adiff(S.yaw, F.fy) * k; F.lift = Math.sin(Math.PI * Math.min(1, F.t)) * 0.085;
+        if (F.t >= 1) { F.t = -1; F.lift = 0; Sfx.step(); }
+      }
+      const w = S.gaitW, tx = lerp(F.x, gwx, w), tz = lerp(F.z, gwz, w);
+      const g = footGround(m, tx, tz, base); if (S.airW < 0.5) minG = Math.min(minG, g);
+      const fy = F.yaw + adiff(S.yaw, F.yaw) * w;
+      const out = i ? TV.ft1 : TV.ft0;
+      out.set(tx, base + g + ANKLE + lerp(F.lift, lift, w), tz);
+      // pose no ar: pulo (encolhe), queda (estica), jetpack (pernas soltas)
+      if (S.airW > 0.001) {
+        const fall = smooth(1.5, -7, f.vel.y), jt = S.jetW, fl = Math.sin(G.time * 9 + i * 2) * 0.03 * jt;
+        const ax = side * 0.12, ay = lerp(lerp(i ? 0.12 : 0.3, 0.04, fall), 0.1 + fl, jt), az = lerp(lerp(i ? 0.2 : -0.16, side * 0.06, fall), 0.12 + i * 0.07, jt);
+        TV.a.set(px + ax * cy + az * sy, base + ay + ANKLE, pz - ax * sy + az * cy); out.lerp(TV.a, S.airW);
+      }
+      F.outYaw = fy; F.outPitch = lerp(0, pitch, w) * (1 - S.airW) + S.airW * lerp(i ? -0.5 : 0.1, 0.35, S.jetW);
+    }
+    // ---- quadril e tronco ----
+    const bob = S.gaitW * (1 - S.airW) * lerp(0.018, 0.04, run) * -Math.cos(TAU * 2 * (S.phase - st / 2));
+    const breath = Math.sin(G.time * 1.7) * (1 - S.gaitW);
+    const hipsY = 0.965 - 0.055 * run * S.gaitW - 0.03 * aw + bob + S.landY + Math.max(-0.3, minG * 0.92) + 0.004 * breath;
+    let ang = Math.atan2(mx, -mz); if (Math.abs(ang) > Math.PI / 2) ang -= Math.sign(ang) * Math.PI;
+    const hipT = (S.sprint || !moving) ? 0 : clamp(-ang * 0.75, -1.0, 1.0);
+    S.hipYaw = damp(S.hipYaw, hipT, 6, dt);
+    const twist = -0.11 * Math.cos(TAU * S.phase) * S.gaitW * (0.4 + run);
+    const lookYaw = live ? clamp(adiff(f.yaw, S.yaw), -1.3, 1.3) : 0, lookP = live ? clamp(f.pitch, -1.0, 1.0) : -0.15;
+    const hk = S.hitT / 0.3, sumYaw = S.hipYaw + twist;
+    B.hips.position.set(0, hipsY, 0);
+    B.hips.rotation.set(-0.06 * run * S.gaitW, sumYaw, 0.035 * Math.sin(TAU * S.phase) * S.gaitW, 'YXZ');
+    const pA = 0.1 + 0.12 * aw, pB = 0.22 + 0.3 * aw, pC = 0.2;
+    B.spine.rotation.set(lookP * pA - 0.05 * rw + 0.012 * breath - S.landY * 0.6 - S.hitZ * 0.15 * hk, -sumYaw * 0.5 + lookYaw * 0.22, S.hitX * 0.1 * hk, 'YXZ');
+    B.chest.rotation.set(lookP * pB - 0.06 * rw + 0.02 * breath - S.landY * 0.4 - S.hitZ * 0.3 * hk, -sumYaw * 0.5 + lookYaw * 0.3, S.hitX * 0.22 * hk, 'YXZ');
+    const rest = 1 - pA - pB - pC, lc = -S.leanX - B.hips.rotation.x;
+    B.neck.rotation.set(lookP * pC + lc * 0.4, lookYaw * 0.2, 0, 'YXZ');
+    B.head.rotation.set(lookP * rest + lc * 0.6 - S.hitZ * 0.25 * hk, lookYaw * 0.28, -S.leanZ * 0.5, 'YXZ');
+    P.root.updateMatrixWorld(true);
+    TQ.root.copy(P.root.quaternion);
+    TQ.hips.copy(TQ.root).multiply(B.hips.quaternion);
+    TQ.spine.copy(TQ.hips).multiply(B.spine.quaternion);
+    TQ.chest.copy(TQ.spine).multiply(B.chest.quaternion);
+    // ---- pernas (IK) ----
+    const hyw = S.yaw + sumYaw;
+    for (let i = 0; i < 2; i++) {
+      const side = i ? 1 : -1, F = S.feet[i], th = i ? B.thighR : B.thighL;
+      TV.sr.setFromMatrixPosition(th.matrixWorld);
+      TV.pol.set(-Math.sin(hyw) + Math.cos(hyw) * side * 0.12, 0.05, -Math.cos(hyw) - Math.sin(hyw) * side * 0.12).normalize();
+      TQ.foot.setFromEuler(TE.set(F.outPitch, F.outYaw, 0, 'YXZ'));
+      solveLimb(th, i ? B.shinR : B.shinL, i ? B.footR : B.footL, TQ.hips, TV.sr, i ? TV.ft1 : TV.ft0, TV.pol, LEG_A, LEG_B, TV.pol, TQ.foot);
+    }
+    // ---- braços: blaster nas duas mãos, mirando no ponto do raio da câmera ----
+    TV.from.set(0, 0.2, 0).applyMatrix4(B.chest.matrixWorld);
+    TV.af.subVectors(S.aim, TV.from); const ad = TV.af.length();
+    if (ad < 1.6 || TV.af.dot(S.camFwd) < 0.25 * ad) TV.af.copy(S.camFwd); else TV.af.divideScalar(ad);
+    TV.ar.crossVectors(TV.af, UP); if (TV.ar.lengthSq() < 1e-4) TV.ar.set(cy, 0, -sy); TV.ar.normalize();
+    TV.au.crossVectors(TV.ar, TV.af);
+    TV.bf.set(-sy, 0, -cy); TV.br.set(cy, 0, -sy);
+    TV.ga.copy(TV.from).addScaledVector(TV.ar, 0.1).addScaledVector(TV.au, -0.085).addScaledVector(TV.af, 0.4);
+    TV.gl.copy(TV.from).addScaledVector(TV.br, 0.15).addScaledVector(UP, -0.36 + 0.006 * breath).addScaledVector(TV.bf, 0.26);
+    TV.dl.copy(TV.bf).multiplyScalar(0.8).addScaledVector(UP, -0.55).addScaledVector(TV.br, -0.28).normalize();
+    const swg = Math.sin(S.phase * TAU) * 0.05 * S.gaitW;
+    TV.gr.copy(TV.from).addScaledVector(TV.br, 0.12).addScaledVector(UP, -0.17 + Math.abs(swg)).addScaledVector(TV.bf, 0.24 + swg);
+    TV.dr.copy(TV.bf).multiplyScalar(0.5).addScaledVector(UP, 0.8).addScaledVector(TV.br, -0.3).normalize();
+    TV.gp.lerpVectors(TV.gl, TV.gr, rw).lerp(TV.ga, aw);
+    TV.da.copy(TV.gp).addScaledVector(TV.au, 0.045); TV.da.subVectors(S.aim, TV.da);
+    if (TV.da.lengthSq() < 2.5 || TV.da.dot(S.camFwd) <= 0) TV.da.copy(TV.af); else TV.da.normalize();
+    TV.gd.lerpVectors(TV.dl, TV.dr, rw).normalize().lerp(TV.da, aw).normalize();
+    TV.gp.addScaledVector(TV.gd, -0.075 * S.recoil); TV.gd.addScaledVector(TV.au, 0.32 * S.recoil).normalize();
+    // limita ao alcance do braço direito
+    TV.sr.setFromMatrixPosition(B.upperR.matrixWorld); TV.a.subVectors(TV.gp, TV.sr);
+    if (TV.a.length() > 0.535) TV.gp.copy(TV.sr).addScaledVector(TV.a.normalize(), 0.535);
+    TV.z.copy(TV.gd).negate(); TV.y.copy(UP).addScaledVector(TV.gd, -TV.gd.y);
+    if (TV.y.lengthSq() < 1e-4) TV.y.copy(TV.bf).negate(); TV.y.normalize(); TV.x.crossVectors(TV.y, TV.z);
+    TM.makeBasis(TV.x, TV.y, TV.z); TQ.gun.setFromRotationMatrix(TM);
+    // cotovelos: para baixo e para fora (mirando) ou para trás (arma baixa)
+    TV.pol.copy(TV.ar).multiplyScalar(0.45).addScaledVector(TV.au, -0.85).addScaledVector(TV.af, -0.2);
+    TV.pol2.copy(TV.br).multiplyScalar(0.3).addScaledVector(UP, -0.5).addScaledVector(TV.bf, -0.8);
+    TV.pol.lerp(TV.pol2, 1 - aw).normalize(); TV.e1.copy(TV.pol).negate();
+    solveLimb(B.upperR, B.foreR, B.handR, TQ.chest, TV.sr, TV.gp, TV.pol, ARM_A, ARM_B, TV.e1, TQ.gun);
+    // mão esquerda: apoia a arma; correndo sem mirar, balança solta
+    TV.sl.setFromMatrixPosition(B.upperL.matrixWorld);
+    TV.wl.set(-0.062, -0.052, -0.05).applyQuaternion(TQ.gun).add(TV.gp);
+    TQ.hl.copy(TQ.gun).multiply(TQ.a.setFromEuler(TE.set(0.12, -0.55, -0.45, 'YXZ')));
+    const swl = -Math.cos(TAU * S.phase) * S.gaitW;
+    TV.wf.copy(TV.sl).addScaledVector(TV.bf, 0.1 + swl * 0.24).addScaledVector(UP, -0.36 + Math.abs(swl) * 0.07).addScaledVector(TV.br, 0.03);
+    TQ.hl2.copy(TQ.root).multiply(TQ.b.setFromEuler(TE.set(0.6 + swl * 0.3, -0.3, 0.2, 'YXZ')));
+    const fw = rw * S.gaitW;
+    TV.wl.lerp(TV.wf, fw); TQ.hl.slerp(TQ.hl2, fw);
+    TV.pol.copy(TV.ar).multiplyScalar(-0.45).addScaledVector(TV.au, -0.85).addScaledVector(TV.af, -0.1);
+    TV.pol2.copy(TV.br).multiplyScalar(-0.3).addScaledVector(UP, -0.4).addScaledVector(TV.bf, -0.9);
+    TV.pol.lerp(TV.pol2, Math.max(fw, 1 - aw)).normalize(); TV.e1.copy(TV.pol).negate();
+    solveLimb(B.upperL, B.foreL, B.handL, TQ.chest, TV.sl, TV.wl, TV.pol, ARM_A, ARM_B, TV.e1, TQ.hl);
+    // ---- abas do casaco (mola): a perna empurra a aba para frente/trás; vento, queda e jetpack abrem a barra ----
+    for (let i = 0; i < 4; i++) {
+      const fl = S.flaps[i], [a, , front, side] = FLAPS[i], leg = side < 0 ? B.thighL : B.thighR;
+      TV.a.set(0, -1, 0).applyQuaternion(leg.quaternion); const swing = Math.atan2(-TV.a.z, -TV.a.y);
+      const ox = Math.sin(a), oz = -Math.cos(a);
+      let ta = front ? Math.max(0, swing - 0.04) * 0.9 : Math.min(0, swing + 0.04) * 0.9;
+      ta += (front ? 1 : -1) * Math.max(0, -TV.a.x * side) * 0.2;
+      let tb = 0.04 + Math.max(0, -(lvx * ox + lvz * oz)) * 0.035 + Math.max(0, -f.vel.y) * 0.035 * S.airW + S.jetW * (0.35 + 0.12 * Math.sin(G.time * 24 + i * 1.7));
+      tb = Math.min(tb, 1.1);
+      fl.v += ((ta - fl.a) * 190 - fl.v * 14) * dt; fl.a = clamp(fl.a + fl.v * dt, -1.2, 1.2);
+      fl.vb = (fl.vb || 0) + ((tb - (fl.b || 0)) * 150 - (fl.vb || 0) * 11) * dt; fl.b = clamp((fl.b || 0) + fl.vb * dt, -0.1, 1.2);
+      TV.b.set(Math.cos(a), 0, -Math.sin(a));
+      P.flaps[i].quaternion.copy(P.flapRest[i]).multiply(TQ.c.setFromAxisAngle(TV.b, fl.a)).multiply(TQ.b.setFromAxisAngle(AX_X, fl.b));
+    }
+    // ---- fitas da bandana ----
+    const T = S.tail, hp = S.leanX + B.hips.rotation.x + B.spine.rotation.x + B.chest.rotation.x + B.neck.rotation.x + B.head.rotation.x;
+    const tgx = clamp(0.12 - lvz * 0.06 + Math.max(0, -f.vel.y) * 0.05 + S.jetW * 0.8 + Math.sin(G.time * 17) * 0.06 * run, 0, 1.45) - hp;
+    const tgz = clamp(-lvx * 0.05, -0.8, 0.8) - S.leanZ;
+    T.vx += ((tgx - T.x) * 90 - T.vx * 8) * dt; T.x += T.vx * dt; T.vz += ((tgz - T.z) * 90 - T.vz * 8) * dt; T.z += T.vz * dt;
+    T.vx2 += ((T.vx * 0.06 + 0.1 + Math.sin(G.time * 13) * 0.08 * run - T.x2) * 120 - T.vx2 * 9) * dt; T.x2 += T.vx2 * dt;
+    B.tail1.rotation.set(T.x, 0, T.z); B.tail2.rotation.set(clamp(T.x2, -0.5, 1), 0, T.z * 0.3);
+    P.root.updateMatrixWorld(true);
+  }
+
+  // a nave pousada é sólida: empurra o capitão para fora do casco (elipsoide no espaço da nave)
+  function shipPush(m, p) {
+    const s = m.ship; if (!s || !s.radius) return;
+    const R = s.radius; TQ.c.copy(s.quat).invert();
+    TV.oc.subVectors(p, s.pos).applyQuaternion(TQ.c);
+    if (TV.oc.y > R * 0.32 || TV.oc.y < -R * 0.5) return;
+    const ax = R * 0.36 + 0.5, az = R * 0.92 + 0.5, ex = TV.oc.x / ax, ez = TV.oc.z / az, d = Math.hypot(ex, ez);
+    if (d >= 1 || d < 1e-4) return;
+    TV.oc.x /= d; TV.oc.z /= d; TV.oc.applyQuaternion(TQ.c.invert()).add(s.pos); p.x = TV.oc.x; p.z = TV.oc.z;
+  }
+  // ---------- pose de morte (cinemática direta) ----------
+  function animateDeath(m, dt) {
+    const S = m.body, P = m.pirate, B = P.B, f = m.foot;
+    S.deathT += dt; const t = S.deathT;
+    const k = smooth(0.08, 0.85, t), th = (Math.PI / 2 - 0.06) * Math.pow(clamp((t - 0.12) / 0.72, 0, 1), 2);
+    const bounce = t > 0.84 ? Math.sin(Math.min(1, (t - 0.84) / 0.25) * Math.PI) * 0.06 : 0;
+    const gh = m.groundAt(f.pos.x, f.pos.z);
+    P.root.position.set(f.pos.x, Math.max(gh, f.pos.y) + Math.sin(th) * 0.2, f.pos.z);
+    P.root.rotation.set(th - bounce, S.yaw, S.leanZ * (1 - k), 'YXZ');
+    const sl = (bone, x, y, z) => bone.quaternion.slerp(TQ.a.setFromEuler(TE.set(x, y, z, 'YXZ')), 1 - Math.exp(-8 * dt));
+    B.hips.position.y = lerp(B.hips.position.y, 1.0 - 0.12 * Math.sin(k * Math.PI), 1 - Math.exp(-10 * dt));
+    sl(B.hips, 0, 0, 0); sl(B.spine, 0.15 * (1 - k) - 0.1 * k, 0, 0); sl(B.chest, 0.25 * (1 - k) - 0.05 * k, 0.1, 0);
+    sl(B.neck, 0.2, 0, 0); sl(B.head, 0.35 * k, 0.55 * k, 0.1);
+    sl(B.thighL, 0.55 * k, 0.1, -0.12); sl(B.shinL, -0.95 * k, 0, 0); sl(B.footL, 0.4 * k, 0, 0);
+    sl(B.thighR, 0.15 * k, -0.1, 0.1); sl(B.shinR, -0.35 * k, 0, 0); sl(B.footR, 0.3 * k, 0, 0);
+    sl(B.upperL, 0.3, 0, -1.3 * k); sl(B.foreL, -0.7 * k, 0, 0); sl(B.handL, 0.4, 0, 0);
+    sl(B.upperR, 0.5 * k, 0, 1.15 * k); sl(B.foreR, -0.4 * k, 0, 0); sl(B.handR, 1.2, 0, 0);
+    for (let i = 0; i < 4; i++) P.flaps[i].quaternion.copy(P.flapRest[i]).multiply(TQ.c.setFromAxisAngle(AX_X, 0.1 + 0.4 * k));
+    B.tail1.rotation.set(1.2 * k, 0, 0); B.tail2.rotation.set(0.3, 0, 0);
+    if (t > 0.84 && !S.thud) { S.thud = true; FX.puff(TV.a.set(f.pos.x - Math.sin(S.yaw) * -1, gh + 0.2, f.pos.z), m.C.low, 6, 1.6, 2.5); Sfx.step(); G.shake(0.15); }
+    P.root.updateMatrixWorld(true);
+  }
+
+  // ---------- câmera ----------
+  function camBlocked(m, x, y, z) {
+    if (y < m.groundAt(x, z) + 0.3) return true;
+    for (const b of m.boxes) if (Math.abs(x - b.x) < b.hw + 0.28 && Math.abs(z - b.z) < b.hd + 0.28 && y < b.top + 0.28) return true;
+    const s = m.ship;
+    if (s && s.radius) {
+      TV.oc.set(x - s.pos.x, y - s.pos.y, z - s.pos.z).applyQuaternion(TQ.c.copy(s.quat).invert());
+      const R = s.radius, ex = TV.oc.x / (R * 0.4), ey = TV.oc.y / (R * 0.26), ez = TV.oc.z / (R * 0.95);
+      if (ex * ex + ey * ey + ez * ez < 1) return true;
+    }
+    return false;
+  }
+  function placeCamera(m, dt, deadMode) {
+    const f = m.foot, S = m.body, P = m.pirate;
+    S.kick = damp(S.kick, 0, 12, dt);
+    const yaw = f.yaw, pitch = clamp(f.pitch, -1.25, 1.2) + S.kick;
+    const cp = Math.cos(pitch), sp = Math.sin(pitch), cyw = Math.cos(yaw), syw = Math.sin(yaw);
+    S.camFwd.set(-syw * cp, sp, -cyw * cp);
+    TV.cr.set(cyw, 0, -syw); TV.cu.crossVectors(TV.cr, S.camFwd);
+    const ty = (deadMode ? P.root.position.y + 0.5 : f.pos.y + 1.56 + S.landY * 0.5);
+    S.pivotY = S.pivotY === null || Math.abs(S.pivotY - ty) > 3 ? ty : damp(S.pivotY, ty, deadMode ? 3 : 12, dt);
+    if (deadMode) TV.piv.copy(P.root.position).addScaledVector(TV.a.set(Math.sin(S.yaw), 0, Math.cos(S.yaw)), 0.8 * smooth(0, 1, S.deathT));
+    else TV.piv.copy(f.pos);
+    TV.piv.y = S.pivotY;
+    const mob = typeof Touch !== 'undefined' && Touch.enabled;
+    const dist = deadMode ? 3.4 + Math.min(1.2, S.deathT * 0.35) : lerp(lerp(3.1, 3.75, S.runW), 2.6, S.aimW) + 0.6 * S.jetW + (mob ? 0.45 : 0);
+    if (deadMode) { const el = 0.55 + Math.min(0.25, S.deathT * 0.08), yy = f.yaw; TV.cd.set(TV.piv.x + Math.sin(yy) * Math.cos(el) * dist, TV.piv.y + Math.sin(el) * dist, TV.piv.z + Math.cos(yy) * Math.cos(el) * dist); }
+    else TV.cd.copy(TV.piv).addScaledVector(TV.cr, (mob ? 0.72 : 0.62) + 0.14 * S.aimW).addScaledVector(TV.cu, (mob ? 0.02 : 0.12) - 0.05 * S.aimW).addScaledVector(S.camFwd, -dist);
+    let k = 1;
+    for (let i = 1; i <= 14; i++) { const t = i / 14; if (camBlocked(m, lerp(TV.piv.x, TV.cd.x, t), lerp(TV.piv.y, TV.cd.y, t), lerp(TV.piv.z, TV.cd.z, t))) { k = Math.max(0.1, (i - 1) / 14 - 0.03); break; } }
+    S.camK = k < S.camK ? k : damp(S.camK, k, 3, dt);
+    TV.ct.lerpVectors(TV.piv, TV.cd, S.camK);
+    // primeira pessoa
+    const mvK = f.onGround ? smooth(1, 6, Math.hypot(f.vel.x, f.vel.z)) : 0;
+    TV.fp.set(f.pos.x, f.pos.y + 1.64 + Math.sin(S.fpBob * 2) * 0.04 * mvK + S.landY * 0.6, f.pos.z);
+    // espaço apertado atrás (parede, rocha): vira 1ª pessoa sozinho em vez de atravessar o corpo
+    const vk = S.vk = deadMode ? 0 : Math.max(smooth(0, 1, S.viewK), smooth(1.15, 0.75, S.camK * dist));
+    camera.position.lerpVectors(TV.ct, TV.fp, vk);
+    if (deadMode) { camera.lookAt(TV.piv); }
+    else camera.rotation.set(pitch, yaw, 0, 'YXZ');
+    const base = innerHeight > innerWidth ? 86 : 70;
+    const fov = base + 10 * S.runW * (1 - S.aimW) + 4 * S.jetW - 4 * S.aimW * (1 - vk);
+    if (Math.abs(camera.fov - fov) > 0.01) { camera.fov = damp(camera.fov, fov, 5, dt); camera.updateProjectionMatrix(); }
+    P.root.visible = vk < 0.6 || deadMode;
+    m.viewmodel.visible = !deadMode && vk >= 0.6 && !S.exit && !S.board;
+  }
+  // ---------- raio de mira: terreno (marcha + bisseção), prédios e alvos ----------
+  function solidAt(m, x, y, z, wet) {
+    if (y < m.groundAt(x, z)) return true; if (wet && y < m.sea) return true;
+    for (const b of m.boxes) if (y < b.top && Math.abs(x - b.x) < b.hw && Math.abs(z - b.z) < b.hd) return true;
+    return false;
+  }
+  function aimRay(m, S) {
+    const o = camera.position, d = S.camFwd, wet = m.hasWater && !m.B.ice;
+    TV.a.subVectors(TV.piv, o); const t0 = S.vk > 0.5 ? 0.3 : Math.max(0.3, TV.a.dot(d) + 0.45);
+    let t = t0, prev = t0, hitT = 300;
+    while (t < 300) {
+      if (solidAt(m, o.x + d.x * t, o.y + d.y * t, o.z + d.z * t, wet)) {
+        let a = prev, b = t; for (let i = 0; i < 6; i++) { const c = (a + b) / 2; if (solidAt(m, o.x + d.x * c, o.y + d.y * c, o.z + d.z * c, wet)) b = c; else a = c; }
+        hitT = b; break;
+      }
+      prev = t; t += 0.5 + t * 0.05;
+    }
+    let ent = null; const assist = typeof Touch !== 'undefined' && Touch.enabled;
+    for (const e of m.hitList) {
+      if (!e.alive || e === m.foot || e.faction === 'jogador') continue;
+      const c = e.c || e.pos; TV.oc.subVectors(c, o); const tc = TV.oc.dot(d); if (tc < t0 || tc > hitT + 6) continue;
+      const rad = e.radius * 1.05 + (assist && e.faction !== 'mineral' ? 0.5 + tc * 0.025 : 0), d2 = TV.oc.lengthSq() - tc * tc; if (d2 > rad * rad) continue;
+      const th = Math.max(t0, tc - Math.sqrt(rad * rad - d2)); if (th < hitT) { hitT = th; ent = e; }
+    }
+    if (ent && assist) S.aim.copy(ent.c || ent.pos); else S.aim.copy(o).addScaledVector(d, hitT);
+    S.foe = !!ent && (ent.faction === 'milicia' || (ent.faction === 'fauna' && ent.sp && ent.sp.aggr));
+    return ent;
+  }
+  // ---------- tiro ----------
+  function muzzle(m, S, out) {
+    if (S.vk > 0.5) { camera.updateMatrixWorld(true); out.copy(MUZ).applyMatrix4(m.viewmodel.userData.grip.matrixWorld); out.sub(camera.position).multiplyScalar(2).add(camera.position); }
+    else out.copy(MUZ).applyMatrix4(m.pirate.B.handR.matrixWorld);
+    return out;
+  }
+  function shoot(m, S, kind) {
+    const f = m.foot, mz = muzzle(m, S, TV.muz), fp = S.vk > 0.5;
+    TV.fd.subVectors(S.aim, mz); const dl = TV.fd.length();
+    if (dl < 1.2 || TV.fd.dot(S.camFwd) <= 0) TV.fd.copy(S.camFwd); else TV.fd.divideScalar(dl);
+    TV.b.copy(mz).addScaledVector(TV.fd, fp ? 0.9 : 0.25);
+    const mul = 1 + G.d.suit * 0.06;
+    if (kind === 'blaster') {
+      m.proj.spawn('blaster', TV.b, TV.fd, null, f, 0xff7a3a, null, mul);
+      S.recoil = 1; S.kick += 0.012; Sfx.blaster();
+      FX.add.emit(mz.x, mz.y, mz.z, 0, 0, 0, COL.fire[0], fp ? 0.3 : 0.45, 0.06); FX.add.emit(mz.x, mz.y, mz.z, TV.fd.x * 4, TV.fd.y * 4, TV.fd.z * 4, COL.fire[1], fp ? 0.2 : 0.3, 0.1, 1);
+    } else {
+      for (let i = 0; i < 9; i++) {
+        TV.c.copy(TV.fd); TV.c.x += rand(-0.06, 0.06); TV.c.y += rand(-0.045, 0.045); TV.c.z += rand(-0.06, 0.06); TV.c.normalize();
+        m.proj.spawn('chumbo', TV.b, TV.c, null, f, 0xffc04a, null, mul);
+      }
+      S.recoil = 2; S.kick += 0.05; Sfx.shotgun(); G.shake(0.14);
+      FX.add.emit(mz.x, mz.y, mz.z, 0, 0, 0, COL.fire[0], fp ? 0.6 : 0.9, 0.08);
+      for (let i = 0; i < 4; i++) FX.smoke.emit(mz.x, mz.y, mz.z, TV.fd.x * 3 + rand(-0.5, 0.5), TV.fd.y * 3 + 0.5, TV.fd.z * 3 + rand(-0.5, 0.5), COL.smoke, 0.35, 0.7, 2, 2, -0.5, 0.35);
+    }
+    FX.flash(mz, kind === 'blaster' ? 5 : 9, 0xff8a40);
+  }
+
+  // ---------- 1ª pessoa: balanço dos braços ----------
+  function animFP(m, dt) {
+    const S = m.body, f = m.foot, vm = m.viewmodel, hs = Math.hypot(f.vel.x, f.vel.z);
+    const mv = f.onGround ? smooth(0.5, 6, hs) : 0, runK = S.runW * (1 - S.aimW);
+    S.swayX = damp(S.swayX, clamp(-Input.dx * 0.0007, -0.04, 0.04), 9, dt); S.swayY = damp(S.swayY, clamp(Input.dy * 0.0007, -0.04, 0.04), 9, dt);
+    const bx = Math.cos(S.fpBob) * 0.014 * mv, by = -Math.abs(Math.sin(S.fpBob)) * 0.016 * mv;
+    TV.a.set(0.215 + bx + S.swayX - 0.03 * runK, -0.225 + by + S.swayY - 0.05 * runK + S.landY * 0.25 - 0.015 * S.jetW, -0.56 + 0.06 * S.recoil + 0.03 * runK);
+    vm.position.copy(TV.a).multiplyScalar(0.5); vm.scale.setScalar(0.5);
+    vm.rotation.set(0.03 + 0.14 * S.recoil - 0.5 * runK + S.swayY * 1.5, 0.08 + 0.55 * runK + S.swayX * 2, -0.05 + 0.3 * runK - S.swayX, 'YXZ');
+  }
+
+  // ---------- jetpack: chamas, fumaça e poeira ----------
+  function jetFX(m, dt) {
+    const S = m.body, P = m.pirate, f = m.foot, on = S.jetW > 0.04 && P.root.visible;
+    for (let i = 0; i < 2; i++) {
+      const fl = P.flames[i]; fl.visible = on;
+      if (on) { const k = S.jetW * (S.jetOn ? 1 : 0.4); fl.scale.set(0.8 + 0.4 * k, k * (0.75 + Math.random() * 0.5), 0.8 + 0.4 * k); }
+    }
+    if (!S.jetOn) return;
+    for (let i = 0; i < 2; i++) {
+      TV.a.copy(NOZ[i]).applyMatrix4(P.B.chest.matrixWorld);
+      TV.b.set(0, -1, 0).transformDirection(P.B.chest.matrixWorld);
+      FX.add.emit(TV.a.x, TV.a.y, TV.a.z, TV.b.x * 9 + f.vel.x * 0.5 + rand(-0.6, 0.6), TV.b.y * 9 + f.vel.y * 0.5, TV.b.z * 9 + f.vel.z * 0.5 + rand(-0.6, 0.6), COL.fire[1 + (Math.random() * 2 | 0)], rand(0.18, 0.32), rand(0.12, 0.22), 0.8, 1);
+      if (Math.random() < 0.5) FX.smoke.emit(TV.a.x, TV.a.y - 0.2, TV.a.z, TV.b.x * 3 + rand(-0.5, 0.5), TV.b.y * 3, TV.b.z * 3 + rand(-0.5, 0.5), _c1.setRGB(0.42, 0.4, 0.38), rand(0.3, 0.5), rand(0.7, 1.2), 3, 1.5, -0.6, 0.45);
+    }
+    const gh = m.groundAt(f.pos.x, f.pos.z), h = f.pos.y - gh;
+    S.dustT -= dt;
+    if (h < 7 && S.dustT <= 0) {
+      S.dustT = 0.05; const a = rand(0, TAU), k = 1 - h / 7;
+      FX.smoke.emit(f.pos.x + Math.cos(a) * 0.5, gh + 0.15, f.pos.z + Math.sin(a) * 0.5, Math.cos(a) * 5 * k, 0.6, Math.sin(a) * 5 * k, m.C.low, 0.8 + k * 0.6, 0.9, 2.2, 1.2, 0, 0.5 * k);
+    }
+  }
+  function placeShadow(m) {
+    const P = m.pirate, f = m.foot, sh = P.shadow, x = P.root.position.x, z = P.root.position.z;
+    const gh = Math.max(m.groundAt(x, z), m.solidTop(x, z) ?? -1e9), h = Math.max(0, P.root.position.y - gh);
+    const hx = m.groundAt(x + 0.5, z) - m.groundAt(x - 0.5, z), hz = m.groundAt(x, z + 0.5) - m.groundAt(x, z - 0.5);
+    sh.visible = h < 14 && (P.root.visible || f.alive);
+    sh.position.set(x, gh + 0.04, z); sh.rotation.set(-Math.atan(hz), 0, Math.atan(hx), 'XYZ');
+    const k = clamp(1 - h / 14, 0, 1); sh.scale.setScalar((0.55 + 0.45 * k) * (m.body.deathT >= 0 ? 1.6 : 1)); SHADOW_MAT.opacity = 0.42 * k;
+  }
+  function cockpit(s, out) {
+    s.fwd(TV.e1); TV.e2.set(0, 1, 0).applyQuaternion(s.quat);
+    return out.copy(s.pos).addScaledVector(TV.e2, s.radius * 0.14 + 0.5).addScaledVector(TV.e1, s.radius * 0.2);
+  }
+
+  // =====================================================================
+  //  MÉTODOS DO MODO SUPERFÍCIE
+  // =====================================================================
+  SurfaceMode.prototype.footDamage = function (amt, src, pt) {
+    const f = this.foot; if (!f.alive || G.invuln > 0) return;
+    f.hp -= amt * (1 - Math.min(0.45, G.d.suit * 0.08)); f.lastHit = G.time;
+    G.onPlayerHit(amt, true, src); Sfx.hitHull(0.6);
+    const S = this.body;
+    if (S) {
+      const p = (src && (src.c || src.pos)) || pt; S.hitT = 0.3; flash.value = Math.min(1.2, 0.5 + amt / 25);
+      if (p && p.isVector3) { const dx = p.x - f.pos.x, dz = p.z - f.pos.z, l = Math.hypot(dx, dz) || 1, c = Math.cos(S.yaw), s = Math.sin(S.yaw); S.hitX = (dx * c - dz * s) / l; S.hitZ = (dx * s + dz * c) / l; }
+      else { S.hitX = 0; S.hitZ = -1; }
+    }
+    if (f.hp <= 0) { f.hp = 0; f.alive = false; if (S) { S.deathT = 0; S.thud = false; S.exit = S.board = null; } this.viewmodel.visible = false; G.playerDied('foot'); }
+  };
+  SurfaceMode.prototype.disembark = function () {
+    const s = this.ship, gh = Math.max(this.groundAt(s.pos.x, s.pos.z), this.hasWater && !this.B.lava ? this.sea : -1e9);
+    if (s.vel.length() > 28 || s.pos.y - gh > 28) { G.msg('Desça e reduza a velocidade para desembarcar (abaixo de 28 m de altitude).', 'warn'); Sfx.deny(); return; }
+    if (this.hasWater && !this.B.ice && this.heightAt(s.pos.x, s.pos.z) < this.sea - 1) { G.msg('Pousar na água? Nem os piratas são tão desesperados. Ache terra firme.', 'warn'); Sfx.deny(); return; }
+    if (this.B.lava && this.heightAt(s.pos.x, s.pos.z) < this.sea + 0.5) { G.msg('Isso é lava. Escolha outro lugar.', 'warn'); Sfx.deny(); return; }
+    if (!this.body || this.pirate.root.parent !== this.scene) attach(this);
+    const camP = camera.position.clone(), camQ = camera.quaternion.clone(), fov0 = camera.fov;
+    s.fwd(_v1); const yaw = Math.atan2(-_v1.x, -_v1.z);
+    s.quat.setFromEuler(_e1.set(0, yaw, 0)); s.vel.set(0, 0, 0); s.throttle = 0; s.angVel.set(0, 0, 0); s.visual.rotation.z = 0; s.bank = 0;
+    s.pos.y = this.groundAt(s.pos.x, s.pos.z) + s.bottom + 0.35;
+    for (const g of s.glows) g.scale.setScalar(0.01);
+    const f = this.foot; s.right(_v2); f.pos.copy(s.pos).addScaledVector(_v2, s.radius + 3); f.pos.y = this.groundAt(f.pos.x, f.pos.z);
+    f.vel.set(0, 0, 0); f.yaw = yaw; f.pitch = -0.12; this.onFoot = true; f.alive = true; f.onGround = true;
+    const S = this.body = Object.assign(newState(), { yaw: yaw - Math.PI / 2, forceYaw: yaw - Math.PI / 2, viewK: G.d.footView === 'fps' ? 1 : 0 });
+    S.exit = { t: 0, dur: 0.8, from: cockpit(s, new V3()), to: f.pos.clone() };
+    S.camBlendFoot = { t: 0, p: camP, q: camQ, fov: fov0, dur: 1.35 };
+    f.pos.copy(S.exit.from); this.viewmodel.visible = false; this.pirate.root.visible = true;
+    FX.puff(S.exit.from, COL.white, 5, 1.2, 2.5);
+    Sfx.dock(); G.msg(`Você pisou em ${this.planet.nome}. Cuidado com o que tem dente.`, 'info');
+  };
+  SurfaceMode.prototype.board = function () {
+    const S = this.body;
+    if (S) { S.camBlend = { t: 0, p: camera.position.clone(), q: camera.quaternion.clone() }; S.board = S.exit = null; }
+    this.onFoot = false; this.viewmodel.visible = false; const s = this.ship;
+    if (this.pirate) { this.pirate.root.visible = false; this.pirate.shadow.visible = false; for (const fl of this.pirate.flames) fl.visible = false; }
+    s.vel.set(0, 6, 0); s.throttle = 0; this.camQ.copy(s.quat); this.vc.x = this.vc.y = 0; Sfx.dock();
+  };
+  // câmera da nave entra suave depois do embarque
+  const _shipUpdate = SurfaceMode.prototype.shipUpdate;
+  SurfaceMode.prototype.shipUpdate = function (dt) {
+    _shipUpdate.call(this, dt);
+    const S = this.body, cb = S && S.camBlend; if (!cb || G.mode !== this) return;
+    cb.t += dt; const k = smooth(0, 1, cb.t / 0.9);
+    camera.position.lerpVectors(cb.p, camera.position, k); TQ.c.copy(camera.quaternion); camera.quaternion.slerpQuaternions(cb.q, TQ.c, k);
+    if (cb.t >= 0.9) S.camBlend = null;
+  };
+  // mira cheia em vez do ponto a pé; fica vermelha sobre inimigos
+  let ringXhair = false, foeShown = false;
+  const _xh = HUD.xhair;
+  HUD.xhair = function (x, y, dot) { return _xh.call(this, x, y, ringXhair ? false : dot); };
+  const _updHUD = SurfaceMode.prototype.updateHUD;
+  SurfaceMode.prototype.updateHUD = function (dt) {
+    ringXhair = this.onFoot;
+    try { _updHUD.call(this, dt); } finally { ringXhair = false; }
+    const foe = !!(this.onFoot && this.body && this.body.foe);
+    if (foe !== foeShown) { foeShown = foe; HUD.el.xhair.classList.toggle('foe', foe); }
+  };
+
+  SurfaceMode.prototype.footInteract = function () {
+    const f = this.foot, s = this.ship;
+    if (f.pos.distanceTo(s.pos) < s.radius + 7) {
+      const S = this.body; S.board = { t: 0, dur: 0.65, from: f.pos.clone(), to: cockpit(s, new V3()) };
+      S.forceYaw = Math.atan2(-(S.board.to.x - f.pos.x), -(S.board.to.z - f.pos.z)); Sfx.jet(); return;
+    }
+    for (const c of this.crates) if (!c.opened && f.pos.distanceTo(c.pos) < 3.6) {
+      const r = new RNG(hash(Universe.seed, c.key)), items = [];
+      for (let i = 0, n = r.i(1, 3); i < n; i++) items.push([r.p(['tecnologia', 'contrabando', 'especiarias', 'sucata', 'tecnologia']), r.i(1, 2 + Math.floor(this.danger / 2))]);
+      const tot = items.reduce((a, b) => a + b[1], 0);
+      if (G.cargoFree() < tot) { G.msg(`Porão sem espaço (precisa de ${tot}). A ganância tem limites físicos.`, 'warn'); Sfx.deny(); return; }
+      for (const [k, q] of items) G.collect(k, q, true);
+      const cr = Math.round(r.r(80, 260) * (1 + this.danger * 0.3)); G.collect('creditos', cr, true);
+      G.msg(`Caixa arrombada: ${items.map(([k, q]) => q + '× ' + GOODS[k].nome).join(', ')} e ₡${fmt(cr)}.`, 'good'); Sfx.pickup();
+      c.opened = true; G.d.looted[c.key] = 1; Bus.emit('crate:opened', c, this); c.mesh.material = OUT_MATS.crateOpen; if (c.beacon) c.beacon.visible = false; G.d.stats.loot++;
+      return;
+    }
+    for (const a of this.artifacts) if (!a.taken && f.pos.distanceTo(a.pos) < 4.8) {
+      if (!G.collect('artefato', 1, true)) { G.msg('Porão cheio. Até artefatos milenares precisam de espaço.', 'warn'); Sfx.deny(); return; }
+      a.taken = true; G.d.looted[a.key] = 1; Bus.emit('artifact:taken', a, this); a.mesh.visible = false; FX.ring(a.pos, 10, 0xb080ff, 0.8); Sfx.pickup();
+      G.msg('Artefato Alienígena coletado! Colecionadores pagam fortunas. Ou matam por isso.', 'good'); G.d.stats.loot++;
+      return;
+    }
+    G.msg('Nada para interagir aqui.', 'info');
+  };
+
+  // salto animado entre a cabine e o chão (desembarque e embarque)
+  function hopUpdate(m, dt) {
+    const S = m.body, f = m.foot, h = S.exit || S.board, k = clamp((h.t += dt) / h.dur, 0, 1);
+    const arc = 1.1 + Math.abs(h.from.y - h.to.y) * 0.25;
+    _v1.lerpVectors(h.from, h.to, k); _v1.y += 4 * arc * k * (1 - k);
+    f.vel.subVectors(_v1, f.pos).divideScalar(Math.max(dt, 1e-3)); f.pos.copy(_v1); f.onGround = false;
+    if (S.exit) {
+      S.forceYaw = Math.atan2(-(h.to.x - h.from.x), -(h.to.z - h.from.z));
+      if (k >= 1) {
+        f.pos.copy(h.to); f.vel.set(0, 0, 0); f.onGround = true; S.landV = -1.4; S.exit = null; S.airW = 0.6;
+        FX.puff(TV.a.set(f.pos.x, f.pos.y + 0.15, f.pos.z), m.C.low, 6, 1.1, 2.5); Sfx.step();
+      }
+    } else {
+      S.scale = k < 0.7 ? 1 : lerp(1, 0.15, smooth(0.7, 1, k));
+      if (k >= 1) { FX.ring(h.to, 3.5, 0xffb454, 0.45); FX.sparks(h.to, COL.spark, 14, 6, 0.4, 0); FX.flash(h.to, 30, 0xffb454); S.scale = 1; m.board(); return true; }
+    }
+    return false;
+  }
+
+  SurfaceMode.prototype.footUpdate = function (dt) {
+    const f = this.foot;
+    if (!this.body || this.pirate.root.parent !== this.scene) attach(this);
+    const S = this.body;
+    flash.value = Math.max(0, flash.value - dt * 4);
+    if (!f.alive) {
+      if (S.deathT < 0) { S.deathT = 0; S.thud = false; }
+      animateDeath(this, dt); placeCamera(this, dt, true); f.yaw += dt * 0.12; f.c.set(f.pos.x, f.pos.y + 0.5, f.pos.z);
+      jetFX(this, dt); placeShadow(this); return;
+    }
+    // olhar
+    const sens = 0.0022 * Input.sens;
+    if (!S.exit && !S.board) { f.yaw -= Input.dx * sens; f.pitch = clamp(f.pitch - Input.dy * sens, -1.3, 1.3); }
+    if (hit('KeyV') && !S.exit && !S.board) { G.d.footView = G.d.footView === 'fps' ? 'tps' : 'fps'; Sfx.ui(); }
+    S.viewK = damp(S.viewK, G.d.footView === 'fps' ? 1 : 0, 9, dt);
+    S.jetOn = false;
+    if (S.exit || S.board) {
+      if (hopUpdate(this, dt)) return;
+    } else {
+      // movimento relativo à câmera
+      const ix = (key('KeyD') ? 1 : 0) - (key('KeyA') ? 1 : 0), iz = (key('KeyW') ? 1 : 0) - (key('KeyS') ? 1 : 0), run = key('ShiftLeft') || key('ShiftRight');
+      const sy = Math.sin(f.yaw), cy = Math.cos(f.yaw);
+      let wx = -sy * iz + cy * ix, wz = -cy * iz - sy * ix; const wl = Math.hypot(wx, wz); if (wl > 1) { wx /= wl; wz /= wl; }
+      const wet = this.hasWater && !this.B.ice && !this.B.lava && f.pos.y < this.sea - 0.7;
+      S.sprint = run && wl > 0 && S.aimHold <= 0 && !wet && S.viewK < 0.5;
+      let sp = S.sprint ? 13 : run && wl > 0 ? (S.viewK > 0.5 ? 13 : 10.5) : 7.5;
+      if (!S.sprint && iz < 0) sp *= 0.78; else if (!S.sprint && iz === 0 && ix) sp *= 0.9;
+      if (wet) sp *= 0.45;
+      const acc = f.onGround || wet ? 14 : 3.5;
+      f.vel.x = damp(f.vel.x, wx * sp, acc, dt); f.vel.z = damp(f.vel.z, wz * sp, acc, dt);
+      const g = 18 * this.grav;
+      if (f.onGround && hit('Space')) { f.vel.y = 7.5 / Math.sqrt(this.grav); f.onGround = false; Sfx.step(); }
+      else if (!f.onGround && key('Space') && f.jet > 0 && !wet) {
+        f.vel.y = Math.min(f.vel.y + (g + 16) * dt, 11); f.jet -= 30 * dt; Sfx.jet(); S.jetOn = true;
+      }
+      if (f.onGround) f.jet = Math.min(100, f.jet + 22 * dt);
+      f.vel.y -= g * dt;
+      if (wet) { f.vel.y += (g * 1.08 + (this.sea - 0.9 - f.pos.y) * 5) * dt; f.vel.y *= 1 - 2 * dt; if (key('Space')) f.vel.y = 3; }
+      const vy0 = f.vel.y;
+      f.pos.addScaledVector(f.vel, dt);
+      const roof = this.pushOut(f.pos, 0.55); shipPush(this, f.pos);
+      let gh = this.groundAt(f.pos.x, f.pos.z); if (roof !== null) gh = Math.max(gh, roof);
+      const was = f.onGround;
+      if (f.pos.y <= gh) {
+        if (vy0 < -17) this.footDamage((-vy0 - 17) * 4, null, f.pos);
+        f.pos.y = gh; f.vel.y = 0; f.onGround = true;
+        if (!was && f.alive) { const imp = -vy0; S.landV = -clamp(imp * 0.09, 0.3, 2.6); if (imp > 7) FX.puff(TV.a.set(f.pos.x, gh + 0.1, f.pos.z), this.C.low, Math.min(10, imp / 2 | 0), 0.9, 2.5); Sfx.step(); }
+      } else f.onGround = f.pos.y - gh < 0.08;
+      if (f.pos.y < gh - 4) f.pos.y = gh;
+      if (this.B.lava && f.pos.y < this.sea + 0.4) { this.footDamage(35 * dt, null, f.pos); G.warn('LAVA! SAIA DAÍ'); }
+      const hs = Math.hypot(f.vel.x, f.vel.z);
+      if (f.onGround && hs > 2) S.fpBob += dt * hs * 1.25;
+      if (G.time - f.lastHit > 5) f.hp = Math.min(f.maxHp, f.hp + 6 * dt);
+      if (Input.l || Input.r) S.aimHold = 1.4; else S.aimHold = Math.max(0, S.aimHold - dt);
+    }
+    if (!f.alive) return;
+    f.c.set(f.pos.x, f.pos.y + 0.9, f.pos.z);
+    // câmera, mira, corpo
+    placeCamera(this, dt, false);
+    const cb = S.camBlendFoot;
+    if (cb) { // desembarque: a câmera sai suave da posição de voo
+      cb.t += dt; const e = smooth(0, 1, cb.t / cb.dur);
+      camera.position.lerpVectors(cb.p, camera.position, e); TQ.c.copy(camera.quaternion); camera.quaternion.slerpQuaternions(cb.q, TQ.c, e);
+      camera.fov = lerp(cb.fov, camera.fov, e); camera.updateProjectionMatrix();
+      if (cb.t >= cb.dur) S.camBlendFoot = null;
+    }
+    aimRay(this, S);
+    animate(this, dt);
+    G.applyShake(camera, dt);
+    if (S.vk > 0.5) animFP(this, dt);
+    // armas
+    f.fireT -= dt; f.fire2T -= dt; S.recoil = Math.max(0, S.recoil - dt * 7);
+    const canFire = !S.exit && !S.board && (S.vk > 0.5 || S.aimW > 0.45);
+    if (Input.l && f.fireT <= 0 && canFire) { f.fireT = PT.blaster.rate; shoot(this, S, 'blaster'); }
+    if (Input.r && f.fire2T <= 0 && canFire) { f.fire2T = PT.chumbo.rate; shoot(this, S, 'chumbo'); }
+    jetFX(this, dt); placeShadow(this);
+    if (S.exit || S.board) return;
+    if (hit('KeyF')) this.footInteract();
+    if (hit('KeyL')) G.msg('Volte para a nave (F perto dela) para decolar.', 'info');
+    if (hit('KeyM')) G.msg('O mapa estelar só funciona a bordo, no espaço.', 'info');
+  };
+
+  return { buildFP, buildPirate, MAT, attach };
+})();
 
 // (módulo vazio — preenchido pelo agente responsável)
 // =====================================================================
