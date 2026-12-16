@@ -10657,8 +10657,2519 @@ Bus.on('frame', (dt, st) => { if (st !== 'space') Combat.idle(); });
   add(grids[1], 'H', 'Pulso ECM: cega mísseis e tira o radar dos inimigos próximos');
 }
 } // fim do bloco do Combate
+// MISSÕES · CAMPANHA · DÍVIDA (agente Missões). Tudo dentro de um bloco: nenhum nome de topo vaza para o módulo.
+{
 
-// (módulo vazio — preenchido pelo agente responsável)
+// =====================================================================
+//  MISSÕES · CAMPANHA "A LENDA DO CORSÁRIO" · A DÍVIDA COM O CARCARÁ
+//  (dono: agente Missões) Tudo pendurado por Bus, Station.extra,
+//  MapUI.decorators/infoExtra, DOM/CSS próprios e APIs públicas.
+//  Eventos novos emitidos: 'ship:despawned' (ship, mode), 'mission:accepted' (m),
+//  'mission:done' (m), 'mission:failed' (m, motivo), 'story:chapter' (ch),
+//  'debt:paid' (valor, saldo), 'debt:late' (atrasos), 'debt:cleared' ().
+//  Teclas novas: N = rota automática até o objetivo · B = alternar missão rastreada.
+// =====================================================================
+
+// ---------- utilitários ----------
+const MIS = {
+  v1: new V3(), v2: new V3(), v3: new V3(),
+  clock(s) { s = Math.max(0, Math.ceil(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); },
+  esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); },
+  sys(g, s) { return Universe.galaxy(g).systems[s]; },
+  sysN(g, s) { return this.sys(g, s).nome; },
+  port(g, s) { const d = Universe.system(g, s).detail; return d.station ? d.station.nome : 'Porto Livre'; },
+  planet(g, s, pi) { return Universe.system(g, s).detail.planets[pi]; },
+  jr() { const h = G.d && G.ship(); return h ? shipStats(h.type, h.upg).jump : 30; },
+  here(o) { return !!o && o.g === G.d.g && o.s === G.d.s; },
+  round(n, k = 100) { return Math.max(k, Math.round(n / k) * k); },
+  // cor hex -> rgba, clareando (f>0) ou escurecendo (f<0)
+  c(h, f = 0, a = 1) {
+    const n = parseInt(h.slice(1), 16); let r = n >> 16 & 255, g = n >> 8 & 255, b = n & 255; const t = f < 0 ? 0 : 255, p = Math.abs(f);
+    r = Math.round(r + (t - r) * p); g = Math.round(g + (t - g) * p); b = Math.round(b + (t - b) * p); return `rgba(${r},${g},${b},${a})`;
+  },
+  fill(t, v) { return String(t).replace(/\{(\w+)\}/g, (a, k) => v && v[k] != null ? v[k] : a); },
+  shuffle(a, r) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(r.n() * (i + 1)); const t = a[i]; a[i] = a[j]; a[j] = t; } return a; },
+  // ponto livre no espaço a ~dist de 'from' (longe de planetas, da estrela e da estação)
+  spot(mode, dist, from, out) {
+    out = out || new V3(); const P = from || mode.player.pos;
+    for (let t = 0; t < 30; t++) {
+      randDir(out); out.y *= 0.25; out.normalize().multiplyScalar(dist * (0.85 + Math.random() * 0.3)).add(P);
+      let ok = out.length() > mode.sunR * 4;
+      for (const p of mode.planets) if (p.pos.distanceTo(out) < p.radius * 1.9 + 250) ok = false;
+      if (ok && mode.station && mode.station.pos.distanceTo(out) < 1200) ok = false;
+      if (ok) return out;
+    }
+    return out;
+  },
+  sfx(f) { try { f(); } catch (e) { /* som é opcional */ } },
+  fanfare(ok) {
+    this.sfx(() => {
+      if (ok) [523, 659, 784, 1047].forEach((f, i) => Sfx.tone('triangle', f, f, 0.22, 0.07, i * 0.09));
+      else { Sfx.tone('sawtooth', 330, 220, 0.35, 0.05); Sfx.tone('sawtooth', 247, 150, 0.5, 0.05, 0.18); }
+    });
+  },
+};
+
+// ---------- rotas (BFS pelos sistemas dentro do alcance do salto) ----------
+const MisRoute = {
+  path(g, from, to, jr) {
+    if (from === to) return [from];
+    const sys = Universe.galaxy(g).systems, n = sys.length, prev = new Array(n).fill(-1), seen = new Array(n).fill(false), q = [from]; seen[from] = true;
+    while (q.length) {
+      const a = q.shift(); if (a === to) break;
+      for (let b = 0; b < n; b++) if (!seen[b] && Universe.dist(sys[a], sys[b]) <= jr) { seen[b] = true; prev[b] = a; q.push(b); }
+    }
+    if (!seen[to]) return null;
+    const p = [to]; while (p[0] !== from) p.unshift(prev[p[0]]); return p;
+  },
+  hops(g, from, to, jr = MIS.jr()) { const p = this.path(g, from, to, jr); return p ? p.length - 1 : -1; },
+  // próximo salto rumo a {g,s}: null se já está lá, {err} se impossível
+  next(t) {
+    const d = G.d, jr = MIS.jr();
+    if (t.g === d.g && t.s === d.s) return null;
+    if (t.g !== d.g) {
+      if (!d.warpCore) return { err: 'O objetivo fica em outra galáxia: precisa do Núcleo de Dobra (Estaleiro).' };
+      const gal = Universe.galaxy(d.g);
+      if (gal.systems[d.s].gate) return { g: t.g, s: 0 };
+      const gi = gal.systems.findIndex(x => x.gate), p = this.path(d.g, d.s, gi, jr);
+      return p ? { g: d.g, s: p[1] } : { err: 'Portal fora do alcance do motor de salto.' };
+    }
+    const p = this.path(d.g, d.s, t.s, jr);
+    return p ? { g: d.g, s: p[1] } : { err: 'Destino fora do alcance do motor de salto. Use uma nave com mais alcance.' };
+  },
+  hopsTo(t) { const d = G.d; if (t.g !== d.g) return -2; return this.hops(d.g, d.s, t.s); },
+};
+
+// =====================================================================
+//  ELENCO E RETRATOS PROCEDURAIS (canvas 2D, animados: fala e piscadas)
+// =====================================================================
+const MIS_CAST = {
+  carcara: { nome: 'Bartolomeu "Juros" Carcará', papel: 'agiota · Banco Fraterno do Vácuo', cor: '#ffcf5a', bg: ['#4a3410', '#0c0703'], skin: '#c68b66', hair: '#4e3e32', eye: '#3a2614', coat: '#4a2058', voz: 0.72 },
+  brasa: { nome: 'Iracema "Brasa" Valdez', papel: 'contrabandista veterana', cor: '#ff7a3a', bg: ['#4a1a0a', '#0c0403'], skin: '#a8714f', hair: '#d6d0c8', eye: '#4a3020', coat: '#5a3a24', voz: 1.0 },
+  zarko: { nome: 'Zarko "Dente-de-Ouro" Malvês', papel: 'capitão pirata · Os Sem-Bandeira', cor: '#8dff6a', bg: ['#173a0e', '#030803'], skin: '#d9a57f', hair: '#4dff3a', eye: '#2a5a1a', coat: '#26262a', voz: 1.25 },
+  vaz: { nome: 'Almirante Tancredo Vaz', papel: 'Patrulha Colonial · nau Implacável', cor: '#6fb0ff', bg: ['#0e2a52', '#02050c'], skin: '#e2b896', hair: '#bdbdc2', eye: '#2e4e6e', coat: '#18284a', voz: 0.85 },
+  oficial: { nome: 'Oficial da Patrulha', papel: 'Patrulha Colonial', cor: '#9ad8ff', bg: ['#11304e', '#02050c'], skin: '#8e5f42', hair: '#17110d', eye: '#2a1a10', coat: '#c8d0da', voz: 1.1 },
+  capanga: { nome: 'Capanga', papel: 'fora da lei', cor: '#ff9a5a', bg: ['#3a1a10', '#080403'], skin: '#b98262', hair: '#2a1e18', eye: '#3a2a1a', coat: '#3a3a2e', voz: 0.95 },
+  voce: { nome: 'Você', papel: 'capitão', cor: '#ffb454', bg: ['#3a2410', '#080503'], skin: '#c08a66', coat: '#50555e', voz: 1 },
+};
+
+const MisPortraits = {
+  base: {}, fxc: null, urls: {},
+  canvas(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; },
+  get(who) { return this.base[who] || (this.base[who] = this.paintBase(who)); },
+  fx() { // scanlines + vinheta (pré-calculados)
+    if (this.fxc) return this.fxc;
+    const c = this.canvas(240, 300), g = c.getContext('2d');
+    g.fillStyle = 'rgba(0,0,0,.16)'; for (let y = 0; y < 300; y += 3) g.fillRect(0, y, 240, 1);
+    const v = g.createRadialGradient(120, 140, 90, 120, 150, 215); v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,.7)'); g.fillStyle = v; g.fillRect(0, 0, 240, 300);
+    return this.fxc = c;
+  },
+  draw(g, who, st) {
+    const C = MIS_CAST[who] || MIS_CAST.capanga, t = st.t || 0;
+    g.drawImage(this.get(who), 0, 0);
+    if (who === 'voce') this.visor(g, C, st); else this.face(g, who, C, st);
+    g.drawImage(this.fx(), 0, 0);
+    const by = (t * 70) % 380 - 40, bg = g.createLinearGradient(0, by, 0, by + 40);
+    bg.addColorStop(0, MIS.c(C.cor, 0, 0)); bg.addColorStop(0.5, MIS.c(C.cor, 0, 0.1)); bg.addColorStop(1, MIS.c(C.cor, 0, 0)); g.fillStyle = bg; g.fillRect(0, by, 240, 40);
+    if (st.glitch > 0) {
+      const b = this.get(who);
+      for (let i = 0; i < 7; i++) { const y = Math.random() * 290, h = 4 + Math.random() * 18; g.drawImage(b, 0, y, 240, h, (Math.random() - 0.5) * 46 * st.glitch, y, 240, h); }
+      g.fillStyle = MIS.c(C.cor, 0, 0.25 * st.glitch); g.fillRect(0, Math.random() * 300, 240, 3);
+    }
+    g.strokeStyle = MIS.c(C.cor, 0, 0.85); g.lineWidth = 3; const L = 22;
+    g.beginPath(); g.moveTo(4, 4 + L); g.lineTo(4, 4); g.lineTo(4 + L, 4); g.moveTo(236 - L, 4); g.lineTo(236, 4); g.lineTo(236, 4 + L);
+    g.moveTo(236, 296 - L); g.lineTo(236, 296); g.lineTo(236 - L, 296); g.moveTo(4 + L, 296); g.lineTo(4, 296); g.lineTo(4, 296 - L); g.stroke();
+  },
+  url(who) {
+    if (!this.urls[who]) { const c = this.canvas(240, 300); this.draw(c.getContext('2d'), who, { t: 0.4, talk: 0 }); this.urls[who] = c.toDataURL('image/png'); }
+    return this.urls[who];
+  },
+  head(g, cx, cy, rx, ry, jaw) {
+    g.beginPath(); g.moveTo(cx - rx, cy + 4);
+    g.bezierCurveTo(cx - rx * 1.02, cy - ry * 1.28, cx + rx * 1.02, cy - ry * 1.28, cx + rx, cy + 4);
+    g.bezierCurveTo(cx + rx * 0.98, cy + ry * 0.5, cx + rx * jaw, cy + ry * 0.98, cx, cy + ry);
+    g.bezierCurveTo(cx - rx * jaw, cy + ry * 0.98, cx - rx * 0.98, cy + ry * 0.5, cx - rx, cy + 4);
+    g.closePath();
+  },
+  brows(g, col, specs, th = 5) { // specs: [lado, dy interno, dy externo]
+    g.strokeStyle = col; g.lineWidth = th; g.lineCap = 'round';
+    for (const [s, di, dout] of specs) { g.beginPath(); g.moveTo(120 + s * 9, 116 + di); g.quadraticCurveTo(120 + s * 21, 111 + (di + dout) / 2, 120 + s * 33, 117 + dout); g.stroke(); }
+  },
+  paintBase(who) {
+    const c = this.canvas(240, 300), g = c.getContext('2d'), C = MIS_CAST[who] || MIS_CAST.capanga, X = MIS;
+    let gr = g.createRadialGradient(120, 110, 10, 120, 150, 240); gr.addColorStop(0, C.bg[0]); gr.addColorStop(1, C.bg[1]); g.fillStyle = gr; g.fillRect(0, 0, 240, 300);
+    g.strokeStyle = X.c(C.cor, 0, 0.07); g.lineWidth = 1; g.beginPath();
+    for (let i = 0; i <= 240; i += 16) { g.moveTo(i, 0); g.lineTo(i, 300); } for (let i = 0; i <= 300; i += 16) { g.moveTo(0, i); g.lineTo(240, i); } g.stroke();
+    gr = g.createRadialGradient(120, 120, 0, 120, 120, 135); gr.addColorStop(0, X.c(C.cor, 0, 0.3)); gr.addColorStop(1, X.c(C.cor, 0, 0)); g.fillStyle = gr; g.fillRect(0, 0, 240, 300);
+    if (who === 'voce') { this.helmet(g, C); return c; }
+    const S = C.skin, P = this.P[who] || this.P.capanga, rx = P.rx || 50, ry = P.ry || 66, jaw = P.jaw || 0.55;
+    if (P.backHair) P.backHair(g, C);
+    // corpo
+    gr = g.createLinearGradient(0, 215, 0, 300); gr.addColorStop(0, X.c(C.coat, 0.08)); gr.addColorStop(1, X.c(C.coat, -0.55)); g.fillStyle = gr;
+    g.beginPath(); g.moveTo(-5, 300); g.lineTo(-5, 268); g.bezierCurveTo(5, 236, 50, 222, 86, 218); g.lineTo(154, 218); g.bezierCurveTo(190, 222, 235, 236, 245, 268); g.lineTo(245, 300); g.closePath(); g.fill();
+    g.strokeStyle = X.c(C.cor, 0, 0.45); g.lineWidth = 2; g.beginPath(); g.moveTo(154, 219); g.bezierCurveTo(190, 223, 235, 237, 244, 268); g.stroke();
+    if (P.body) P.body(g, C);
+    // pescoço
+    gr = g.createLinearGradient(0, 168, 0, 236); gr.addColorStop(0, X.c(S, -0.5)); gr.addColorStop(1, X.c(S, -0.15)); g.fillStyle = gr;
+    const nw = P.neck || 22; g.beginPath(); g.moveTo(120 - nw, 165); g.lineTo(120 - nw - 2, 230); g.quadraticCurveTo(120, 244, 120 + nw + 2, 230); g.lineTo(120 + nw, 165); g.fill();
+    if (P.collar) P.collar(g, C);
+    // orelhas
+    for (const s of [-1, 1]) {
+      g.fillStyle = X.c(S, -0.12); g.beginPath(); g.ellipse(120 + s * (rx - 1), 136, 8, 14, s * 0.15, 0, TAU); g.fill();
+      g.fillStyle = X.c(S, -0.42); g.beginPath(); g.ellipse(120 + s * rx, 137, 3.5, 7, 0, 0, TAU); g.fill();
+    }
+    // cabeça com luz de três quartos e recorte colorido
+    this.head(g, 120, 128, rx, ry, jaw);
+    gr = g.createRadialGradient(100, 104, 8, 120, 136, 96); gr.addColorStop(0, X.c(S, 0.2)); gr.addColorStop(0.55, S); gr.addColorStop(1, X.c(S, -0.48)); g.fillStyle = gr; g.fill();
+    g.save(); this.head(g, 120, 128, rx, ry, jaw); g.clip();
+    gr = g.createLinearGradient(120 + rx, 0, 120 + rx - 24, 0); gr.addColorStop(0, X.c(C.cor, 0, 0.5)); gr.addColorStop(1, X.c(C.cor, 0, 0)); g.fillStyle = gr; g.fillRect(120, 40, rx + 2, 170);
+    g.fillStyle = X.c(S, -0.55, 0.22); g.fillRect(70, 186, 100, 20);
+    g.restore();
+    g.fillStyle = X.c('#ff6a5a', 0, 0.1); for (const s of [-1, 1]) { g.beginPath(); g.ellipse(120 + s * 27, 156, 12, 8, 0, 0, TAU); g.fill(); }
+    // nariz
+    g.strokeStyle = X.c(S, -0.42); g.lineWidth = 2.2; g.lineCap = 'round'; g.beginPath(); g.moveTo(117, 134); g.quadraticCurveTo(111, 152, 114, 159); g.stroke();
+    g.fillStyle = X.c(S, -0.5, 0.55); g.beginPath(); g.ellipse(120, 161, 10, 3.6, 0, 0, TAU); g.fill();
+    g.fillStyle = X.c(S, 0.28, 0.7); g.beginPath(); g.ellipse(121, 153, 2.6, 4, 0, 0, TAU); g.fill();
+    if (P.brows) P.brows(g, C);
+    if (P.front) P.front(g, C);
+    return c;
+  },
+  helmet(g) {
+    let gr = g.createLinearGradient(0, 210, 0, 300); gr.addColorStop(0, '#6a707a'); gr.addColorStop(1, '#1e2228'); g.fillStyle = gr;
+    g.beginPath(); g.moveTo(-5, 300); g.lineTo(-5, 262); g.bezierCurveTo(10, 226, 60, 214, 120, 214); g.bezierCurveTo(180, 214, 230, 226, 245, 262); g.lineTo(245, 300); g.fill();
+    g.fillStyle = '#a8322a'; g.fillRect(18, 264, 64, 8); g.fillRect(158, 264, 64, 8);
+    g.fillStyle = '#3a3e44'; g.beginPath(); g.ellipse(120, 214, 64, 16, 0, 0, TAU); g.fill();
+    gr = g.createRadialGradient(94, 88, 10, 120, 130, 104); gr.addColorStop(0, '#a4aab4'); gr.addColorStop(0.6, '#50555e'); gr.addColorStop(1, '#16181c'); g.fillStyle = gr;
+    g.beginPath(); g.ellipse(120, 128, 70, 82, 0, 0, TAU); g.fill();
+    g.fillStyle = '#a8322a'; g.beginPath(); g.moveTo(112, 47); g.lineTo(128, 47); g.lineTo(126, 98); g.lineTo(114, 98); g.fill();
+    gr = g.createLinearGradient(60, 100, 180, 186); gr.addColorStop(0, '#3a2210'); gr.addColorStop(0.45, '#08080e'); gr.addColorStop(1, '#3a1a08'); g.fillStyle = gr;
+    g.beginPath(); g.moveTo(62, 130); g.bezierCurveTo(62, 92, 178, 92, 178, 130); g.bezierCurveTo(178, 172, 150, 188, 120, 188); g.bezierCurveTo(90, 188, 62, 172, 62, 130); g.fill();
+    g.strokeStyle = '#26282c'; g.lineWidth = 5; g.stroke();
+    g.fillStyle = 'rgba(255,180,84,.35)'; g.beginPath(); g.ellipse(96, 118, 22, 8, -0.5, 0, TAU); g.fill();
+    g.fillStyle = 'rgba(255,255,255,.6)'; g.beginPath(); g.ellipse(90, 114, 8, 3, -0.5, 0, TAU); g.fill();
+    const r = mulberry32(42); g.fillStyle = 'rgba(255,255,255,.75)'; for (let i = 0; i < 16; i++) g.fillRect(72 + r() * 96, 122 + r() * 50, 1.4, 1.4);
+  },
+  visor(g, C, st) { // as luzes da viseira pulsam com a fala
+    const k = st.talk || 0; if (k <= 0) return;
+    g.fillStyle = MIS.c(C.cor, 0, 0.75);
+    for (let i = 0; i < 7; i++) { const h = 3 + Math.abs(Math.sin(st.t * 14 + i * 1.7)) * 16 * k; g.fillRect(96 + i * 7, 172 - h, 4, h); }
+  },
+  eye(g, x, y, C, blink, lx) {
+    const S = C.skin;
+    g.fillStyle = MIS.c(S, -0.3, 0.45); g.beginPath(); g.ellipse(x, y - 1, 14, 9, 0, 0, TAU); g.fill();
+    if (blink) { g.strokeStyle = '#1a100a'; g.lineWidth = 2.4; g.beginPath(); g.moveTo(x - 11, y); g.quadraticCurveTo(x, y + 4, x + 11, y); g.stroke(); return; }
+    g.save(); g.beginPath(); g.ellipse(x, y, 11, 6.5, 0, 0, TAU); g.fillStyle = '#efe8de'; g.fill(); g.clip();
+    g.fillStyle = C.eye; g.beginPath(); g.arc(x + lx, y + 0.5, 5.4, 0, TAU); g.fill();
+    g.fillStyle = '#060404'; g.beginPath(); g.arc(x + lx, y + 0.5, 2.6, 0, TAU); g.fill();
+    g.fillStyle = 'rgba(255,255,255,.9)'; g.beginPath(); g.arc(x + lx - 1.8, y - 1.6, 1.4, 0, TAU); g.fill();
+    g.fillStyle = MIS.c(S, -0.5, 0.45); g.fillRect(x - 12, y - 8, 24, 4);
+    g.restore();
+    g.strokeStyle = '#1a100a'; g.lineWidth = 2.2; g.beginPath(); g.moveTo(x - 12, y + 0.5); g.quadraticCurveTo(x, y - 9.5, x + 12, y - 0.5); g.stroke();
+  },
+  mouth(g, who, C, k) {
+    const S = C.skin, x = 120, y = 176, w = who === 'carcara' ? 30 : 26, smirk = who === 'zarko' ? 4 : who === 'vaz' ? -2 : who === 'brasa' ? 2 : 0;
+    const open = k > 0.05 ? 2 + k * 8 : 0;
+    if (!open) {
+      g.strokeStyle = MIS.c(S, -0.6); g.lineWidth = 2.6; g.lineCap = 'round'; g.beginPath(); g.moveTo(x - w / 2, y + (smirk < 0 ? 2 : 0)); g.quadraticCurveTo(x, y + 3, x + w / 2, y - smirk); g.stroke();
+      if (who === 'zarko') { g.fillStyle = '#ffd23a'; g.fillRect(x + 4, y - 1, 5, 4); }
+      g.strokeStyle = MIS.c(S, -0.22, 0.7); g.lineWidth = 3; g.beginPath(); g.moveTo(x - w * 0.33, y + 6); g.quadraticCurveTo(x, y + 9, x + w * 0.33, y + 6); g.stroke();
+      return;
+    }
+    const cy = y + open * 0.25, ry = open * 0.55 + 1;
+    g.save(); g.beginPath(); g.ellipse(x, cy, w / 2, ry, 0, 0, TAU); g.fillStyle = '#2a0a08'; g.fill(); g.clip();
+    g.fillStyle = '#efe8dc'; g.fillRect(x - w / 2, cy - ry - 0.5, w, 4.2);
+    if (who === 'zarko') { g.fillStyle = '#ffd23a'; g.fillRect(x + 3, cy - ry - 0.5, 5, 4.8); }
+    g.fillStyle = '#b8443a'; g.beginPath(); g.ellipse(x, cy + ry * 0.75, w * 0.3, ry * 0.45, 0, 0, TAU); g.fill();
+    g.restore();
+    g.strokeStyle = MIS.c(S, -0.32); g.lineWidth = 2.4; g.beginPath(); g.ellipse(x, cy, w / 2, ry, 0, 0, TAU); g.stroke();
+  },
+  face(g, who, C, st) {
+    const P = this.P[who] || this.P.capanga, t = st.t || 0, lx = Math.sin(t * 0.7) * 1.5;
+    for (const s of [-1, 1]) {
+      const x = 120 + s * 20, y = 131;
+      if (P.patch === s) continue;
+      if (P.cyber === s) {
+        g.fillStyle = '#3a3a40'; g.beginPath(); g.arc(x, y, 12, 0, TAU); g.fill();
+        const gl = g.createRadialGradient(x, y, 0, x, y, 9); gl.addColorStop(0, '#ffe0c0'); gl.addColorStop(0.3, '#ff3a1a'); gl.addColorStop(1, '#5a0a04');
+        g.fillStyle = gl; g.beginPath(); g.arc(x, y, 8, 0, TAU); g.fill();
+        g.fillStyle = MIS.c('#ff3a1a', 0, 0.22 + 0.14 * Math.sin(t * 3)); g.beginPath(); g.arc(x, y, 17, 0, TAU); g.fill();
+        g.strokeStyle = '#8a8a92'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(x - 12, y); g.lineTo(x - 22, y + 4); g.lineTo(x - 22, y + 16); g.moveTo(x - 4, y + 12); g.lineTo(x - 8, y + 24); g.stroke();
+        continue;
+      }
+      this.eye(g, x, y, C, st.blink, lx);
+      if (P.mono === s) {
+        g.strokeStyle = '#6fd0ff'; g.lineWidth = 2.5; g.beginPath(); g.arc(x, y, 14, 0, TAU); g.stroke();
+        g.fillStyle = MIS.c('#6fd0ff', 0, 0.16 + 0.1 * Math.sin(t * 4)); g.fill();
+        g.strokeStyle = '#4a8ac8'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(x - 14, y); g.lineTo(x - 26, y - 6); g.lineTo(x - 30, y - 20); g.moveTo(x - 10, y + 10); g.lineTo(x - 22, y + 20); g.stroke();
+        g.fillStyle = '#9ae8ff'; g.beginPath(); g.arc(x - 30, y - 20, 2.5, 0, TAU); g.fill();
+      }
+    }
+    if (who === 'carcara') { // monóculo de ouro
+      g.strokeStyle = '#ffd23a'; g.lineWidth = 3.5; g.beginPath(); g.arc(140, 131, 13, 0, TAU); g.stroke(); g.fillStyle = 'rgba(255,240,200,.12)'; g.fill();
+      g.strokeStyle = '#c8a030'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(150, 140); g.bezierCurveTo(162, 171, 170, 201, 158, 241); g.stroke();
+    }
+    this.mouth(g, who, C, st.talk || 0);
+    if (P.mus) { // bigode de morsa do almirante
+      const k = st.talk || 0, gr = g.createLinearGradient(0, 160, 0, 190); gr.addColorStop(0, '#dadade'); gr.addColorStop(1, '#8a8a92'); g.fillStyle = gr;
+      g.beginPath(); g.moveTo(120, 164); g.bezierCurveTo(136, 160, 152, 168, 154, 187); g.bezierCurveTo(146, 181, 136, 178, 120, 178 + k * 3);
+      g.bezierCurveTo(104, 178, 94, 181, 86, 187); g.bezierCurveTo(88, 168, 104, 160, 120, 164); g.fill();
+      g.strokeStyle = 'rgba(80,80,90,.6)'; g.lineWidth = 1; for (let i = 0; i < 10; i++) { const xx = 94 + i * 6; g.beginPath(); g.moveTo(xx, 168); g.lineTo(xx + (xx < 120 ? -3 : 3), 182); g.stroke(); }
+    }
+    if (who === 'carcara') { // charuto aceso e fumaça
+      const k = st.talk || 0; g.save(); g.translate(133, 180 + k * 2); g.rotate(0.28);
+      g.fillStyle = '#6a4424'; g.fillRect(0, -5, 48, 10); g.fillStyle = '#4a2c14'; g.fillRect(0, 2, 48, 3); g.fillStyle = '#ffd23a'; g.fillRect(9, -5.3, 6, 10.6);
+      const tip = 0.6 + 0.4 * Math.sin(t * 5), tg = g.createRadialGradient(49, 0, 0, 49, 0, 9); tg.addColorStop(0, `rgba(255,200,80,${tip})`); tg.addColorStop(1, 'rgba(255,60,0,0)');
+      g.fillStyle = tg; g.beginPath(); g.arc(49, 0, 9, 0, TAU); g.fill(); g.restore();
+      g.strokeStyle = 'rgba(200,200,210,.22)'; g.lineWidth = 3; g.beginPath();
+      for (let i = 0; i < 3; i++) { const sx = 182 + i * 4, sy = 186 - ((t * 20 + i * 30) % 90); g.moveTo(sx, sy); g.quadraticCurveTo(sx + Math.sin(t + i) * 10, sy - 15, sx + 2, sy - 30); }
+      g.stroke();
+    }
+  },
+  P: {
+    carcara: {
+      rx: 59, ry: 64, jaw: 0.92, neck: 33,
+      body(g, C) {
+        g.fillStyle = '#efe8dc'; g.beginPath(); g.moveTo(94, 218); g.lineTo(120, 264); g.lineTo(146, 218); g.fill();
+        g.fillStyle = MIS.c(C.coat, -0.3);
+        g.beginPath(); g.moveTo(84, 218); g.lineTo(120, 272); g.lineTo(102, 300); g.lineTo(58, 300); g.lineTo(68, 232); g.fill();
+        g.beginPath(); g.moveTo(156, 218); g.lineTo(120, 272); g.lineTo(138, 300); g.lineTo(182, 300); g.lineTo(172, 232); g.fill();
+        g.fillStyle = '#b8202a'; g.beginPath(); g.moveTo(120, 232); g.lineTo(99, 221); g.lineTo(99, 245); g.closePath(); g.moveTo(120, 232); g.lineTo(141, 221); g.lineTo(141, 245); g.closePath(); g.fill();
+        g.fillStyle = '#7a1018'; g.fillRect(115, 227, 10, 10);
+        g.fillStyle = '#ffd23a'; g.beginPath(); g.arc(160, 254, 4, 0, TAU); g.fill();
+      },
+      front(g, C) {
+        const S = C.skin;
+        const jg = g.createLinearGradient(0, 186, 0, 214); jg.addColorStop(0, MIS.c(S, 0.05)); jg.addColorStop(1, MIS.c(S, -0.35)); g.fillStyle = jg;
+        g.beginPath(); g.ellipse(120, 200, 38, 15, 0, 0, TAU); g.fill();
+        g.strokeStyle = MIS.c(S, -0.5); g.lineWidth = 2; g.beginPath(); g.ellipse(120, 199, 30, 9, 0, 0.25, Math.PI - 0.25); g.stroke();
+        g.fillStyle = MIS.c(S, -0.45, 0.35); for (const s of [-1, 1]) { g.beginPath(); g.ellipse(120 + s * 40, 170, 12, 20, s * -0.3, 0, TAU); g.fill(); }
+        g.fillStyle = 'rgba(255,255,255,.22)'; g.beginPath(); g.ellipse(102, 80, 18, 9, -0.4, 0, TAU); g.fill();
+        g.fillStyle = C.hair; for (const s of [-1, 1]) { g.beginPath(); g.moveTo(120 + s * 57, 134); g.quadraticCurveTo(120 + s * 61, 104, 120 + s * 48, 90); g.quadraticCurveTo(120 + s * 51, 112, 120 + s * 46, 132); g.fill(); }
+        g.strokeStyle = C.hair; g.lineWidth = 3; g.beginPath(); g.moveTo(101, 170); g.quadraticCurveTo(120, 163, 139, 170); g.stroke();
+        g.strokeStyle = MIS.c(S, -0.35); g.lineWidth = 1.5; for (const s of [-1, 1]) { g.beginPath(); g.arc(120 + s * 20, 137, 11, 0.3, Math.PI - 0.3); g.stroke(); }
+      },
+      brows(g) { MisPortraits.brows(g, '#3a2c22', [[-1, -2, -6], [1, -2, -6]], 4); },
+    },
+    brasa: {
+      rx: 48, ry: 66, jaw: 0.5, neck: 19, cyber: -1,
+      backHair(g, C) {
+        g.fillStyle = MIS.c(C.hair, -0.25); g.beginPath(); g.ellipse(120, 112, 62, 64, 0, 0, TAU); g.fill();
+        g.fillStyle = MIS.c(C.hair, -0.08); g.beginPath(); g.arc(120, 52, 24, 0, TAU); g.fill();
+        g.strokeStyle = MIS.c(C.hair, -0.4); g.lineWidth = 1.5; for (let i = 0; i < 6; i++) { g.beginPath(); g.arc(120, 52, 7 + i * 3, i, i + 2.4); g.stroke(); }
+        g.strokeStyle = '#c87a3a'; g.lineWidth = 3; g.beginPath(); g.moveTo(98, 40); g.lineTo(142, 62); g.stroke();
+      },
+      body(g, C) {
+        g.fillStyle = MIS.c(C.coat, -0.25);
+        g.beginPath(); g.moveTo(80, 220); g.lineTo(92, 190); g.lineTo(104, 236); g.lineTo(96, 300); g.lineTo(58, 300); g.fill();
+        g.beginPath(); g.moveTo(160, 220); g.lineTo(148, 190); g.lineTo(136, 236); g.lineTo(144, 300); g.lineTo(182, 300); g.fill();
+        g.strokeStyle = MIS.c(C.coat, 0.25, 0.5); g.lineWidth = 1.5; g.beginPath(); g.moveTo(104, 240); g.lineTo(98, 300); g.moveTo(136, 240); g.lineTo(142, 300); g.stroke();
+      },
+      collar(g) {
+        const gr = g.createLinearGradient(0, 196, 0, 246); gr.addColorStop(0, '#d8402a'); gr.addColorStop(1, '#7a1a10'); g.fillStyle = gr;
+        g.beginPath(); g.moveTo(94, 200); g.quadraticCurveTo(120, 214, 146, 200); g.quadraticCurveTo(156, 224, 140, 240); g.quadraticCurveTo(120, 250, 100, 240); g.quadraticCurveTo(84, 224, 94, 200); g.fill();
+        g.strokeStyle = 'rgba(60,8,4,.6)'; g.lineWidth = 2; for (let i = 0; i < 4; i++) { g.beginPath(); g.moveTo(98 + i * 3, 214 + i * 6); g.quadraticCurveTo(120, 224 + i * 6, 142 - i * 3, 214 + i * 6); g.stroke(); }
+        g.fillStyle = '#a82a1c'; g.beginPath(); g.moveTo(132, 238); g.quadraticCurveTo(146, 262, 138, 286); g.lineTo(127, 284); g.quadraticCurveTo(134, 262, 124, 242); g.fill();
+      },
+      front(g, C) {
+        const S = C.skin;
+        g.fillStyle = C.hair; g.beginPath(); g.moveTo(72, 120); g.bezierCurveTo(64, 56, 176, 56, 168, 120); g.bezierCurveTo(160, 92, 140, 80, 120, 80); g.bezierCurveTo(100, 80, 80, 92, 72, 120); g.fill();
+        g.strokeStyle = MIS.c(C.hair, -0.32); g.lineWidth = 1.2; for (let i = 0; i < 9; i++) { const x = 80 + i * 10; g.beginPath(); g.moveTo(x, 106 - Math.abs(4 - i) * 2.5); g.quadraticCurveTo(x + 3, 78, 120 + (x - 120) * 0.3, 64); g.stroke(); }
+        g.strokeStyle = MIS.c(C.hair, 0.1); g.lineWidth = 2; g.beginPath(); g.moveTo(76, 106); g.quadraticCurveTo(66, 140, 74, 168); g.moveTo(164, 106); g.quadraticCurveTo(172, 132, 166, 156); g.stroke();
+        g.strokeStyle = MIS.c(S, -0.4, 0.8); g.lineWidth = 1.3;
+        for (const s of [-1, 1]) { for (let k = 0; k < 3; k++) { g.beginPath(); g.moveTo(120 + s * 33, 128 + k * 4); g.lineTo(120 + s * 40, 126 + k * 6); g.stroke(); } g.beginPath(); g.moveTo(120 + s * 12, 160); g.quadraticCurveTo(120 + s * 22, 172, 120 + s * 18, 185); g.stroke(); }
+        g.beginPath(); g.moveTo(104, 100); g.quadraticCurveTo(120, 96, 136, 100); g.moveTo(108, 106); g.quadraticCurveTo(120, 103, 132, 106); g.stroke();
+        g.strokeStyle = '#d98a7a'; g.lineWidth = 3; g.beginPath(); g.moveTo(134, 142); g.lineTo(158, 170); g.stroke();
+        g.strokeStyle = '#8a4a3a'; g.lineWidth = 1.2; for (let i = 0; i < 4; i++) { const x = 138 + i * 6, y = 147 + i * 7; g.beginPath(); g.moveTo(x - 4, y + 3); g.lineTo(x + 4, y - 3); g.stroke(); }
+        g.strokeStyle = '#e8b04a'; g.lineWidth = 2.5; g.beginPath(); g.arc(71, 158, 6, 0, TAU); g.stroke();
+      },
+      brows(g) { MisPortraits.brows(g, '#bdb5ac', [[-1, 3, -1], [1, 1, -3]], 4); },
+    },
+    zarko: {
+      rx: 47, ry: 64, jaw: 0.45, neck: 20,
+      body(g) {
+        for (const s of [-1, 1]) {
+          const gr = g.createLinearGradient(120 + s * 60, 210, 120 + s * 110, 260); gr.addColorStop(0, '#9aa0a8'); gr.addColorStop(1, '#3a3e44'); g.fillStyle = gr;
+          g.beginPath(); g.ellipse(120 + s * 86, 240, 40, 22, s * 0.35, 0, TAU); g.fill();
+          g.fillStyle = '#c8ccd2'; for (let i = 0; i < 3; i++) { const x = 120 + s * (66 + i * 16), y = 224 + i * 4; g.beginPath(); g.moveTo(x - 5, y + 4); g.lineTo(x + s * 2, y - 16); g.lineTo(x + 5, y + 4); g.fill(); }
+        }
+        g.strokeStyle = '#ffd23a'; g.lineWidth = 3; g.setLineDash([4, 3]); g.beginPath(); g.moveTo(96, 222); g.quadraticCurveTo(120, 272, 144, 222); g.stroke(); g.setLineDash([]);
+        g.fillStyle = '#ffd23a'; g.beginPath(); g.arc(120, 258, 7, 0, TAU); g.fill(); g.fillStyle = '#a87a10'; g.font = 'bold 9px sans-serif'; g.textAlign = 'center'; g.fillText('$', 120, 261);
+      },
+      front(g) {
+        g.save(); MisPortraits.head(g, 120, 128, 47, 64, 0.45); g.clip();
+        g.fillStyle = 'rgba(40,60,30,.28)'; g.fillRect(70, 60, 100, 52);
+        const r = mulberry32(9); g.fillStyle = 'rgba(30,40,20,.35)'; for (let i = 0; i < 160; i++) g.fillRect(70 + r() * 100, 64 + r() * 46, 1.2, 1.2);
+        g.fillStyle = 'rgba(40,30,20,.22)'; g.beginPath(); g.ellipse(120, 192, 50, 34, 0, 0, TAU); g.fill();
+        g.restore();
+        g.fillStyle = '#1e2a14'; g.beginPath(); g.moveTo(110, 186); g.lineTo(130, 186); g.lineTo(124, 205); g.lineTo(116, 205); g.fill();
+        const gr = g.createLinearGradient(0, 10, 0, 80); gr.addColorStop(0, '#d8ff8a'); gr.addColorStop(1, '#2a9a1a'); g.fillStyle = gr;
+        g.beginPath(); g.moveTo(106, 82); for (let i = 0; i < 6; i++) { const x = 103 + i * 6.5, top = 8 + Math.abs(2.5 - i) * 8; g.lineTo(x + 2, top); g.lineTo(x + 6, 70); } g.lineTo(138, 84); g.closePath(); g.fill();
+        g.fillStyle = '#2a2a2e'; g.fillRect(72, 86, 96, 9);
+        for (const s of [-1, 1]) {
+          const x = 120 + s * 18, lg = g.createRadialGradient(x - 3, 86, 1, x, 90, 13); lg.addColorStop(0, '#e8ff9a'); lg.addColorStop(0.5, '#3aaa2a'); lg.addColorStop(1, '#0a3a0a');
+          g.fillStyle = '#6a6a72'; g.beginPath(); g.arc(x, 90, 14, 0, TAU); g.fill(); g.fillStyle = lg; g.beginPath(); g.arc(x, 90, 10.5, 0, TAU); g.fill();
+          g.fillStyle = 'rgba(255,255,255,.6)'; g.beginPath(); g.arc(x - 4, 86, 2.5, 0, TAU); g.fill();
+        }
+        g.strokeStyle = '#ffd23a'; g.lineWidth = 2; for (const y of [146, 156]) { g.beginPath(); g.arc(169, y, 4, 0, TAU); g.stroke(); }
+        g.strokeStyle = '#e0b0a0'; g.lineWidth = 2; g.beginPath(); g.moveTo(95, 107); g.lineTo(103, 123); g.stroke();
+      },
+      brows(g) { MisPortraits.brows(g, '#1e2a14', [[-1, -8, -12], [1, 3, -2]], 5); },
+    },
+    vaz: {
+      rx: 50, ry: 66, jaw: 0.62, neck: 22, mus: true, mono: -1,
+      body(g) {
+        g.fillStyle = '#e8ecf2'; g.beginPath(); g.moveTo(98, 218); g.lineTo(120, 248); g.lineTo(142, 218); g.fill();
+        g.fillStyle = '#0c1424'; g.beginPath(); g.moveTo(113, 226); g.lineTo(127, 226); g.lineTo(124, 270); g.lineTo(116, 270); g.fill();
+        for (const s of [-1, 1]) {
+          g.fillStyle = '#d8a82a'; g.beginPath(); g.ellipse(120 + s * 78, 230, 30, 9, s * 0.25, 0, TAU); g.fill();
+          g.strokeStyle = '#ffe08a'; g.lineWidth = 1.5; for (let i = 0; i < 9; i++) { const x = 120 + s * (54 + i * 6); g.beginPath(); g.moveTo(x, 236); g.lineTo(x, 249); g.stroke(); }
+        }
+        const med = ['#c82a2a', '#2a6ac8', '#e8c83a', '#2aa84a'];
+        for (let i = 0; i < 4; i++) { const x = 156 + (i % 2) * 14, y = 258 + Math.floor(i / 2) * 18; g.fillStyle = med[i]; g.fillRect(x - 5, y - 8, 10, 6); g.fillStyle = '#e8c86a'; g.beginPath(); g.arc(x, y + 2, 4.5, 0, TAU); g.fill(); }
+      },
+      collar(g) {
+        g.fillStyle = '#18284a'; g.beginPath(); g.moveTo(94, 196); g.quadraticCurveTo(120, 210, 146, 196); g.lineTo(150, 224); g.quadraticCurveTo(120, 236, 90, 224); g.closePath(); g.fill();
+        g.strokeStyle = '#d8a82a'; g.lineWidth = 2.5; g.beginPath(); g.moveTo(94, 197); g.quadraticCurveTo(120, 211, 146, 197); g.stroke();
+        g.fillStyle = '#d8a82a'; for (const s of [-1, 1]) { g.beginPath(); g.arc(120 + s * 20, 216, 3.5, 0, TAU); g.fill(); }
+      },
+      front(g, C) {
+        const S = C.skin;
+        g.fillStyle = C.hair; for (const s of [-1, 1]) { g.beginPath(); g.moveTo(120 + s * 50, 134); g.quadraticCurveTo(120 + s * 54, 102, 120 + s * 44, 92); g.lineTo(120 + s * 40, 122); g.fill(); }
+        g.strokeStyle = MIS.c(S, -0.42, 0.8); g.lineWidth = 1.4; g.beginPath(); g.moveTo(114, 112); g.lineTo(116, 122); g.moveTo(126, 112); g.lineTo(124, 122); g.stroke();
+        for (const s of [-1, 1]) { g.beginPath(); g.moveTo(120 + s * 13, 160); g.quadraticCurveTo(120 + s * 24, 172, 120 + s * 22, 187); g.stroke(); }
+        const gr = g.createLinearGradient(0, 30, 0, 96); gr.addColorStop(0, '#ffffff'); gr.addColorStop(1, '#b8c4d4'); g.fillStyle = gr;
+        g.beginPath(); g.ellipse(120, 62, 70, 24, 0, 0, TAU); g.fill();
+        g.fillStyle = '#e4eaf2'; g.beginPath(); g.moveTo(66, 66); g.lineTo(72, 96); g.lineTo(168, 96); g.lineTo(174, 66); g.fill();
+        g.fillStyle = '#1a2a4a'; g.fillRect(70, 84, 100, 12);
+        g.fillStyle = '#0a0e16'; g.beginPath(); g.moveTo(66, 96); g.quadraticCurveTo(120, 122, 174, 96); g.quadraticCurveTo(120, 104, 66, 96); g.fill();
+        g.fillStyle = '#ffd23a'; g.beginPath(); for (let i = 0; i < 10; i++) { const a = i / 10 * TAU - Math.PI / 2, r = i % 2 ? 5 : 11; g.lineTo(120 + Math.cos(a) * r, 74 + Math.sin(a) * r); } g.fill();
+        g.strokeStyle = '#ffd23a'; g.lineWidth = 2.5; g.beginPath(); g.moveTo(94, 76); g.quadraticCurveTo(103, 69, 110, 74); g.moveTo(146, 76); g.quadraticCurveTo(137, 69, 130, 74); g.stroke();
+      },
+      brows(g) { MisPortraits.brows(g, '#9a9aa2', [[-1, 6, -2], [1, 6, -2]], 6); },
+    },
+    oficial: {
+      rx: 47, ry: 64, jaw: 0.55, neck: 20,
+      body(g) {
+        g.fillStyle = '#2d66c8'; g.fillRect(56, 234, 128, 8);
+        g.fillStyle = '#9aa6b4'; for (const s of [-1, 1]) { g.beginPath(); g.ellipse(120 + s * 82, 238, 34, 16, s * 0.3, 0, TAU); g.fill(); }
+        g.fillStyle = '#6fd0ff'; g.fillRect(150, 252, 16, 6);
+      },
+      collar(g) { g.fillStyle = '#c8d0da'; g.fillRect(98, 204, 44, 16); },
+      front(g) {
+        const gr = g.createLinearGradient(0, 40, 0, 112); gr.addColorStop(0, '#f2f6fa'); gr.addColorStop(1, '#9aa8b8'); g.fillStyle = gr;
+        g.beginPath(); g.moveTo(66, 126); g.bezierCurveTo(58, 34, 182, 34, 174, 126); g.lineTo(162, 126); g.bezierCurveTo(160, 96, 80, 96, 78, 126); g.closePath(); g.fill();
+        g.fillStyle = '#2d66c8'; g.fillRect(114, 42, 12, 52);
+        g.fillStyle = 'rgba(80,180,255,.55)'; g.beginPath(); g.moveTo(74, 94); g.quadraticCurveTo(120, 76, 166, 94); g.lineTo(160, 104); g.quadraticCurveTo(120, 88, 80, 104); g.fill();
+      },
+      brows(g) { MisPortraits.brows(g, '#17110d', [[-1, 1, -1], [1, 1, -1]], 4); },
+    },
+    capanga: {
+      rx: 52, ry: 64, jaw: 0.72, neck: 26, patch: 1,
+      body(g) {
+        g.strokeStyle = '#6a5a3a'; g.lineWidth = 10; g.beginPath(); g.moveTo(70, 226); g.lineTo(170, 300); g.stroke();
+        g.fillStyle = '#c8a040'; for (let i = 0; i < 6; i++) { g.save(); g.translate(78 + i * 15, 232 + i * 11); g.rotate(0.65); g.fillRect(-3, -8, 6, 12); g.restore(); }
+      },
+      front(g, C) {
+        const S = C.skin;
+        g.save(); MisPortraits.head(g, 120, 128, 52, 64, 0.72); g.clip(); g.fillStyle = 'rgba(30,20,15,.25)'; g.beginPath(); g.ellipse(120, 194, 56, 36, 0, 0, TAU); g.fill(); g.restore();
+        const gr = g.createLinearGradient(0, 50, 0, 104); gr.addColorStop(0, '#8a2a22'); gr.addColorStop(1, '#5a1a16'); g.fillStyle = gr;
+        g.beginPath(); g.moveTo(66, 108); g.bezierCurveTo(60, 38, 180, 38, 174, 108); g.closePath(); g.fill();
+        g.fillStyle = '#4a1412'; g.fillRect(64, 96, 112, 14); g.strokeStyle = 'rgba(0,0,0,.25)'; g.lineWidth = 2; for (let x = 70; x < 172; x += 7) { g.beginPath(); g.moveTo(x, 96); g.lineTo(x, 110); g.stroke(); }
+        g.strokeStyle = '#111'; g.lineWidth = 3; g.beginPath(); g.moveTo(68, 112); g.lineTo(172, 142); g.stroke();
+        g.fillStyle = '#141414'; g.beginPath(); g.ellipse(140, 132, 15, 12, 0.2, 0, TAU); g.fill();
+        g.strokeStyle = MIS.c(S, -0.5); g.lineWidth = 2; g.beginPath(); g.moveTo(116, 140); g.lineTo(121, 147); g.stroke();
+      },
+      brows(g) { MisPortraits.brows(g, '#2a1e18', [[-1, 4, 0]], 6); },
+    },
+  },
+};
+
+// =====================================================================
+//  INTERFACE: CSS, rastreador, rádio (comms), faixa de aviso, diálogo cinematográfico
+// =====================================================================
+const MIS_CSS = `
+#misTrk{position:absolute;left:16px;top:180px;width:340px;transition:top .35s ease,opacity .3s;pointer-events:none;font-family:Consolas,"Courier New",monospace}
+#misTrk:empty{display:none}
+#misTrk .tk{background:linear-gradient(90deg,rgba(8,12,20,.8),rgba(8,12,20,.3));border-left:3px solid var(--mc,#ff5ad8);padding:6px 10px 7px;border-radius:0 6px 6px 0;margin-bottom:4px}
+#misTrk .th{display:flex;gap:6px;align-items:baseline;color:var(--mc);font-size:11px;letter-spacing:1.5px;font-weight:bold;white-space:nowrap;overflow:hidden}
+#misTrk .th span{color:#efe6d6;letter-spacing:.3px;font-weight:normal;overflow:hidden;text-overflow:ellipsis;min-width:0}
+#misTrk .th em{margin-left:auto;font-style:normal;color:#ffd0a0;font-weight:normal;padding-left:6px}
+#misTrk .th em.hot{color:#ff6a5a;animation:misBlink 1s steps(2) infinite}
+#misTrk .to{font-size:13px;color:#fff;margin-top:3px;line-height:1.3}
+#misTrk .tx{font-size:11px;color:var(--cyan);margin-top:2px;opacity:.9}
+#misTrk .tb2{height:4px;background:rgba(255,255,255,.1);margin-top:5px;border-radius:2px;overflow:hidden}
+#misTrk .tb2 i{display:block;height:100%;background:var(--mc);transition:width .25s}
+#misTrk .mini{font-size:11px;opacity:.62;padding:1px 10px;border-left:3px solid rgba(255,255,255,.18);margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body.touch #misTrk{left:58px;top:100px!important;width:176px}
+body.touch #misTrk .tk{padding:3px 7px 4px;background:linear-gradient(90deg,rgba(8,12,20,.6),rgba(8,12,20,.15))}
+body.touch #misTrk .th{font-size:9px;letter-spacing:1px}
+body.touch #misTrk .to{font-size:10.5px;margin-top:1px}
+body.touch #misTrk .tx,body.touch #misTrk .mini,body.touch #misTrk .th b{display:none}
+#misDebt{position:absolute;right:16px;bottom:128px;width:230px;text-align:right;font-size:11px;line-height:1.35;pointer-events:none;color:#e8dcc4}
+#misDebt b{color:#ffcf5a;font-weight:normal;font-size:13px}
+#misDebt .db{height:3px;background:rgba(255,255,255,.12);margin-top:3px}
+#misDebt .db i{display:block;height:100%;background:linear-gradient(90deg,#ffcf5a,#8dff7a)}
+#misDebt .late{color:#ff5a4a;animation:misBlink 1s steps(2) infinite}
+#misDebt .ok{color:#8dff7a}
+body.touch #misDebt{right:10px;top:111px;bottom:auto;width:auto;font-size:9px;opacity:.9;line-height:1.25}
+body.touch #misDebt b{font-size:9.5px}
+body.touch #misDebt .db{display:none}
+#misComms{position:absolute;left:16px;bottom:172px;width:440px;display:flex;gap:10px;align-items:flex-start;background:linear-gradient(90deg,rgba(6,10,18,.88),rgba(6,10,18,.55));border:1px solid var(--cc,#ffb454);border-left-width:3px;border-radius:6px;padding:7px 10px;opacity:0;transform:translateX(-14px);transition:opacity .25s,transform .25s;pointer-events:none}
+#misComms.on{opacity:1;transform:none}
+#misComms canvas{width:56px;height:70px;border-radius:4px;flex:none;border:1px solid var(--cc)}
+#misComms .cn{font-size:11px;letter-spacing:1.5px;color:var(--cc);font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#misComms .cn small{font-weight:normal;opacity:.6;letter-spacing:.5px;margin-left:6px}
+#misComms .ct{font-size:13px;line-height:1.38;color:#f4ecdc;margin-top:3px;font-family:"Segoe UI",Roboto,Arial,sans-serif}
+#misComms .ct span{opacity:0}
+body.touch #misComms{left:50%;bottom:auto;top:66px;width:330px;margin-left:-165px;padding:4px 7px;gap:7px}
+body.touch #misComms canvas{width:34px;height:42px}
+body.touch #misComms .cn{font-size:9px}
+body.touch #misComms .ct{font-size:10.5px;line-height:1.3;margin-top:1px}
+#misBanner{position:absolute;left:50%;top:20%;transform:translate(-50%,-12px) scale(.96);text-align:center;opacity:0;transition:opacity .35s,transform .35s;pointer-events:none;white-space:nowrap}
+#misBanner.on{opacity:1;transform:translate(-50%,0) scale(1)}
+#misBanner .bt{font:700 30px "Trebuchet MisStage","Segoe UI",sans-serif;letter-spacing:7px;color:var(--bc,#ffd36a);text-shadow:0 0 18px var(--bc),0 0 3px #000}
+#misBanner .bs{font-size:14px;color:#f4ecdc;margin-top:4px;letter-spacing:1px}
+#misBanner .br{font-size:18px;color:#8dff7a;margin-top:4px;text-shadow:0 0 8px rgba(0,0,0,.8)}
+body.touch #misBanner{top:37%}
+body.touch #misBanner .bt{font-size:19px;letter-spacing:4px}
+body.touch #misBanner .bs{font-size:11px}
+body.touch #misBanner .br{font-size:13px}
+.mk.mis i{width:16px;height:16px;left:-8px;top:-8px;border-width:3px;box-shadow:0 0 10px currentColor,inset 0 0 6px currentColor;animation:misGlow 1.1s ease-in-out infinite alternate}
+.mk.mis.arrow i{border-width:0 4px 4px 0;box-shadow:none;width:14px;height:14px;left:-7px;top:-7px}
+.mk.mis span{left:15px;top:-10px;font-weight:bold;letter-spacing:.4px;background:rgba(0,0,0,.62);border-left:2px solid currentColor;padding:1px 6px}
+body.touch .mk.mis i{width:13px;height:13px;left:-6px;top:-6px}
+@keyframes misGlow{from{opacity:.6}to{opacity:1}}
+@keyframes misBlink{50%{opacity:.35}}
+#misDlg{position:fixed;inset:0;z-index:9;display:none;font-family:"Segoe UI",Roboto,Arial,sans-serif;cursor:pointer;-webkit-tap-highlight-color:transparent}
+#misDlg.on{display:block}
+#misDlg .lb{position:absolute;left:0;right:0;height:10vh;background:#000;transition:transform .55s cubic-bezier(.2,.8,.2,1)}
+#misDlg .lb.t{top:0;transform:translateY(-101%)}
+#misDlg .lb.b{bottom:0;transform:translateY(101%)}
+#misDlg.show .lb{transform:none}
+#misDlg .box{position:absolute;left:50%;bottom:calc(10vh + 14px);transform:translate(-50%,20px);opacity:0;transition:opacity .35s,transform .35s;width:min(1000px,94vw);display:flex;gap:18px;align-items:stretch;background:linear-gradient(180deg,rgba(10,14,24,.92),rgba(6,8,14,.96));border:1px solid var(--dc,#ffb454);border-radius:10px;padding:14px 18px;box-shadow:0 0 40px rgba(0,0,0,.6),0 0 24px var(--dg,rgba(255,180,84,.15))}
+#misDlg.show .box{opacity:1;transform:translate(-50%,0)}
+#misDlg.tcard .box{opacity:0;pointer-events:none}
+#misDlg canvas.pt{width:152px;height:190px;border-radius:6px;border:1px solid var(--dc);flex:none;background:#000}
+#misDlg .tx{flex:1;display:flex;flex-direction:column;min-width:0}
+#misDlg .nm{font:700 16px "Trebuchet MisStage","Segoe UI",sans-serif;letter-spacing:2px;color:var(--dc)}
+#misDlg .pp{font-size:11.5px;opacity:.6;letter-spacing:1px;margin-top:1px}
+#misDlg .say{font-size:19px;line-height:1.45;margin-top:8px;color:#f4ecdc;flex:1}
+#misDlg .say span{opacity:0}
+#misDlg .opts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+#misDlg .opt{display:inline-flex;align-items:center;gap:8px;background:linear-gradient(#2c2117,#1a140e);border:1px solid var(--amber);color:#ffd9a0;padding:9px 14px;border-radius:6px;font-size:15px;min-height:44px;cursor:pointer;max-width:100%}
+#misDlg .opt:hover{background:#3e2c18;color:#fff}
+#misDlg .opt b{color:var(--amber);font-family:Consolas,monospace}
+#misDlg .nx{align-self:flex-end;color:var(--dc);font-size:13px;opacity:0;animation:misBlink 1s steps(2) infinite;letter-spacing:1px}
+#misDlg .nx.on{opacity:1}
+#misDlg .skip{position:absolute;top:calc(10vh + 12px);right:18px;font-size:12px;letter-spacing:2px;color:rgba(255,220,180,.75);border:1px solid rgba(255,180,84,.4);background:rgba(8,12,20,.6);padding:8px 14px;border-radius:5px;opacity:0;transition:opacity .4s}
+#misDlg.show .skip{opacity:1}
+#misDlg .tag{position:absolute;top:calc(10vh + 14px);left:18px;font:12px Consolas,monospace;letter-spacing:3px;color:var(--dc);opacity:0;transition:opacity .4s;background:rgba(0,0,0,.6);padding:4px 9px;border-radius:4px;border-left:2px solid var(--dc)}
+#misDlg.show .tag{opacity:.85}
+#misDlg .cardx{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;pointer-events:none;opacity:0;transition:opacity .6s;background:radial-gradient(ellipse at center,rgba(0,0,0,.62) 0%,rgba(0,0,0,.35) 45%,rgba(0,0,0,0) 75%)}
+#misDlg.tcard .cardx{opacity:1}
+#misDlg .cardx .ct{font:700 46px "Trebuchet MisStage","Segoe UI",sans-serif;letter-spacing:12px;color:#ffd36a;text-shadow:0 0 30px rgba(255,170,60,.7),0 0 4px #000;text-align:center;padding:0 20px}
+#misDlg .cardx .cl{width:min(520px,70vw);height:2px;margin:14px 0;background:linear-gradient(90deg,transparent,#ffd36a,transparent)}
+#misDlg .cardx .cs{font-size:18px;letter-spacing:4px;color:#f4ecdc;text-align:center;padding:0 30px;text-shadow:0 0 6px #000}
+@media (max-height:520px){
+ #misDlg .lb{height:6vh}
+ #misDlg .box{bottom:8px;padding:8px 12px;gap:12px;width:min(780px,96vw)}
+ #misDlg canvas.pt{width:92px;height:115px}
+ #misDlg .nm{font-size:13px;letter-spacing:1.5px}
+ #misDlg .pp{font-size:10px}
+ #misDlg .say{font-size:14px;line-height:1.38;margin-top:4px}
+ #misDlg .opts{gap:6px;margin-top:5px}
+ #misDlg .opt{font-size:13px;padding:6px 11px;min-height:40px}
+ #misDlg .skip{top:calc(6vh + 6px);right:10px;padding:7px 12px}
+ #misDlg .tag{top:calc(6vh + 10px);left:12px;font-size:10px}
+ #misDlg .cardx .ct{font-size:28px;letter-spacing:7px}
+ #misDlg .cardx .cs{font-size:13px;letter-spacing:2px}
+}
+#misNote{margin:6px 0 2px;padding:7px 10px;border-radius:6px;font-size:13px;display:none;line-height:1.4}
+#misNote.on{display:block}
+#misNote.good{background:rgba(141,255,122,.1);border:1px solid rgba(141,255,122,.5)}
+#misNote.warn{background:rgba(255,77,58,.12);border:1px solid rgba(255,77,58,.55)}
+#misNote.info{background:rgba(111,227,255,.08);border:1px solid rgba(111,227,255,.45)}
+.mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:8px}
+.mcard{border:1px solid rgba(255,255,255,.1);border-left:3px solid var(--k);border-radius:6px;padding:8px 10px;background:rgba(255,255,255,.03);display:flex;flex-direction:column;gap:3px}
+.mcard .mh{display:flex;align-items:center;gap:6px;font-size:11px;letter-spacing:1.5px;color:var(--k);font-weight:600}
+.mcard .mh .rw{margin-left:auto;color:#ffd36a;font-size:15px;letter-spacing:0}
+.mcard .mt{font-size:15px;color:#fff;font-weight:600}
+.mcard .md{font-size:12.5px;opacity:.85;line-height:1.4}
+.mcard .mm{font-size:11.5px;color:var(--cyan);opacity:.95}
+.mcard .mm .sk{color:#ff6a4a;letter-spacing:1px}
+.mcard .mp{font-size:12px;color:#fff}
+.mcard .btn{margin:4px 6px 0 0}
+.mstory{border:1px solid rgba(255,211,106,.45);background:linear-gradient(90deg,rgba(255,180,60,.13),rgba(255,180,60,.02));border-radius:8px;padding:9px 12px;display:flex;gap:12px;align-items:center;margin-bottom:6px}
+.mstory img{width:54px;height:68px;border-radius:5px;border:1px solid rgba(255,211,106,.6);flex:none}
+.mstory .sc{font-size:11px;letter-spacing:2px;color:#ffd36a}
+.mstory .st{font-size:15px;color:#fff;font-weight:600;margin:2px 0}
+.mstory .so{font-size:12.5px;opacity:.88}
+.dvbox{display:flex;gap:16px;align-items:flex-start}
+.dvbox img{width:110px;height:138px;border-radius:6px;border:1px solid rgba(255,207,90,.6);flex:none}
+.dvbig{font:600 30px "Trebuchet MisStage",sans-serif;color:#ffcf5a;letter-spacing:1px}
+.dvbar{height:12px;background:rgba(255,255,255,.08);border-radius:6px;overflow:hidden;margin:6px 0}
+.dvbar i{display:block;height:100%;background:linear-gradient(90deg,#ff8a3a,#ffcf5a,#8dff7a)}
+.mlog .row{display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid rgba(255,255,255,.06);padding:4px 0;font-size:13px}
+.mchap{display:flex;gap:10px;align-items:center;padding:5px 0;border-bottom:1px solid rgba(255,255,255,.06);font-size:13.5px}
+.mchap .n{width:26px;height:26px;border-radius:50%;display:flex;align-items:center;justify-content:center;border:1px solid rgba(255,211,106,.5);color:#ffd36a;font-size:12px;flex:none}
+.mchap.ok .n{background:rgba(255,211,106,.85);color:#1a1008}
+.mchap.cur .n{box-shadow:0 0 10px rgba(255,211,106,.8)}
+.mchap.lock{opacity:.45}
+.mchap .btn{margin:0 0 0 auto}
+@media (max-height:520px){
+ .mgrid{grid-template-columns:1fr 1fr}
+ .mcard{padding:6px 8px}
+ .mcard .mt{font-size:13px}
+ .mcard .md{font-size:11.5px;line-height:1.32}
+ .dvbox img{width:70px;height:88px}
+ .dvbig{font-size:22px}
+ .mstory img{width:40px;height:50px}
+ .mstory .st{font-size:13px}
+ .mstory .so{font-size:11.5px}
+}
+`;
+
+const MisUI = {
+  el: {}, trkT: 0, trkHTML: '', bq: [], bT: 0, noteT: null,
+  init() {
+    const st = document.createElement('style'); st.textContent = MIS_CSS; document.head.appendChild(st);
+    const hud = $('hud'), mk = (id, parent, tag = 'div') => { const e = document.createElement(tag); e.id = id; parent.appendChild(e); this.el[id] = e; return e; };
+    mk('misTrk', hud); mk('misDebt', hud); mk('misBanner', hud);
+    const cm = mk('misComms', hud); cm.innerHTML = '<canvas width="120" height="150"></canvas><div style="min-width:0;flex:1"><div class="cn"></div><div class="ct"></div></div>';
+    // diálogo cinematográfico
+    const dl = mk('misDlg', document.body);
+    dl.innerHTML = '<div class="lb t"></div><div class="lb b"></div><div class="tag"></div><span class="skip">PULAR ▸▸</span>' +
+      '<div class="box"><canvas class="pt" width="240" height="300"></canvas><div class="tx"><div class="nm"></div><div class="pp"></div><div class="say"></div><div class="opts"></div><div class="nx">▼ continuar</div></div></div>' +
+      '<div class="cardx"><div class="ct"></div><div class="cl"></div><div class="cs"></div></div>';
+    // nota dentro da estação
+    const note = document.createElement('div'); note.id = 'misNote'; $('stCred').after(note); this.el.misNote = note;
+    // diário de bordo (tela própria, aberta pela pausa)
+    const log = document.createElement('div'); log.id = 'sMis'; log.className = 'screen hidden';
+    log.innerHTML = '<div class="card" style="max-width:860px"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><h2 style="margin:0">DIÁRIO DE BORDO</h2><span class="btn" data-ml="back" style="margin-top:0">VOLTAR</span></div><div id="misLog"></div></div>';
+    document.body.appendChild(log); this.el.sMis = log;
+    log.addEventListener('click', e => { const b = e.target.closest('[data-ml]'); if (b && !b.classList.contains('dis')) MisLog.act(b.dataset.ml); });
+    // botão na pausa
+    const bt = document.createElement('span'); bt.className = 'btn'; bt.id = 'btMis'; bt.textContent = 'MISSÕES E DÍVIDA';
+    $('btResume').after(bt); bt.addEventListener('click', () => MisLog.open());
+    // o rastreador desce junto com as mensagens (desktop)
+    const msgs = $('msgs');
+    if (msgs && window.ResizeObserver) new ResizeObserver(() => this.place()).observe(msgs);
+    this.place();
+  },
+  lateInit() { // depois do Touch.init (botão de rota no topo, no celular)
+    if (this.el.tMisRoute || !$('tTop')) return;
+    const b = document.createElement('b'); b.className = 'tb'; b.id = 'tMisRoute'; b.dataset.k = 'KeyN'; b.textContent = 'ROTA ◆'; b.style.display = 'none';
+    b.style.borderColor = '#ff5ad8'; b.style.color = '#ffb0ec';
+    $('tTop').appendChild(b); this.el.tMisRoute = b; try { Touch.bindBtn(b); } catch (e) { console.warn(e); }
+  },
+  place() {
+    const t = this.el.misTrk, m = $('msgs'); if (!t || !m) return;
+    if (document.body.classList.contains('touch')) { t.style.top = ''; return; }
+    t.style.top = Math.max(150, m.offsetTop + m.offsetHeight + 8) + 'px';
+  },
+  banner(title, sub, rew, col) { this.bq.push({ title, sub, rew, col }); },
+  tickBanner(dt) {
+    const B = this.el.misBanner; if (!B) return;
+    if (this.bT > 0) { this.bT -= dt; if (this.bT <= 0) B.classList.remove('on'); return; }
+    if (!this.bq.length || (G.state !== 'space' && G.state !== 'surface')) return;
+    const b = this.bq.shift();
+    B.style.setProperty('--bc', b.col || '#ffd36a');
+    B.innerHTML = `<div class="bt">${MIS.esc(b.title)}</div>${b.sub ? `<div class="bs">${MIS.esc(b.sub)}</div>` : ''}${b.rew ? `<div class="br">${MIS.esc(b.rew)}</div>` : ''}`;
+    B.classList.add('on'); this.bT = 4.2;
+  },
+  note(html, cls = 'info') {
+    const n = this.el.misNote; if (!n) return;
+    n.className = 'on ' + cls; n.innerHTML = html; clearTimeout(this.noteT);
+    this.noteT = setTimeout(() => { n.className = ''; }, 9000);
+  },
+  tip() {
+    setTimeout(() => {
+      if (Touch.enabled) G.msg('Dica: o rastreador à esquerda mostra o objetivo; ROTA ◆ no topo traça o caminho até ele.', 'info');
+      else G.msg('Dica: N traça a rota até o objetivo, B alterna a missão rastreada, T seleciona alvos e F atraca.', 'info');
+    }, 600);
+  },
+};
+
+// ---------- rádio: falas curtas que não pausam o jogo ----------
+const MisComms = {
+  q: [], cur: null, g: null, ptT: 0, t: 0,
+  say(who, text, o = {}) {
+    if (!text) return;
+    this.q.push({ who, text: MIS.fill(text, o.vars || Missions.liveVars()), nome: o.nome, dur: o.dur, t0: G.time, keep: !!o.keep });
+    if (this.q.length > 5) this.q.splice(0, this.q.length - 5);
+  },
+  drop() { this.q = this.q.filter(c => c.keep); if (this.cur && !this.cur.keep) { this.cur = null; const e = MisUI.el.misComms; if (e) e.classList.remove('on'); } }, // troca de cena: falas pendentes perdem o contexto
+  clear() { this.q.length = 0; this.cur = null; const e = MisUI.el.misComms; if (e) e.classList.remove('on'); },
+  tick(dt) {
+    const E = MisUI.el.misComms; if (!E) return;
+    if (G.state !== 'space' && G.state !== 'surface') return;
+    this.t += dt;
+    if (!this.cur) {
+      while (this.q.length && !this.q[0].keep && G.time - this.q[0].t0 > 25) this.q.shift(); // fala velha perde o sentido
+      if (!this.q.length) return;
+      const c = this.cur = this.q.shift(), C = MIS_CAST[c.who] || MIS_CAST.capanga; c.typed = 0; c.hold = 0;
+      this.g = this.g || E.querySelector('canvas').getContext('2d');
+      E.style.setProperty('--cc', C.cor);
+      E.querySelector('.cn').innerHTML = `${MIS.esc(c.nome || C.nome)}<small>${c.who === 'voce' ? '' : 'RÁDIO'}</small>`;
+      E.classList.add('on'); this.shown = -1;
+      MIS.sfx(() => Sfx.tone('sine', 1500, 1500, 0.05, 0.03));
+    }
+    const c = this.cur, n = c.text.length; c.typed = Math.min(n, c.typed + dt * 52);
+    const k = Math.floor(c.typed);
+    if (k !== this.shown) { this.shown = k; E.querySelector('.ct').innerHTML = MIS.esc(c.text.slice(0, k)) + '<span>' + MIS.esc(c.text.slice(k)) + '</span>'; }
+    this.ptT -= dt;
+    if (this.ptT <= 0) {
+      this.ptT = 1 / 15; const talk = k < n ? 0.35 + 0.65 * Math.abs(Math.sin(this.t * 17 + Math.sin(this.t * 6))) : 0;
+      this.g.save(); this.g.scale(0.5, 0.5); MisPortraits.draw(this.g, c.who, { t: this.t, talk, blink: (this.t % 3.7) < 0.12 }); this.g.restore();
+    }
+    if (k >= n) { c.hold += dt; if (c.hold > (c.dur || 2.4 + n * 0.035)) { this.cur = null; E.classList.remove('on'); } }
+  },
+};
+
+// ---------- diálogo cinematográfico (pausa o jogo, barras de cinema, retrato animado) ----------
+const MisDlg = {
+  q: [], cur: null, el: null, g: null, line: null, full: '', typed: 0, acc: 0, typing: false, optsOn: false, cardT: 0,
+  t: 0, blinkT: 2, blink: 0, glitch: 0, who: '', ptT: 0, shown: -1, camA: 0, focus: null, swapAfter: false, cv: new V3(),
+  init() {
+    const el = this.el = MisUI.el.misDlg; this.g = el.querySelector('canvas').getContext('2d');
+    el.addEventListener('click', e => {
+      if (!this.cur) return;
+      const o = e.target.closest('.opt'); if (o) { this.choose(+o.dataset.i); return; }
+      if (e.target.closest('.skip')) { this.skip(); return; }
+      this.advance();
+    });
+    addEventListener('keydown', e => {
+      if (!this.cur) return;
+      Input.pressed.delete(e.code); // com o diálogo aberto nenhuma tecla vaza para o jogo (esquiva, F, Esc...)
+      if (e.code === 'Space' || e.code === 'Enter' || e.code === 'NumpadEnter' || e.code === 'KeyF') { e.preventDefault(); this.advance(); }
+      else if (/^(Digit|Numpad)[1-4]$/.test(e.code)) this.choose(+e.code.slice(-1) - 1);
+      else if (e.code === 'Escape') this.skip();
+    });
+  },
+  // lines: lista de falas; o: { vars, onEnd, force, focus, wait, replay, tag }
+  play(lines, o = {}) { this.q.push({ lines: lines.slice(), vars: o.vars || Missions.liveVars(), onEnd: o.onEnd, force: !!o.force, focus: o.focus || null, wait: o.wait || 0, replay: !!o.replay, tag: o.tag || 'TRANSMISSÃO' }); },
+  busy() { return !!this.cur || this.q.length > 0; },
+  calm() {
+    const m = G.space; if (!m || !m.player || !m.player.alive || m.jump || m.entry) return false;
+    for (const o of m.ships) if (o !== m.player && o.alive && !o.disabled && o.target === m.player && o.pos.distanceTo(m.player.pos) < 1800) return false;
+    return true;
+  },
+  canStart(it) {
+    if (G.transitioning || it.wait > 0) return false;
+    const st = G.state;
+    if (it.replay) return st === 'paused' || st === 'space' || st === 'station';
+    if (it.force) return st === 'space' || st === 'station' || st === 'surface';
+    return st === 'station' || (st === 'space' && this.calm());
+  },
+  tick(dt) {
+    if (!this.cur && this.q.length) {
+      const it = this.q[0]; it.wait -= dt;
+      if (G.state === 'space' && it.wait <= 0) { it.waited = (it.waited || 0) + dt; if (it.waited > 20) it.force = true; } // não trava a história se os hostis não somem
+      if (this.canStart(it)) this.start(this.q.shift());
+    }
+    if (!this.cur) return;
+    this.t += dt;
+    if (this.cardT > 0) { this.cardT -= dt; if (this.cardT <= 0) { this.el.classList.remove('tcard'); this.next(); } }
+    if (this.typing) {
+      this.acc += dt * 46;
+      while (this.acc >= 1 && this.typed < this.full.length) {
+        this.acc -= 1; const ch = this.full[this.typed++];
+        if (ch === '.' || ch === '!' || ch === '?') this.acc -= 6; else if (ch === ',' || ch === ':') this.acc -= 2.5;
+        if (this.typed % 3 === 0 && ch !== ' ') { const v = (MIS_CAST[this.who] || MIS_CAST.capanga).voz; MIS.sfx(() => Sfx.tone('square', 520 * v + Math.random() * 90, 480 * v, 0.03, 0.014)); }
+      }
+      if (this.typed >= this.full.length) this.doneTyping();
+      this.paintText();
+    }
+    // retrato
+    this.blinkT -= dt; if (this.blinkT <= 0) { this.blink = 0.13; this.blinkT = rand(2.4, 5); } this.blink -= dt; this.glitch = Math.max(0, this.glitch - dt * 2.2);
+    this.ptT -= dt;
+    if (this.ptT <= 0 && this.who) {
+      this.ptT = 1 / 24; const talk = this.typing ? 0.35 + 0.65 * Math.abs(Math.sin(this.t * 17 + Math.sin(this.t * 6))) : 0;
+      MisPortraits.draw(this.g, this.who, { t: this.t, talk, blink: this.blink > 0, glitch: this.glitch });
+    }
+    // câmera de cinema: órbita lenta em volta da nave (ou do alvo da fala)
+    const m = G.space;
+    if (G.mode === m && m.player && m.player.alive) {
+      const tg = (this.focus && this.focus.alive) ? this.focus : m.player, r = tg.radius * (tg === m.player ? 4.4 : 3.1) + 26;
+      this.camA += dt * 0.07;
+      this.cv.set(Math.cos(this.camA) * r, r * 0.33, Math.sin(this.camA) * r).add(tg.pos);
+      camera.position.lerp(this.cv, 1 - Math.exp(-dt * 2.2)); camera.lookAt(tg.pos);
+      camera.fov = damp(camera.fov, 46, 2, dt); camera.updateProjectionMatrix();
+    }
+  },
+  start(it) {
+    this.cur = it; it.i = -1; it.prev = G.state; it.ctx = null;
+    if (G.state === 'station') { $('sStation').classList.add('hidden'); it.ctx = 'station'; }
+    else if (G.state === 'paused') { $('sPause').classList.add('hidden'); MisUI.el.sMis.classList.add('hidden'); it.ctx = 'paused'; }
+    G.state = 'dialog'; G.releaseLock(); HUD.show(false); MIS.sfx(() => Sfx.engine(0, false, false));
+    this.el.classList.add('on'); this.el.querySelector('.tag').textContent = it.replay ? 'REPRISE' : it.tag;
+    void this.el.offsetWidth; this.el.classList.add('show');
+    const m = G.space;
+    if (m && m.player) { const p = it.focus && it.focus.alive ? it.focus.pos : m.player.pos; this.camA = Math.atan2(camera.position.z - p.z, camera.position.x - p.x); }
+    this.focus = null; this.who = ''; this.next();
+  },
+  next() {
+    const it = this.cur; if (!it) return;
+    for (;;) {
+      it.i++;
+      if (it.i >= it.lines.length) { this.end(); return; }
+      const L = it.lines[it.i];
+      if (L.if && !L.if(it.vars)) continue;
+      if (L.fn && !it.replay) L.fn(it.vars);
+      if (L.card) { this.showCard(L.card); return; }
+      if (L.t) { this.show(L); return; }
+    }
+  },
+  show(L) {
+    const it = this.cur, C = MIS_CAST[L.w] || MIS_CAST.capanga;
+    this.line = L; this.full = MIS.fill(L.t, it.vars); this.typed = 0; this.acc = 0; this.typing = true; this.optsOn = false; this.shown = -1;
+    if (L.w !== this.who || L.glitch) { this.glitch = 1; MIS.sfx(() => Sfx.noise(0.12, 0.05, 3000, 800, 'bandpass', 2)); }
+    this.who = L.w; this.ptT = 0;
+    this.el.style.setProperty('--dc', C.cor); this.el.style.setProperty('--dg', MIS.c(C.cor, 0, 0.18));
+    this.el.querySelector('.nm').textContent = (L.w === 'voce' ? 'VOCÊ' : C.nome).toUpperCase();
+    this.el.querySelector('.pp').textContent = L.w === 'voce' ? (G.ship() ? G.ship().name : '') : C.papel;
+    this.el.querySelector('.opts').innerHTML = ''; this.el.querySelector('.nx').classList.remove('on');
+    const m = G.space;
+    this.focus = L.cam === 'alvo' ? it.focus : L.cam === 'eu' ? null : this.focus;
+    if (m && m.player && L.cam) { const p = (this.focus && this.focus.alive ? this.focus : m.player).pos; this.camA = Math.atan2(camera.position.z - p.z, camera.position.x - p.x); }
+    this.paintText();
+  },
+  paintText() {
+    if (this.typed === this.shown) return; this.shown = this.typed;
+    this.el.querySelector('.say').innerHTML = MIS.esc(this.full.slice(0, this.typed)) + '<span>' + MIS.esc(this.full.slice(this.typed)) + '</span>';
+  },
+  doneTyping() {
+    this.typing = false; this.typed = this.full.length; this.paintText();
+    const L = this.line;
+    if (L && L.o) {
+      this.optsOn = true;
+      this.el.querySelector('.opts').innerHTML = L.o.map((o, i) => `<span class="opt" data-i="${i}"><b>${i + 1}</b>${MIS.esc(MIS.fill(o.t, this.cur.vars))}</span>`).join('');
+    } else this.el.querySelector('.nx').classList.add('on');
+  },
+  showCard(c) {
+    const it = this.cur;
+    this.el.querySelector('.cardx .ct').textContent = MIS.fill(c.t, it.vars);
+    this.el.querySelector('.cardx .cs').textContent = MIS.fill(c.s || '', it.vars);
+    this.el.classList.add('tcard'); this.cardT = c.d || 2.8; this.typing = false;
+    MIS.sfx(() => { Sfx.tone('sine', 110, 55, 1.6, 0.12); Sfx.noise(1.2, 0.05, 400, 2400, 'bandpass', 1.5); });
+  },
+  advance() {
+    if (!this.cur) return;
+    if (this.cardT > 0) { this.cardT = Math.min(this.cardT, 0.05); return; }
+    if (this.typing) { this.typed = this.full.length; this.doneTyping(); return; }
+    if (this.optsOn) return;
+    this.next();
+  },
+  choose(i) {
+    const it = this.cur, L = this.line; if (!it || !this.optsOn || !L || !L.o || !L.o[i]) return;
+    const o = L.o[i]; MIS.sfx(() => Sfx.ui());
+    if (o.f && !it.replay) o.f(it.vars);
+    it.lines.splice(it.i + 1, 0, { w: 'voce', t: o.t }, ...(o.r || []));
+    this.optsOn = false; this.next();
+  },
+  skip() { // pula até a próxima escolha (ou até o fim), mas executa os efeitos das falas puladas
+    const it = this.cur; if (!it) return;
+    if (this.optsOn) return;
+    this.el.classList.remove('tcard'); this.cardT = 0;
+    for (let j = it.i + 1; j < it.lines.length; j++) {
+      const L = it.lines[j];
+      if (L.if && !L.if(it.vars)) continue;
+      if (L.o) { it.i = j - 1; this.next(); return; }
+      if (L.fn && !it.replay) L.fn(it.vars);
+    }
+    it.i = it.lines.length; this.end();
+  },
+  end() {
+    const it = this.cur; if (!it) return;
+    this.cur = null; this.line = null; this.typing = false; this.optsOn = false;
+    if (it.onEnd && !it.replay) { try { it.onEnd(it.vars); } catch (e) { console.error(e); } }
+    // se já há outra conversa pronta, emenda sem sair do modo cinema
+    if (this.q.length && !it.replay) { const nx = this.q[0]; nx.wait = 0; if (nx.force || it.prev === 'station' || this.calm()) { this.q.shift(); nx.prev = it.prev; nx.ctx = it.ctx; this.cur = nx; nx.i = -1; this.el.querySelector('.tag').textContent = nx.tag; this.next(); return; } }
+    this.el.classList.remove('show', 'tcard'); setTimeout(() => { if (!this.cur) this.el.classList.remove('on'); }, 400);
+    G.state = it.prev;
+    if (it.ctx === 'station') { $('sStation').classList.remove('hidden'); Station.render(); }
+    else if (it.ctx === 'paused') { HUD.show(true); MisLog.open(true); }
+    else if (it.prev === 'space' || it.prev === 'surface') { HUD.show(true); requestLock(); }
+    if (this.swapAfter) { this.swapAfter = false; MisStory.swapShip(); }
+  },
+};
+
+// =====================================================================
+//  A DÍVIDA — o capitão deve a nave ao agiota Bartolomeu "Juros" Carcará
+// =====================================================================
+const MIS_DEBT = { total: 250000, period: 900, first: 1500, rate: 0.01, fee: 0.1, inst: 0.02 };
+const MIS_DEBT_LN = {
+  aviso: 'Lembrete amigável: a sua parcela de ₡ {x} vence em dois minutos de voo. "Amigável" é força de expressão.',
+  emdia: ['Parcela em dia. O Carcará manda um abraço. Um abraço protocolar.', 'Pagamento recebido no prazo. Que tédio. Continue assim.', 'Em dia de novo? Assim eu vou ter que demitir os cobradores.'],
+  atraso1: 'Atrasou, capitão? Que pena. Mandei uns rapazes conversarem com você. Eles conversam com as mãos.',
+  atrasoN: ['Mais uma parcela atrasada. Meus rapazes estão ficando criativos. Eu não recomendo criatividade.', 'O senhor está colecionando atrasos. Eu coleciono devedores. Adivinha quem tem a coleção maior.', 'Atraso de novo. Os juros agradecem. Os cobradores mais ainda.'],
+  cobradores: ['Esses são o Pé-de-Cabra e os amigos dele. Seja educado: eles cobram juros por tiro.', 'Cobrança a domicílio, capitão. O domicílio é a sua nave.', 'Eu mandaria flores, mas flores não cobram juros.', 'Considere isto uma renegociação. Com mísseis.'],
+  quitouAtraso: 'Pagamento recebido. Chamei os rapazes de volta. Eles ficaram tristes, mas passa.',
+  m75: 'Um quarto da dívida pago. Estou orgulhoso. E um pouco preocupado com o meu fluxo de caixa.',
+  m50: 'Metade! O senhor está me fazendo perder um ótimo cliente.',
+  m25: 'Faltam só 25%. Já estou ensaiando o discurso de despedida. Vou chorar. De prejuízo.',
+  frases: ['"Dinheiro não traz felicidade. Mas os juros trazem muita."', '"Eu não sou agiota. Sou um entusiasta do crédito."', '"Todo mundo tem um preço. O seu, por acaso, é parcelado."', '"Ameaça é uma palavra feia. Prefiro cláusula contratual."', '"O vácuo é frio, capitão. Mais frio só o meu coração na data de vencimento."'],
+  nomes: ['Pé-de-Cabra', 'Juca Marreta', 'Dona Penhora', 'Boletinho', 'Seu Protesto', 'Cartório', 'Multa', 'Agiotinha', 'Calote', 'Taxinha'],
+};
+const MisDebt = {
+  d: null, colT: 60, pending: [],
+  init(gd) {
+    if (!gd.debt) {
+      const old = (gd.playTime || 0) > 30, earned = (gd.stats && gd.stats.earned) || 0;
+      const total = old ? Math.max(60000, Math.round((MIS_DEBT.total - earned) / 1000) * 1000) : MIS_DEBT.total;
+      gd.debt = { v: 1, total, bal: total, inst: this.instFor(total), due: (gd.playTime || 0) + MIS_DEBT.first, paid: 0, late: 0, strikes: 0, ms: 0, done: false, frozen: false, old, warned: false, interest: 0, paidTotal: 0, hist: [] };
+    }
+    this.d = gd.debt; this.colT = rand(50, 80);
+  },
+  instFor(total) { return Math.max(2500, Math.round(total * MIS_DEBT.inst / 500) * 500); },
+  active() { const D = this.d; return D && !D.done && !D.frozen; },
+  need() { const D = this.d; return Math.max(0, Math.min(D.inst, D.bal) - D.paid); },
+  left() { return this.d.due - G.d.playTime; },
+  tick(dt) {
+    if (!this.active()) return;
+    const D = this.d, st = G.state; if (st !== 'space' && st !== 'surface') return;
+    const left = this.left();
+    if (!D.warned && left < 120 && this.need() > 0) { D.warned = true; MisComms.say('carcara', MIS.fill(MIS_DEBT_LN.aviso, { x: fmt(this.need()) })); G.msg(`Parcela da dívida vence em 2 min: ₡${fmt(this.need())}. Pague em qualquer Porto Livre (aba DÍVIDA).`, 'warn'); }
+    if (left <= 0) this.period();
+  },
+  period() {
+    const D = this.d, need = this.need();
+    const juros = Math.round(D.bal * MIS_DEBT.rate); D.bal += juros; D.interest += juros;
+    if (need <= 0) { G.msg(`Parcela em dia. Juros do período: ₡${fmt(juros)}.`, 'info'); MisComms.say('carcara', pickR(MIS_DEBT_LN.emdia)); }
+    else {
+      const fee = Math.round(need * MIS_DEBT.fee / 50) * 50; D.bal += fee; D.late += need + fee; D.strikes++;
+      this.colT = Math.min(this.colT, 25);
+      G.msg(`PARCELA ATRASADA: ₡${fmt(need)} + multa de ₡${fmt(fee)}. O Carcará mandou cobradores.`, 'warn'); MIS.sfx(() => Sfx.alarm());
+      MisComms.say('carcara', D.strikes === 1 ? MIS_DEBT_LN.atraso1 : pickR(MIS_DEBT_LN.atrasoN));
+      Bus.emit('debt:late', D.strikes);
+    }
+    D.paid = 0; D.due += MIS_DEBT.period; D.warned = false; G.save();
+  },
+  pay(x) {
+    const D = this.d, gd = G.d; if (!D || D.done) return 0;
+    x = Math.floor(Math.min(x, gd.credits, D.bal)); if (x <= 0) { MIS.sfx(() => Sfx.deny()); return 0; }
+    gd.credits -= x; D.bal -= x; D.paidTotal += x;
+    const toLate = Math.min(D.late, x); D.late -= toLate; D.paid += x - toLate;
+    D.hist.unshift({ t: Math.round(gd.playTime), v: x }); if (D.hist.length > 8) D.hist.length = 8;
+    MIS.sfx(() => Sfx.coin());
+    if (toLate > 0 && D.late <= 0 && D.strikes) { D.strikes = 0; this.callOff(); MisUI.note('<b>Atraso quitado.</b> O Carcará chamou os cobradores de volta. "Eles ficaram tristes, mas passa."', 'good'); this.pending.push(['carcara', MIS_DEBT_LN.quitouAtraso]); }
+    Bus.emit('debt:paid', x, D.bal);
+    this.milestones();
+    if (D.bal <= 0) this.payoff(false);
+    return x;
+  },
+  milestones() {
+    const D = this.d, f = D.bal / D.total, marks = [[0.75, 1, 'm75', 25], [0.5, 2, 'm50', 50], [0.25, 4, 'm25', 75]];
+    for (const [lim, bit, k, pct] of marks) if (f <= lim && !(D.ms & bit) && D.bal > 0) {
+      D.ms |= bit; MisUI.banner(`${pct}% DA DÍVIDA PAGA`, 'Bartolomeu Carcará está levemente preocupado.', '', '#ffcf5a'); this.pending.push(['carcara', MIS_DEBT_LN[k]]);
+      if (G.state === 'station') MisUI.note(`<b>${pct}% da dívida paga!</b> ${MIS.esc(MIS_DEBT_LN[k])}`, 'good');
+    }
+  },
+  payoff(viaStory) {
+    const D = this.d; D.bal = 0; D.late = 0; D.strikes = 0; D.done = true; D.doneAt = Math.round(G.d.playTime);
+    Missions.d.feitos.quitada = D.doneAt; this.callOff(); Bus.emit('debt:cleared');
+    Missions.log({ title: 'Dívida com o Carcará', ok: true, r: 'QUITADA' });
+    MisUI.banner('DÍVIDA QUITADA', 'A nave agora é sua de verdade.', `₡ ${fmt(D.total)} pagos ao Carcará`, '#8dff7a');
+    if (!viaStory) MisDlg.play(STORY_LN.quitada, { vars: Missions.liveVars(), tag: 'BANCO FRATERNO DO VÁCUO' });
+    G.save();
+  },
+  freeze() { const D = this.d; D.frozen = true; D.late = 0; D.strikes = 0; this.callOff(); G.save(); },
+  callOff() { // os cobradores recebem uma ligação e vão embora
+    const m = G.space; if (!m || !m.ships) return;
+    for (const s of m.ships.slice()) if (s.alive && s.misRole === 'cobrador') { FX.ring(s.pos, 80, 0x9ad8ff, 1); m.despawn(s); }
+  },
+  // cobradores caçando o devedor atrasado
+  spaceTick(mode, dt) {
+    if (!this.active()) return;
+    if (this.pending.length && !MisDlg.cur) { const [w, t] = this.pending.shift(); MisComms.say(w, t); }
+    const D = this.d; if (!D.strikes) return;
+    this.colT -= dt; if (this.colT > 0) return;
+    this.colT = rand(150, 220) / (1 + 0.15 * D.strikes);
+    if (mode.station_safe() || mode.ships.length > 14 || mode.jump) { this.colT = 20; return; }
+    const n = clamp(1 + D.strikes, 2, 4), p = mode.player; p.fwd(MIS.v1);
+    const c = MIS.v2.copy(p.pos).addScaledVector(MIS.v1, -rand(900, 1300)).add(randDir(MIS.v3).multiplyScalar(300)).clone();
+    const grp = mode.spawnGroup('cacador', n, c, true);
+    for (const s of grp) {
+      s.name = `Cobrador "${pickR(MIS_DEBT_LN.nomes)}" · Carcará`; s.misRole = 'cobrador';
+      const k = 1 + 0.2 * D.strikes; s.maxHull *= k; s.hull = s.maxHull; s.maxShield *= k; s.shield = s.maxShield; s.dmgMul *= 1 + 0.1 * D.strikes;
+    }
+    G.msg(`Cobradores do Carcará saltaram atrás de você (${n} naves). Pague o atrasado num Porto Livre para cancelar a cobrança.`, 'warn');
+    MisComms.say('carcara', pickR(MIS_DEBT_LN.cobradores));
+  },
+  hud() {
+    const D = this.d, E = MisUI.el.misDebt; if (!E || !D) return '';
+    if (D.done) return '<span class="ok">DÍVIDA QUITADA ✓</span>';
+    const pct = (1 - D.bal / D.total) * 100, touch = Touch.enabled;
+    const val = touch && D.bal >= 10000 ? (D.bal / 1000).toFixed(1).replace('.', ',') + ' mil' : fmt(D.bal);
+    let h = `DÍVIDA <b>₡ ${val}</b>`;
+    if (D.frozen) h += '<br><span class="dim">renegociada · sem parcelas</span>';
+    else if (D.late > 0) h += `<br><span class="late">ATRASADA ₡ ${fmt(D.late)}${touch ? '' : ' · cobradores!'}</span>`;
+    else { const need = this.need(); h += need > 0 ? `<br>parcela ₡ ${fmt(need)} · ${MIS.clock(this.left())}` : `<br><span class="ok">parcela paga</span> · ${MIS.clock(this.left())}`; }
+    if (!touch) h += `<div class="db"><i style="width:${pct.toFixed(1)}%"></i></div>`;
+    return h;
+  },
+  // aba DÍVIDA da estação
+  tab: {
+    id: 'divida',
+    get label() { return MisDebt.d && MisDebt.d.late > 0 ? 'DÍVIDA ⚠' : 'DÍVIDA'; },
+    render() {
+      const D = MisDebt.d, gd = G.d, r = new RNG(hash(Math.floor(gd.playTime / 60), 'frase'));
+      let h = `<div class="dvbox"><img src="${MisPortraits.url('carcara')}" alt="Carcará"><div style="flex:1;min-width:0">`;
+      h += '<div class="dim" style="font-size:11px;letter-spacing:2px">BANCO FRATERNO DO VÁCUO · CONTRATO DA NAVE</div>';
+      if (D.done) {
+        h += `<div class="dvbig" style="color:#8dff7a">QUITADA ✓</div><p>Você pagou ₡ ${fmt(D.total)} ao Carcará (₡ ${fmt(D.interest)} só de juros). A nave é sua de verdade. O Carcará manda dizer que "a porta do cofre está sempre aberta". Para entradas.</p></div></div>`;
+        return h;
+      }
+      const pct = 1 - D.bal / D.total;
+      h += `<div class="dvbig">₡ ${fmt(D.bal)}</div><div class="dvbar"><i style="width:${(pct * 100).toFixed(1)}%"></i></div>`;
+      h += `<div class="dim" style="font-size:12px">${Math.floor(pct * 100)}% pago de ₡ ${fmt(D.total)} · juros acumulados ₡ ${fmt(D.interest)}${D.frozen ? '' : ' · 1% a cada 15 min de voo'}</div>`;
+      if (D.frozen) h += '<p class="good">Renegociada à força: sem juros, sem parcelas, sem cobradores. Pague quando quiser. Se quiser.</p>';
+      else {
+        const need = MisDebt.need();
+        if (D.late > 0) h += `<p class="bad" style="font-weight:600">ATRASADO: ₡ ${fmt(D.late)} · ${D.strikes} atraso(s) · cobradores na sua cola (mais fortes a cada atraso)</p>`;
+        h += `<p>Parcela deste período: <b style="color:#ffcf5a">₡ ${fmt(Math.min(D.inst, D.bal))}</b> ${need <= 0 ? '<span class="good">✓ paga</span>' : `(faltam ₡ ${fmt(need)})`} · vence em <b>${MIS.clock(MisDebt.left())}</b> de voo. Tempo atracado não conta.</p>`;
+      }
+      h += '</div></div><div style="margin-top:8px">';
+      const can = gd.credits, btn = (a, txt, ok) => `<span class="btn ${ok ? '' : 'dis'}" data-a="dPay:${a}">${txt}</span>`;
+      if (D.late > 0) h += btn('late', `PAGAR ATRASADO ₡ ${fmt(D.late)}`, can > 0);
+      if (!D.frozen && MisDebt.need() > 0) h += btn('inst', `PAGAR PARCELA ₡ ${fmt(MisDebt.need())}`, can > 0);
+      h += btn('1000', '₡ 1.000', can >= 1000 && D.bal >= 1000) + btn('5000', '₡ 5.000', can >= 5000 && D.bal >= 5000) + btn('25000', '₡ 25.000', can >= 25000 && D.bal >= 25000);
+      h += btn('all', `TUDO O QUE TENHO (₡ ${fmt(Math.min(can, D.bal))})`, can > 0);
+      if (can >= D.bal) h += `<span class="btn" data-a="dPay:quit" style="border-color:#8dff7a;color:#8dff7a">QUITAR TUDO (₡ ${fmt(D.bal)})</span>`;
+      h += '</div>';
+      h += `<p class="dim" style="font-size:12px;margin-top:10px">${r.p(MIS_DEBT_LN.frases)} — B. Carcará</p>`;
+      if (D.hist.length) h += '<p class="dim" style="font-size:12px">Últimos pagamentos: ' + D.hist.slice(0, 5).map(x => `₡ ${fmt(x.v)}`).join(' · ') + '</p>';
+      return h;
+    },
+    act(cmd, x) {
+      if (cmd !== 'dPay') return false;
+      const D = MisDebt.d; if (!D || D.done) return true;
+      const v = x === 'late' ? D.late : x === 'inst' ? MisDebt.need() : x === 'all' ? G.d.credits : x === 'quit' ? D.bal : +x;
+      const paid = MisDebt.pay(v);
+      if (paid > 0 && !D.done && !MisUI.el.misNote.classList.contains('good')) MisUI.note(`Pagamento de <b>₡ ${fmt(paid)}</b> registrado. Saldo: ₡ ${fmt(D.bal)}.`, 'info');
+      return true;
+    },
+  },
+};
+
+// =====================================================================
+//  NÚCLEO DAS MISSÕES: estado salvo, etapas, alvos, eventos
+// =====================================================================
+const MIS_KINDS = {
+  cacada: { nome: 'CAÇADA', ico: '◎', cor: '#ff6a4a' },
+  contrabando: { nome: 'CONTRABANDO', ico: '▣', cor: '#ff5ad8' },
+  roubo: { nome: 'ROUBO DE NAVE', ico: '◆', cor: '#ffd23a' },
+  posto: { nome: 'ATAQUE A POSTO', ico: '▲', cor: '#ff8a5a' },
+  artefato: { nome: 'RELÍQUIA', ico: '◈', cor: '#d0a0ff' },
+  resgate: { nome: 'SALVAMENTO', ico: '✚', cor: '#6fe3ff' },
+  comboio: { nome: 'ASSALTO A COMBOIO', ico: '◉', cor: '#8dff7a' },
+  historia: { nome: 'HISTÓRIA', ico: '✦', cor: '#ffd36a' },
+};
+const MRT = new Map(); // estado de execução (naves, objetos 3D) — nunca vai para o save
+
+// protege uma nave: piso de casco, escala de dano, imunidade (usado em alvos de captura, aliados, personagens)
+function misGuard(s, o) {
+  const prev = s.damage;
+  s.damage = function (amt, src, pt) {
+    if (!this.alive) return;
+    if (o.immune && o.immune(this)) { if (pt) FX.sparks(pt, COL.shield, 4, 20, 1); return; }
+    if (o.scale) amt *= o.scale(this, src);
+    if (o.floor != null && !this.disabled) {
+      const f = this.maxHull * o.floor, sh = this.shield > 0 ? this.shield : 0;
+      if (this.hull - (amt - sh) < f) { prev.call(this, Math.max(0, sh + this.hull - f), src, pt); if (this.alive && o.onFloor) o.onFloor(this); return; }
+    }
+    prev.call(this, amt, src, pt);
+  };
+}
+// derruba o reator a 18% do casco (para poder abordar com F)
+function misCaptureGuard(s, story, pre) {
+  s.canDisable = true;
+  misGuard(s, {
+    immune: story ? (x => x.disabled) : null, scale: pre || null, floor: 0.18,
+    onFloor: x => { if (!x.disabled) { x.disable(); if (story) { x.disT = 1e9; G.msg(`${x.name} está à deriva, sem reator. Encoste e aperte [F] para abordar.`, 'good'); } } },
+  });
+}
+
+const Missions = {
+  d: null, slowT: 0, trkT: 0, confirm: null,
+  fresh() { return { v: 1, nextId: 1, active: [], story: { ch: 0, m: null, started: false, done: false, flags: {}, base: null }, tracked: 'story', board: null, log: [], rep: 0, auto: null, feitos: {}, tips: {} }; },
+  init(gd) {
+    if (!gd.missions || gd.missions.v !== 1) gd.missions = this.fresh();
+    this.d = gd.missions; MRT.clear(); this.confirm = null;
+    const S = this.d.story; if (S.m && S.m.status !== 'ativa') S.m = null;
+  },
+  all() { const out = []; const S = this.d && this.d.story; if (S && S.m && S.m.status === 'ativa') out.push(S.m); if (this.d) for (const m of this.d.active) if (m.status === 'ativa') out.push(m); return out; },
+  stage(m) { return m && m.stages[m.st]; },
+  key(m) { return m.id + ':' + m.st; },
+  rt(m) { let R = MRT.get(m.id); if (!R || R.st !== m.st) { R = { st: m.st, ships: [] }; MRT.set(m.id, R); } return R; },
+  kindOf(m) { return MIS_KINDS[m.kind] || MIS_KINDS.historia; },
+  trackedM() { const ms = this.all(); return ms.find(m => (m.story ? 'story' : m.id) === this.d.tracked) || ms[0] || null; },
+  titleOf(m) { return m.story ? `Cap. ${m.ch + 1} · ${m.title}` : m.title; },
+  liveVars(extra) {
+    const D = MisDebt.d, h = G.d && G.ship();
+    const v = { nave: h ? h.name : 'sua nave', divida: D ? fmt(D.bal) : '0', parcela: D ? fmt(D.inst) : '0', novo: !(D && D.old) };
+    const S = this.d && this.d.story; if (S && S.m) Object.assign(v, S.m.vars);
+    return Object.assign(v, extra || {});
+  },
+  locOf(m) { const st = this.stage(m); if (!st) return null; const H = MisStage[st.k]; if (H && H.loc) return H.loc(m, st); return st.g != null ? { g: st.g, s: st.s } : null; },
+  inSys(st) { return st.g === G.d.g && st.s === G.d.s; },
+  // ---------- ciclo de etapas ----------
+  enter(m) { const st = this.stage(m); if (!st) return this.complete(m); const H = MisStage[st.k]; this.rt(m); if (H.enter) H.enter(m, st); },
+  advance(m) {
+    if (m.status !== 'ativa') return;
+    const st = this.stage(m); if (st) { st.done = true; const H = MisStage[st.k]; if (H.leave) H.leave(m, st); }
+    m.st++; this.trkT = 0;
+    if (m.st >= m.stages.length) { this.complete(m); return; }
+    this.enter(m); G.save();
+  },
+  complete(m) {
+    if (m.status !== 'ativa') return; m.status = 'ok';
+    if (m.story) { MisStory.chapterDone(m); return; }
+    const r = m.reward; G.d.credits += r; G.d.stats.earned += r; this.d.rep++;
+    this.d.active = this.d.active.filter(x => x !== m); if (this.d.tracked === m.id) this.d.tracked = 'story';
+    this.log({ title: m.title, kind: m.kind, ok: true, r: '+₡ ' + fmt(r) });
+    const K = this.kindOf(m); MIS.fanfare(true);
+    if (G.state !== 'station' && G.state !== 'dialog') MisUI.banner('CONTRATO CONCLUÍDO', `${K.nome} · ${m.title}`, `+ ₡ ${fmt(r)}`, K.cor);
+    G.msg(`Contrato concluído: ${m.title}. ₡${fmt(r)} na conta, sem recibo.`, 'good');
+    if (G.state === 'station') { MisUI.note(`<b>Contrato concluído:</b> ${MIS.esc(m.title)} · <span class="good">+₡ ${fmt(r)}</span>`, 'good'); Station.render(); }
+    Bus.emit('mission:done', m); G.save();
+  },
+  fail(m, why, quiet) {
+    if (m.status !== 'ativa') return;
+    if (m.story) { G.msg(why, 'warn'); return; } // a história nunca falha: só volta uma etapa
+    m.status = 'falha'; this.d.active = this.d.active.filter(x => x !== m); if (this.d.tracked === m.id) this.d.tracked = 'story';
+    this.log({ title: m.title, kind: m.kind, ok: false, r: why });
+    if (!quiet) { MisUI.banner('CONTRATO FALHOU', m.title, why, '#ff4d3a'); MIS.fanfare(false); G.msg(`Contrato perdido: ${m.title}. ${why}`, 'warn'); }
+    if (G.state === 'station') { MisUI.note(`<b>Contrato perdido:</b> ${MIS.esc(m.title)} — ${MIS.esc(why)}`, 'warn'); }
+    Bus.emit('mission:failed', m, why); G.save();
+  },
+  log(e) { e.t = Math.round(G.d.playTime); this.d.log.unshift(e); if (this.d.log.length > 30) this.d.log.length = 30; },
+  dispatch(ev, ...a) {
+    for (const m of this.all()) { const st = this.stage(m); const H = st && MisStage[st.k]; if (H && H[ev]) H[ev](m, st, ...a); }
+  },
+  mine(m, s) { return s && s.misKey === this.key(m); },
+  // ---------- naves de missão ----------
+  capType(fac) { // tipo de nave capital do agente Naves (cruzador da Patrulha, nave-mãe pirata, colosso mercante)
+    const ks = Object.keys(SHIP_TYPES).filter(k => SHIP_TYPES[k].capital);
+    if (!ks.length || typeof SpaceMode.prototype.spawnCapital !== 'function') return 'leviata';
+    const pref = { patrulha: 'cruzador', pirata: 'matriarca', mercante: 'colosso' }[fac];
+    return pref && SHIP_TYPES[pref] && SHIP_TYPES[pref].capital ? pref : ks.sort((a, b) => SHIP_TYPES[b].radius - SHIP_TYPES[a].radius)[0];
+  },
+  hangarMax() { return G.hangarMax || 6; },
+  // texto do objetivo para uma capital do agente Naves (subsistemas, eclusa, abordagem)
+  capText(cap, label) {
+    const M = G.space, here = M && G.mode === M && M.player;
+    if (M && M.boarding && M.boarding.ship === cap) return { o: `Abordagem em curso: aguente perto da eclusa da ${label}`, h: 'Caças de defesa a caminho', p: M.boarding.t / M.boarding.dur };
+    if (cap.boardable) return { o: `ABORDE a ${label} pela ECLUSA [F]${here && cap.airlockPos ? ' · ' + fmtDist(cap.airlockPos.distanceTo(M.player.pos)) : ''}`, h: 'Fique perto da eclusa até a tomada terminar' };
+    if (cap.disabled) return { o: `ABORDE a ${label}! [F] colado nela` };
+    const d = here ? ' · ' + fmtDist(cap.pos.distanceTo(M.player.pos)) : '';
+    if (!cap.subs || !cap.subsAlive) return { o: `Desative a ${label} e tome posse dela${d}` };
+    const c = k => `${cap.subsAlive(k)}/${cap.subsTotal(k)}`; let tot = 0, dead = 0;
+    for (const sb of cap.subs) if (sb.kind === 'escudo' || sb.kind === 'motor' || sb.kind === 'torreta') { tot++; if (!sb.alive) dead++; }
+    return { o: `Neutralize a ${label}${d}`, h: `Escudos ${c('escudo')} · motores ${c('motor')} · torretas ${c('torreta')} · mire com ${Touch.enabled ? 'ALVO' : 'T'}`, p: tot ? dead / tot : null };
+  },
+  capMark(cap, label, col) {
+    const P = G.space.player.pos, q = cap.boardable && cap.airlockPos ? cap.airlockPos : cap.pos;
+    Markers.add(q, `◆ ${cap.boardable ? 'ECLUSA · ' : cap.disabled ? 'ABORDAR · ' : ''}${label} · ${fmtDist(q.distanceTo(P))}`, col, true, 'mis');
+  },
+  makeCapital(mode, f, pos, story, pre) {
+    if (typeof mode.spawnCapital === 'function') {
+      try {
+        const t = SHIP_TYPES[f.type] && SHIP_TYPES[f.type].capital ? f.type : this.capType(f.fac);
+        const s = t !== 'leviata' ? mode.spawnCapital(t, f.fac, pos, { name: f.name, escorts: 0, warp: true }) : null;
+        if (s && s.pos) { if (f.name) s.name = f.name; s.misNative = true; return s; }
+      } catch (e) { console.warn('spawnCapital falhou, usando nave grande comum', e); }
+    }
+    // reserva: uma Leviatã gigante, reforçada, com captura por desativação normal
+    const s = mode.makeNPC('leviata', f.fac, pos, f.name);
+    const k = 5; s.root.scale.setScalar(k); s.radius *= k; s.bigTarget = true;
+    s.maxHull *= 4.5; s.hull = s.maxHull; s.maxShield *= 2.5; s.shield = s.maxShield; s.dmgMul *= 1.15; s.missiles += 6;
+    misCaptureGuard(s, story, pre);
+    return s;
+  },
+  spawnFoe(mode, m, st, f, i, pos) {
+    if (!SHIP_TYPES[f.type]) f.type = 'corsario';
+    const s = f.capital ? this.makeCapital(mode, f, pos, m.story) : mode.makeNPC(f.type, f.fac, pos, f.name);
+    s.misId = m.id; s.misKey = this.key(m); s.misIdx = i; s.misRole = f.role;
+    if (f.hp && f.hp !== 1 && !f.capital) { s.maxHull *= f.hp; s.hull = s.maxHull; s.maxShield *= f.hp; s.shield = s.maxShield; }
+    if (f.noFlee && s.ai) s.ai.fled = true;
+    if (f.capture && !f.capital) misCaptureGuard(s, m.story);
+    if (f.prot && MIS_PROT[f.prot]) MIS_PROT[f.prot](s, m, st);
+    return s;
+  },
+  // nasce um grupo: o primeiro alvo lidera, as escoltas o seguem em formação
+  spawnFoes(mode, m, st, center, pick, warp) {
+    const R = this.rt(m), out = []; let leader = null, n = 0;
+    st.foes.forEach((f, i) => {
+      if (st.dead[i] || !pick(f, i)) return;
+      const p = MIS.v3.copy(center); if (n) p.add(randDir(MIS.v2).multiplyScalar(60 + n * 30));
+      const s = this.spawnFoe(mode, m, st, f, i, p); n++;
+      if (leader && f.role === 'escolta' && s.ai) { s.ai.leader = leader; s.ai.offset.set((n % 2 ? 1 : -1) * (40 + n * 15), rand(-10, 10), 40 + n * 20); s.quat.copy(leader.quat); }
+      if (!leader && f.role !== 'escolta') leader = s;
+      if (warp) { FX.ring(s.pos, 80 + s.radius * 3, 0x9ad8ff, 1); FX.flash(s.pos, 20000, 0x9ad8ff); }
+      out.push(s); R.ships.push(s);
+    });
+    if (warp && out.length) MIS.sfx(() => Sfx.jumpBoom());
+    return out;
+  },
+  nearest(list, P) { let b = null, bd = 1e12; for (const s of list) if (s && s.alive) { const d = s.pos.distanceToSquared(P); if (d < bd) { bd = d; b = s; } } return b; },
+  ensureSpawn(mode) {
+    for (const m of this.all()) {
+      const st = this.stage(m), H = st && MisStage[st.k]; if (!H) continue;
+      const R = this.rt(m), here = this.inSys(st);
+      if (H.arrive && !R.arrived) { R.arrived = true; H.arrive(m, st, mode, here); }
+      if (H.spawn && here && !R.spawned) { R.spawned = true; H.spawn(m, st, mode, R); }
+    }
+  },
+  // ---------- texto do objetivo ----------
+  objText(m) {
+    const st = this.stage(m); if (!st) return { o: '' };
+    const H = MisStage[st.k], L = this.locOf(m);
+    if (L && !MIS.here(L) && !(H.anywhere)) {
+      const far = H.far ? H.far(m, st) : `Vá para ${MIS.sysN(L.g, L.s)}`;
+      return { o: far, h: this.hopHint(L) };
+    }
+    return H.text ? H.text(m, st) : { o: '' };
+  },
+  hopHint(L) {
+    const r = G.d.route, n = MisRoute.next(L), touch = Touch.enabled;
+    if (L.g !== G.d.g) return `Outra galáxia: ${Universe.galaxy(L.g).nome}`;
+    const h = MisRoute.hopsTo(L), hs = h > 0 ? `${h} salto${h > 1 ? 's' : ''}` : '';
+    if (n && n.err) return n.err;
+    if (n && r && r.g === n.g && r.s === n.s) return `${touch ? 'SALTO' : '[J] saltar'} → ${MIS.sysN(n.g, n.s)} · ${hs}`;
+    return `${touch ? 'ROTA ◆ no topo' : '[N] rota automática'} · ${hs}`;
+  },
+  dist(P, q) { return fmtDist(P.distanceTo(q)); },
+  // ---------- ações do jogador ----------
+  autoRoute() {
+    const m = this.trackedM(); if (!m) { G.msg('Nenhuma missão ativa. Pegue contratos no quadro de qualquer Porto Livre.', 'info'); return; }
+    const L = this.locOf(m); if (!L) { G.msg('O objetivo atual não exige viagem.', 'info'); return; }
+    const n = MisRoute.next(L);
+    if (!n) { G.msg(`Você já está em ${MIS.sysN(L.g, L.s)}. Siga o marcador ◆.`, 'info'); return; }
+    if (n.err) { G.msg(n.err, 'warn'); MIS.sfx(() => Sfx.deny()); return; }
+    G.d.route = { g: n.g, s: n.s }; this.d.auto = { g: L.g, s: L.s }; MIS.sfx(() => Sfx.ui());
+    const h = MisRoute.hopsTo(L);
+    G.msg(`Rota automática: ${MIS.sysN(n.g, n.s)}${h > 1 ? ` (${h} saltos até ${MIS.sysN(L.g, L.s)})` : ''}. Afaste-se de planetas e ${Touch.enabled ? 'toque em SALTO' : 'aperte J'}.`, 'info');
+  },
+  cycleTrack() {
+    const ms = this.all(); if (ms.length < 2) { if (ms.length) G.msg('Só há uma missão ativa.', 'info'); return; }
+    const cur = this.trackedM(), i = ms.indexOf(cur), nx = ms[(i + 1) % ms.length];
+    this.d.tracked = nx.story ? 'story' : nx.id; this.trkT = 0; MIS.sfx(() => Sfx.ui());
+    G.msg(`Rastreando: ${this.titleOf(nx)}.`, 'info');
+  },
+  onJump() {
+    const a = this.d.auto; if (!a) return;
+    if (MIS.here(a)) { this.d.auto = null; G.msg(`Chegou a ${MIS.sysN(a.g, a.s)}. Siga o marcador ◆ do objetivo.`, 'good'); return; }
+    const n = MisRoute.next(a);
+    if (n && !n.err) { G.d.route = { g: n.g, s: n.s }; G.msg(`Próximo salto já traçado: ${MIS.sysN(n.g, n.s)}.`, 'info'); }
+    else this.d.auto = null;
+  },
+  // checagens lentas (1 Hz): prazos, cargas, atracagem
+  slow() {
+    const gd = G.d, playing = G.state === 'space' || G.state === 'surface';
+    for (const m of this.all()) {
+      if (!m.story && m.deadline && playing && gd.playTime > m.deadline) { this.fail(m, 'Prazo esgotado. O cliente arrumou alguém mais pontual.'); continue; }
+      const st = this.stage(m), H = st && MisStage[st.k]; if (H && H.check) H.check(m, st);
+    }
+  },
+};
+
+// ---------- proteções especiais dos personagens ----------
+const MIS_PROT = {
+  zarko1(s, m) { // Zarko foge com 42% de casco e salta para longe
+    s.canDisable = false; if (s.ai) s.ai.fled = true;
+    misGuard(s, { floor: 0.42, onFloor: x => { const R = Missions.rt(m); if (R.zFlee == null) { R.zFlee = 5; if (x.ai) { x.ai.state = 'flee'; } x.target = null; MisComms.say('zarko', STORY_LN.z1flee); } } });
+  },
+  zarko2(s) { // Zarko fica à deriva (o Vaz atira nele) e não pode ser capturado
+    s.canDisable = false; s.noCapture = 'Zarko: "Nem pense nisso, parceiro! Essa lata é tudo que eu tenho!"';
+    misGuard(s, {
+      immune: x => x.disabled, floor: 0.35,
+      onFloor: x => { if (x.disabled) return; x.disabled = true; x.disT = 1e9; x.shield = 0; x.target = null; x.ai = null; x.angVel.set(rand(-0.2, 0.2), rand(-0.2, 0.2), rand(-0.5, 0.5)); MisComms.say('zarko', STORY_LN.z2adrift); },
+    });
+  },
+  aliado(s) { s.canDisable = false; s.misAlly = true; if (s.ai) s.ai.fled = true; misGuard(s, { floor: 0.3, scale: () => 0.35 }); },
+};
+
+// =====================================================================
+//  ETAPAS (cada tipo sabe nascer, se desenhar, contar progresso e terminar)
+// =====================================================================
+const MisStage = {};
+MisStage.talk = {
+  anywhere: true,
+  enter(m, st) { MisStage.talk.queue(m, st); },
+  check(m, st) { MisStage.talk.queue(m, st); },
+  queue(m, st) {
+    const R = Missions.rt(m); if (R.queued) return; R.queued = true;
+    if (st.comms) { // falas de rádio: não pausam
+      for (const [w, t] of STORY_LN[st.id]) MisComms.say(w, t, { vars: Missions.liveVars() });
+      Missions.advance(m); return;
+    }
+    const R2 = R, fx = st.focus ? () => { const r = MRT.get(m.id); return r && r.focus; } : null;
+    MisDlg.play(STORY_LN[st.id], { vars: Missions.liveVars(), wait: st.wait || 0.4, force: !!st.force, focus: fx ? fx() : R2.focus, tag: st.tag || 'TRANSMISSÃO', onEnd: () => { if (Missions.stage(m) === st) Missions.advance(m); } });
+  },
+  text() { return { o: MisDlg.calm() || G.state !== 'space' ? 'Aguardando transmissão...' : 'Livre-se dos hostis para receber a transmissão.' }; },
+};
+MisStage.goto = {
+  check(m, st) { if (G.state === 'space' && Missions.inSys(st)) Missions.advance(m); },
+  text(m, st) { return { o: `Chegue a ${MIS.sysN(st.g, st.s)}` }; },
+};
+MisStage.orbit = {
+  check(m, st) { if (G.state === 'space' && Missions.inSys(st)) Missions.advance(m); },
+  text() { return { o: 'Decole e volte à órbita', h: Touch.enabled ? '' : '[L] subida automática' }; },
+};
+MisStage.hangar = {
+  anywhere: true,
+  enter(m) { if (G.d.hangar.length < Missions.hangarMax()) Missions.advance(m); },
+  check(m) { if (G.d.hangar.length < Missions.hangarMax()) Missions.advance(m); },
+  text() { return { o: `Libere uma vaga no hangar (máx. ${Missions.hangarMax()} naves): venda uma no Porto Livre` }; },
+};
+MisStage.dock = {
+  check(m, st) { if (G.state === 'station' && Missions.inSys(st)) Missions.advance(m); },
+  dock(m, st) { if (Missions.inSys(st)) Missions.advance(m); },
+  far(m, st) { return `Volte ao ${MIS.port(st.g, st.s)} (${MIS.sysN(st.g, st.s)})`; },
+  text(m, st) { const M = G.space; return { o: `Atraque no ${MIS.port(st.g, st.s)}${M && M.station && G.mode === M ? ' · ' + Missions.dist(M.player.pos, M.station.pos) : ''}`, h: Touch.enabled ? '' : 'Aproxime-se devagar e aperte [F]' }; },
+  mark(m, st, mode, col) { if (Missions.inSys(st) && mode.station) Markers.add(mode.station.pos, `◆ ${MIS.port(st.g, st.s)} · ${fmtDist(mode.station.pos.distanceTo(mode.player.pos))}`, col, true, 'mis'); },
+};
+MisStage.give = {
+  anywhere: true,
+  check(m, st) {
+    if (G.state !== 'station' || !Missions.inSys(st)) return;
+    if (G.cargoFree() < st.n) return;
+    G.d.cargo[st.good] = (G.d.cargo[st.good] || 0) + st.n; MIS.sfx(() => Sfx.pickup());
+    MisUI.note(`<b>Carga recebida:</b> ${st.n}× ${GOODS[st.good].nome}. Não abra. Sério.`, 'info'); Station.render(); Missions.advance(m);
+  },
+  text(m, st) {
+    if (!Missions.inSys(st)) return { o: `Volte ao ${MIS.port(st.g, st.s)} para pegar a carga`, h: Missions.hopHint(st) };
+    if (G.cargoFree() < st.n) return { o: `Libere ${st.n} de espaço no porão (venda carga no Mercado)` };
+    return { o: `Atraque no ${MIS.port(st.g, st.s)} para pegar a carga` };
+  },
+  mark(m, st, mode, col) { if (Missions.inSys(st) && mode.station) Markers.add(mode.station.pos, `◆ Pegar carga · ${fmtDist(mode.station.pos.distanceTo(mode.player.pos))}`, col, true, 'mis'); },
+};
+MisStage.deliver = {
+  check(m, st) {
+    if (st.strict && (G.d.cargo[st.good] || 0) < st.n && !st.done) {
+      if (m.story) { MisStory.regress(m, st); return; }
+      Missions.fail(m, st.good === 'contrabando' ? 'A carga do cliente sumiu do seu porão. Ele não vai esquecer.' : 'A relíquia não está mais no seu porão.'); return;
+    }
+    if (G.state === 'station' && Missions.inSys(st)) MisStage.deliver.dock(m, st);
+  },
+  dock(m, st) {
+    if (!Missions.inSys(st) || st.done) return;
+    if ((G.d.cargo[st.good] || 0) < st.n) { MisUI.note(`Faltam ${st.n - (G.d.cargo[st.good] || 0)}× ${GOODS[st.good].nome} para a entrega.`, 'warn'); return; }
+    G.d.cargo[st.good] -= st.n; if (G.d.cargo[st.good] <= 0) delete G.d.cargo[st.good];
+    MisUI.note(`<b>Entrega feita:</b> ${st.n}× ${GOODS[st.good].nome} no ${MIS.esc(MIS.port(st.g, st.s))}.`, 'good'); MIS.sfx(() => Sfx.dock());
+    Missions.advance(m); if (G.state === 'station') Station.render();
+  },
+  far(m, st) { return `Leve ${st.n}× ${GOODS[st.good].nome} até ${MIS.sysN(st.g, st.s)}`; },
+  text(m, st) {
+    const M = G.space, R = Missions.rt(m), I = R.insp;
+    if (I && I.phase === 'approach') return { o: `A Patrulha quer inspecionar a carga! Pare (velocidade 0) e perca tudo, ou fuja/lute · ${Math.ceil(I.t)} s`, p: null };
+    return { o: `Atraque no ${MIS.port(st.g, st.s)} e entregue ${st.n}× ${GOODS[st.good].nome}${M && M.station && G.mode === M ? ' · ' + Missions.dist(M.player.pos, M.station.pos) : ''}` };
+  },
+  mark(m, st, mode, col) {
+    if (Missions.inSys(st) && mode.station) Markers.add(mode.station.pos, `◆ Entrega · ${fmtDist(mode.station.pos.distanceTo(mode.player.pos))}`, col, true, 'mis');
+    const R = Missions.rt(m); if (R.insp && R.insp.ships) for (const s of R.insp.ships) if (s.alive && R.insp.phase === 'approach') Markers.add(s.pos, `INSPEÇÃO · ${fmtDist(s.pos.distanceTo(mode.player.pos))}`, '#6fb0ff', false, 'mis');
+  },
+  // chegada a um sistema com a carga: chance de inspeção da Patrulha (e emboscada do Zarko, na história)
+  arrive(m, st, mode, here) {
+    const R = Missions.rt(m); if (!st.insp) return;
+    if (here && st.ambush) return; // a inspeção vem depois da emboscada
+    const ch = here ? st.insp : st.insp * 0.55;
+    if (st.inspLate && !here) return;
+    if (Math.random() < ch) R.insp = { phase: 'wait', t: rand(10, 18) };
+  },
+  spawn(m, st, mode, R) {
+    if (st.ambush === 'zarko1' && !st.ambushDone) {
+      const p = mode.player; p.fwd(MIS.v1); const c = MIS.v2.copy(p.pos).addScaledVector(MIS.v1, 950).clone();
+      const z = mode.makeNPC('corsario', 'pirata', c, 'Zarko "Dente-de-Ouro"'); z.misKey = Missions.key(m); z.misRole = 'zarko'; MIS_PROT.zarko1(z, m);
+      const ala = mode.spawnGroup('pirata', 2, c.clone().add(randDir(MIS.v3).multiplyScalar(80)), false);
+      for (const s of ala) { s.name = 'Ala do Dente-de-Ouro'; s.ai.leader = z; }
+      for (const s of [z, ...ala]) { FX.ring(s.pos, 90, 0x9dff6a, 1); }
+      FX.flash(c, 25000, 0x9dff6a); MIS.sfx(() => Sfx.jumpBoom());
+      R.amb = [z, ...ala]; R.zarko = z; MisComms.say('zarko', STORY_LN.z1);
+    }
+  },
+  tick(m, st, mode, dt) {
+    const R = Missions.rt(m), p = mode.player;
+    if (R.amb) {
+      if (R.zFlee != null) {
+        R.zFlee -= dt;
+        if (R.zFlee <= 0) { R.zFlee = null; for (const z of mode.ships.slice()) if (z.alive && z.misRole === 'zarko') { FX.ring(z.pos, 120, 0x9dff6a, 1.2); FX.flash(z.pos, 30000, 0x9dff6a); mode.despawn(z); MisComms.say('zarko', STORY_LN.z1out); } }
+      }
+      if (!R.amb.some(s => s.alive && !s.disabled)) { R.amb = null; st.ambushDone = true; if (st.insp && !R.insp) R.insp = { phase: 'wait', t: 7 }; if (m.story) MisComms.say('brasa', 'O Zarko meteu o rabo entre as pernas. Agora entregue a carga antes que a Patrulha apareça para ver o barulho.'); }
+    }
+    const I = R.insp; if (!I || I.phase === 'done') return;
+    if (I.phase === 'wait') {
+      if (mode.station_safe()) return;
+      I.t -= dt; if (I.t > 0) return;
+      p.fwd(MIS.v1); const c = MIS.v2.copy(p.pos).addScaledVector(MIS.v1, 750).add(randDir(MIS.v3).multiplyScalar(150)).clone();
+      I.ships = mode.spawnGroup('patrulha', 2 + (m.tier >= 4 ? 1 : 0), c, true);
+      for (const s of I.ships) { s.name = 'Patrulha · Inspeção'; s.misRole = 'inspecao'; }
+      if (hostile('patrulha', 'jogador')) { I.phase = 'hostile'; MisComms.say('oficial', 'Nave procurada com carga ilegal a bordo. Abrir fogo!'); return; }
+      I.phase = 'approach'; I.t = 16; I.stopT = 0;
+      MisComms.say('oficial', 'Nave {nave}, aqui é a Patrulha Colonial. Reduza a velocidade a zero e prepare-se para inspeção de rotina.');
+      G.msg(`Inspeção da Patrulha! Parar (${Touch.enabled ? 'acelerador no zero' : 'X'}) = carga apreendida, sem crime. Fugir ou lutar = a Patrulha abre fogo.`, 'warn');
+      return;
+    }
+    if (I.phase === 'approach') {
+      const lead = I.ships.find(s => s.alive); if (!lead) { I.phase = 'done'; return; }
+      for (const s of I.ships) if (s.alive && s.ai && !s.ai.leader) { s.ai.home.copy(p.pos); s.ai.wp.copy(p.pos); }
+      if (p.vel.length() < 8 && lead.pos.distanceTo(p.pos) < 600) { I.stopT += dt; if (I.stopT > 2.5) { MisStage.deliver.confiscate(m, st, mode, I); return; } } else I.stopT = 0;
+      I.t -= dt;
+      if (I.t < 6 && !I.warned) { I.warned = true; MisComms.say('oficial', 'Última advertência: desligue os motores. Agora.'); }
+      const shot = I.ships.some(s => s.alive && s.hitBy === p && G.time - s.lastHit < 1);
+      if (I.t <= 0 || shot || mode.station_safe()) {
+        if (mode.station_safe()) { I.phase = 'done'; MisComms.say('oficial', 'Hmpf. Zona do porto. Da próxima vez, contrabandista.'); return; }
+        I.phase = 'hostile'; G.provoked = true; MisComms.say('oficial', 'Recusa registrada. Todas as unidades: abrir fogo!'); MIS.sfx(() => Sfx.alarm());
+      }
+    }
+  },
+  confiscate(m, st, mode, I) {
+    I.phase = 'done'; const had = G.d.cargo[st.good] || 0, take = Math.min(had, st.n);
+    G.d.cargo[st.good] = had - take; if (G.d.cargo[st.good] <= 0) delete G.d.cargo[st.good];
+    MisComms.say('oficial', 'Carga apreendida. A Patrulha Colonial agradece a sua contribuição involuntária. Circulando.');
+    for (const s of I.ships) if (s.alive && s.ai) { s.ai.home.copy(s.pos).add(randDir(MIS.v1).multiplyScalar(3000)); s.ai.newWp(); }
+    if (m.story) MisStory.regress(m, st, 'A Patrulha levou a carga da Brasa. Volte ao porto dela para buscar outra (ela vai descontar do pagamento).');
+    else Missions.fail(m, 'Carga apreendida pela Patrulha. Pelo menos você não levou multa.');
+  },
+};
+MisStage.kill = {
+  far(m, st) { return `${st.label ? 'Encontre ' + st.label : 'Vá caçar'} em ${MIS.sysN(st.g, st.s)}`; },
+  spawn(m, st, mode, R) {
+    const p = mode.player, c = new V3();
+    if (st.at === 'station' && mode.station) MIS.spot(mode, 1700, mode.station.pos, c);
+    else if (st.near) { p.fwd(c).multiplyScalar(st.near).add(p.pos); c.x += rand(-150, 150); c.y += rand(-60, 60); }
+    else MIS.spot(mode, rand(2300, 3100), null, c);
+    R.center = c;
+    const ships = Missions.spawnFoes(mode, m, st, c, f => !(f.w > 0), false);
+    if (st.foes.some((f, i) => !st.dead[i] && f.w > 0)) R.waveT = st.delay || 6;
+    const alvo = ships.find(s => s.misRole === 'alvo') || ships[0];
+    if (alvo && st.bark) { if (st.bark === 'pedagio') MisComms.say('capanga', STORY_LN.pedagio, { nome: 'Cobrador "Pança"' }); else if (MIS_BARKS[st.bark]) MisComms.say('capanga', pickR(MIS_BARKS[st.bark]), { nome: alvo.name }); }
+    if (st.zarko) MisComms.say('zarko', STORY_LN.z2);
+  },
+  tick(m, st, mode, dt) {
+    const R = Missions.rt(m);
+    if (R.waveT != null) {
+      R.waveT -= dt;
+      if (R.waveT <= 0) {
+        R.waveT = null; const p = mode.player; p.fwd(MIS.v1);
+        const c = MIS.v2.copy(p.pos).addScaledVector(MIS.v1, -900).add(randDir(MIS.v3).multiplyScalar(250)).clone();
+        Missions.spawnFoes(mode, m, st, c, f => f.w > 0, true);
+        if (st.provoke) G.provoked = true;
+        if (st.zarko) { MisComms.say('vaz', STORY_LN.v2); MisComms.say('zarko', STORY_LN.z2b); }
+      }
+    }
+  },
+  count(m, st) { let n = 0; st.foes.forEach((f, i) => { if (st.dead[i] && f.count !== false && f.role !== 'escolta') n++; }); st.prog = n; if (n >= st.need) Missions.advance(m); },
+  'ship:destroyed'(m, st, s) { if (!Missions.mine(m, s) || s.misIdx == null) return; st.dead[s.misIdx] = 1; MisStage.kill.count(m, st); },
+  'ship:captured'(m, st, s) { MisStage.kill['ship:destroyed'](m, st, s); },
+  'ship:despawned'(m, st, s) {
+    if (!Missions.mine(m, s) || s.disabled || s._misTaking || s.misIdx == null || st.dead[s.misIdx]) return;
+    const f = st.foes[s.misIdx];
+    if (f.role === 'alvo' && st.failFlee && !m.story) Missions.fail(m, `${s.name} fugiu do sistema. Alvos não esperam.`);
+  },
+  text(m, st) {
+    const M = G.space, R = Missions.rt(m), alvos = R.ships.filter(s => s.alive && s.misRole === 'alvo'), P = M && M.player ? M.player.pos : null;
+    const near = P && G.mode === M ? Missions.nearest(alvos, P) : null, d = near ? ' · ' + Missions.dist(P, near.pos) : '';
+    const flee = alvos.some(s => s.ai && s.ai.state === 'flee');
+    if (R.waveT != null && st.zarko) return { o: 'O Zarko está aqui. Algo cheira mal...' };
+    const lbl = st.need > 1 ? `Abata ${st.label} (${st.prog}/${st.need})` : `Abata ${st.label}`;
+    return { o: lbl + d, h: flee ? 'O ALVO ESTÁ FUGINDO! Mísseis e impulso!' : (st.failFlee && !m.story ? 'Se ele fugir do sistema, o contrato falha' : '') };
+  },
+  mark(m, st, mode, col) {
+    const R = Missions.rt(m), P = mode.player.pos;
+    for (const s of R.ships) if (s.alive && s.misRole === 'alvo') Markers.add(s.pos, `◆ ${s.ai && s.ai.state === 'flee' ? 'FUGINDO · ' : ''}${s.name} · ${fmtDist(s.pos.distanceTo(P))}`, col, true, 'mis');
+  },
+};
+MisStage.capture = {
+  far(m, st) { return `Encontre a ${st.label} em ${MIS.sysN(st.g, st.s)}`; },
+  spawn(m, st, mode, R) {
+    const c = MIS.spot(mode, rand(2300, 3000), null, new V3());
+    const ships = Missions.spawnFoes(mode, m, st, c, () => true, false);
+    R.alvo = ships.find(s => s.misRole === 'alvo');
+    if (R.alvo) MisComms.say('capanga', pickR(MIS_BARKS[R.alvo.faction === 'patrulha' ? 'capital' : 'dono']), { nome: R.alvo.name });
+  },
+  'ship:captured'(m, st, s) {
+    if (!Missions.mine(m, s) || s.misRole !== 'alvo') return;
+    const h = G.d.hangar[G.d.active]; if (h && st.hname) { h.name = st.hname; if (G.space.player) G.space.player.name = h.name; }
+    Missions.advance(m);
+  },
+  'ship:stolen'(m, st, s) { MisStage.capture['ship:captured'](m, st, s); },
+  'ship:destroyed'(m, st, s) {
+    if (!Missions.mine(m, s) || s.misRole !== 'alvo') return;
+    if (m.story) { Missions.rt(m).spawned = false; return; }
+    Missions.fail(m, 'Era para ROUBAR a nave, não para desmanchar.');
+  },
+  'ship:despawned'(m, st, s) { if (Missions.mine(m, s) && s.misRole === 'alvo' && !s.disabled && !s._misTaking && !s.boardable && !m.story) Missions.fail(m, `${s.name} fugiu do sistema com a sua futura nave.`); },
+  text(m, st) {
+    const R = Missions.rt(m), a = R.alvo, M = G.space;
+    if (!a || !a.alive) return { o: `Procure a ${st.label}` };
+    const d = M && G.mode === M ? ' · ' + Missions.dist(M.player.pos, a.pos) : '', hp = Math.round(Math.max(0, a.hull) / a.maxHull * 100);
+    if (a.misNative) return Missions.capText(a, st.label);
+    if (a.disabled) return { o: `ABORDE a ${st.label}! [F] colado nela${d}`, h: a.disT < 1e6 ? `Reator em colapso: ${Math.ceil(a.disT)} s` : '', p: a.disT < 1e6 ? a.disT / 40 : null };
+    return { o: `Desative a ${st.label} (casco abaixo de 20%)${d}`, h: `Casco ${hp}% · não exploda a nave!`, p: hp / 100 };
+  },
+  mark(m, st, mode, col) { const a = Missions.rt(m).alvo; if (a && a.alive) { if (a.misNative) Missions.capMark(a, a.name, col); else Markers.add(a.pos, `◆ ${a.disabled ? 'ABORDAR · ' : ''}${a.name} · ${fmtDist(a.pos.distanceTo(mode.player.pos))}`, col, true, 'mis'); } },
+};
+MisStage.convoy = {
+  far(m, st) { return `Intercepte o comboio em ${MIS.sysN(st.g, st.s)}`; },
+  spawn(m, st, mode, R) {
+    const c = MIS.spot(mode, rand(2200, 2800), null, new V3()); R.cargo = [];
+    const left = st.n - st.kills - st.gone; let lead = null;
+    for (let i = 0; i < left; i++) {
+      const s = mode.makeNPC('mula', 'mercante', MIS.v3.copy(c).add(randDir(MIS.v2).multiplyScalar(i ? 70 + i * 40 : 0)), `Cargueiro ${st.kills + st.gone + i + 1}/${st.n} · ${st.trader}`);
+      s.misKey = Missions.key(m); s.misRole = 'comboio'; s.ai.wp.copy(mode.lanePoint()); if (lead) { s.ai.wp.copy(lead.ai.wp); } else lead = s; R.cargo.push(s);
+    }
+    const esc = mode.spawnGroup('patrulha', st.esc, c.clone().add(MIS.v1.set(0, 60, 0)), false);
+    for (const s of esc) { s.name = 'Escolta do comboio'; if (s.ai && lead) { s.ai.leader = lead; s.ai.offset.set(rand(-90, 90), rand(20, 60), rand(-90, 90)); } }
+    MisComms.say('oficial', pickR(MIS_BARKS.comboio));
+  },
+  tick(m, st, mode, dt) {
+    const R = Missions.rt(m); if (!R.cargo) return;
+    st.left -= dt;
+    if (st.left <= 0) { for (const s of R.cargo) if (s.alive && !s.disabled) { FX.ring(s.pos, 90, 0x9ad8ff, 1); FX.flash(s.pos, 20000, 0x9ad8ff); mode.despawn(s, `${s.name} saltou para fora do sistema.`); } st.left = 0; }
+  },
+  judge(m, st) { if (st.kills >= st.need) Missions.advance(m); else if (st.n - st.gone < st.need) Missions.fail(m, 'O comboio escapou com a carga. Alguém vai lucrar com isso, e não foi você.'); },
+  'ship:destroyed'(m, st, s) { if (!Missions.mine(m, s) || s.misRole !== 'comboio' || s._misCounted) return; s._misCounted = 1; st.kills++; MisStage.convoy.judge(m, st); },
+  'ship:captured'(m, st, s) { MisStage.convoy['ship:destroyed'](m, st, s); },
+  'ship:despawned'(m, st, s) { if (!Missions.mine(m, s) || s.misRole !== 'comboio' || s.disabled || s._misTaking || s._misCounted) return; s._misCounted = 1; st.gone++; MisStage.convoy.judge(m, st); },
+  text(m, st) {
+    const R = Missions.rt(m), M = G.space, near = R.cargo && M && G.mode === M ? Missions.nearest(R.cargo, M.player.pos) : null;
+    return { o: `Destrua ou capture ${st.need} cargueiros (${st.kills}/${st.need})${near ? ' · ' + Missions.dist(M.player.pos, near.pos) : ''}`, h: `O comboio salta em ${MIS.clock(st.left)} · fugiram ${st.gone}`, p: st.left / 170 };
+  },
+  mark(m, st, mode, col) { const R = Missions.rt(m); if (R.cargo) for (const s of R.cargo) if (s.alive && !s.disabled) Markers.add(s.pos, `◆ Cargueiro · ${fmtDist(s.pos.distanceTo(mode.player.pos))}`, col, true, 'mis'); },
+};
+// relíquia / repetidora / nave à deriva: objetos 3D próprios
+const MisProps = {
+  mats: null,
+  M() {
+    if (this.mats) return this.mats;
+    const pm = shipMats('patrulha');
+    return this.mats = {
+      zone: new THREE.MeshBasicMaterial({ color: 0xff5ad8, transparent: true, opacity: 0.16, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }),
+      beam: new THREE.MeshBasicMaterial({ color: 0xd0a0ff, transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false }),
+      relic: new THREE.MeshStandardMaterial({ color: 0xffe08a, emissive: 0xb07a20, emissiveIntensity: 0.9, metalness: 0.8, roughness: 0.25, flatShading: true }),
+      hull: pm.hull, accent: pm.accent, metal: pm.metal, dark: pm.dark, red: pm.red,
+    };
+  },
+  zone(r, col) { // anel holográfico da zona de permanência
+    const g = new THREE.Group(), M = this.M(), mat = M.zone.clone(); mat.color.setHex(col);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(r, 2.2, 6, 64), mat); ring.rotation.x = Math.PI / 2; g.add(ring);
+    const ring2 = new THREE.Mesh(new THREE.TorusGeometry(r, 1.4, 6, 64), mat); g.add(ring2);
+    g.userData.mat = mat; return g;
+  },
+  relay() { // repetidora da Patrulha: mastro, antena, painéis e luz piscando
+    const g = new THREE.Group(), M = this.M();
+    mk(g, new THREE.CylinderGeometry(3, 4, 70, 10), M.hull, 0, 0, 0);
+    mk(g, new THREE.CylinderGeometry(9, 9, 6, 12), M.dark, 0, -36, 0);
+    mk(g, new THREE.SphereGeometry(16, 18, 10, 0, TAU, 0, Math.PI / 2.6), M.metal, 0, 44, 0, Math.PI, 0, 0);
+    mk(g, new THREE.CylinderGeometry(0.6, 0.6, 22, 6), M.dark, 0, 50, 0);
+    for (let i = 0; i < 3; i++) { const a = i / 3 * TAU; mk(g, new THREE.BoxGeometry(34, 0.8, 10), M.accent, Math.cos(a) * 22, -10, Math.sin(a) * 22, 0, -a, 0.2); }
+    bakeByMaterial(g);
+    const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xff3020, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true })); s.scale.setScalar(26); s.position.y = 62; g.add(s); g.userData.blink = s;
+    return g;
+  },
+  derelict(type) {
+    const b = buildShip(SHIP_TYPES[type] ? type : 'mula', 'destroco', false), g = b.g, r = mulberry32(hash(type, 'derelict'));
+    for (let i = g.children.length - 1; i >= 0; i--) if (r() < 0.15) g.remove(g.children[i]);
+    bakeByMaterial(g); g.scale.setScalar(1.2); g.rotation.set(r() * 3, r() * 6, r() * 3);
+    const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xffa030, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true })); s.scale.setScalar(18); g.add(s); g.userData.blink = s;
+    return g;
+  },
+};
+MisStage.hold = {
+  far(m, st) { return `${st.verb} em ${MIS.sysN(st.g, st.s)}`; },
+  spawn(m, st, mode, R) {
+    const c = MIS.spot(mode, rand(2000, 2600), null, new V3());
+    const g = new THREE.Group(); g.position.copy(c); mode.scene.add(g);
+    const obj = st.obj === 'relay' ? MisProps.relay() : MisProps.derelict(st.type); g.add(obj);
+    const z = MisProps.zone(st.r, m.story ? 0xffd36a : 0x6fe3ff); g.add(z);
+    R.obj = { g, obj, z, pos: g.position, spin: new V3(rand(-0.05, 0.05), rand(-0.08, 0.08), rand(-0.05, 0.05)) };
+    if (st.provoke) G.provoked = true;
+    (st.waves || []).forEach((w, i) => {
+      if (w.at > 0 || (st.wf && st.wf[i])) return; st.wf = st.wf || []; st.wf[i] = 1;
+      const grp = mode.spawnGroup(w.fac, w.n, MIS.v1.copy(c).add(MIS.v2.set(rand(-200, 200), 60, rand(-200, 200))).clone(), false);
+      for (const s of grp) { s.misKey = Missions.key(m); s.misRole = 'guarda'; if (s.ai) s.ai.home.copy(c); }
+    });
+  },
+  tick(m, st, mode, dt) {
+    const R = Missions.rt(m), O = R.obj; if (!O) return;
+    if (st.obj !== 'relay') { O.obj.rotation.x += O.spin.x * dt; O.obj.rotation.y += O.spin.y * dt; O.obj.rotation.z += O.spin.z * dt; }
+    if (O.obj.userData.blink) O.obj.userData.blink.visible = (G.time % 1.1) < 0.2;
+    const p = mode.player, d = p.pos.distanceTo(O.pos), inside = d < st.r;
+    O.z.rotation.y += dt * (inside ? 0.8 : 0.2); O.z.userData.mat.opacity = inside ? 0.28 + Math.sin(G.time * 6) * 0.08 : 0.14;
+    if (inside && p.alive) {
+      st.prog = Math.min(1, st.prog + dt / st.secs);
+      if (Math.random() < dt * 6) { randDir(MIS.v1).multiplyScalar(st.r * 0.15).add(O.pos); FX.sparks(MIS.v1, COL.shield, 3, 20, 1.5); }
+    }
+    (st.waves || []).forEach((w, i) => {
+      st.wf = st.wf || []; if (st.wf[i] || st.prog < w.at || w.at <= 0) return; st.wf[i] = 1;
+      p.fwd(MIS.v1); const c = MIS.v2.copy(O.pos).addScaledVector(MIS.v1, rand(700, 1000)).add(randDir(MIS.v3).multiplyScalar(300)).clone();
+      const grp = mode.spawnGroup(w.fac, w.n, c, true); for (const s of grp) { s.misKey = Missions.key(m); s.misRole = 'guarda'; }
+      if (st.obj === 'relay') MisComms.say('oficial', STORY_LN.c6_a); else MisComms.say('capanga', pickR(MIS_BARKS.abutre), { nome: grp[0].name });
+    });
+    if (st.prog >= 1) {
+      FX.ring(O.pos, st.r * 1.5, m.story ? 0xffd36a : 0x6fe3ff, 1.4); MIS.sfx(() => Sfx.dock());
+      if (st.loot) { const got = []; for (const [k, q] of st.loot) { if (G.collect(k, q, true)) got.push(`${q}× ${GOODS[k].nome}`); else G.collect('creditos', q * GOODS[k].preco, true); } if (got.length) G.msg(`Carga transferida: ${got.join(', ')}.`, 'good'); }
+      O.z.visible = false; Missions.advance(m);
+    }
+  },
+  text(m, st) {
+    const R = Missions.rt(m), O = R.obj, M = G.space; if (!O || G.mode !== M) return { o: st.verb };
+    const d = M.player.pos.distanceTo(O.pos);
+    return d < st.r ? { o: `${st.verb}: fique dentro da zona · ${Math.floor(st.prog * 100)}%`, h: 'Saia da zona e a transmissão pausa', p: st.prog }
+      : { o: `Vá até ${st.name} · ${fmtDist(d)}`, h: `${st.verb} (${Math.floor(st.prog * 100)}%): fique a menos de ${st.r} m`, p: st.prog };
+  },
+  mark(m, st, mode, col) { const O = Missions.rt(m).obj; if (O) Markers.add(O.pos, `◆ ${st.name} · ${Math.floor(st.prog * 100)}% · ${fmtDist(O.pos.distanceTo(mode.player.pos))}`, col, true, 'mis'); },
+};
+MisStage.claim = { // nave abandonada: tomar posse
+  far(m, st) { return `Encontre a ${st.name} à deriva em ${MIS.sysN(st.g, st.s)}`; },
+  spawn(m, st, mode, R) {
+    const c = MIS.spot(mode, rand(2000, 2800), null, new V3()); R.pos = c;
+    if (typeof mode.spawnDerelict === 'function') {
+      try { const o = mode.spawnDerelict(st.type, c.clone(), { name: st.name, key: 'mis-' + m.id, force: true, label: '◆ ' + st.name.toUpperCase(), trap: (m.tier || 1) >= 3 ? 'emboscada' : 'nenhuma', hull: 0.4 }); if (o) { R.native = o; const pp = o.pos || (o.ship && o.ship.pos) || (o.mesh && o.mesh.position) || (o.root && o.root.position); if (pp) R.pos = pp; if (o.misKey === undefined && o.pos) { o.misKey = Missions.key(m); o.misRole = 'alvo'; } } } catch (e) { console.warn('spawnDerelict falhou, usando nave à deriva própria', e); R.native = null; }
+    }
+    if (!R.native) {
+      const s = mode.makeNPC(SHIP_TYPES[st.type] ? st.type : 'mula', 'mercante', c, st.name);
+      s.ai = null; s.disabled = true; s.disT = 1e9; s.shield = 0; s.hull = s.maxHull * 0.3; s.vel.set(0, 0, 0); s.angVel.set(rand(-0.1, 0.1), rand(-0.1, 0.1), rand(-0.2, 0.2));
+      s.misKey = Missions.key(m); s.misRole = 'alvo'; R.ship = s; R.pos = s.pos;
+    }
+  },
+  hit(m, s) { const R = Missions.rt(m); return s && (s === R.ship || s === R.native || (R.native && s === R.native.ship) || Missions.mine(m, s) || (R.pos && s.pos && s.pos.distanceTo(R.pos) < 600)); },
+  'ship:captured'(m, st, s) { if (MisStage.claim.hit(m, s)) { const h = G.d.hangar[G.d.active]; if (h && st.name) { h.name = st.name; if (G.space.player) G.space.player.name = h.name; } Missions.advance(m); } },
+  'ship:stolen'(m, st, s) { if (MisStage.claim.hit(m, s)) Missions.advance(m); },
+  'ship:destroyed'(m, st, s) { const R = Missions.rt(m); if (s === R.ship && !m.story) Missions.fail(m, 'A nave abandonada virou sucata. O cliente queria inteira.'); },
+  text(m, st) {
+    const R = Missions.rt(m), M = G.space; if (!R.pos || G.mode !== M) return { o: `Tome posse da ${st.name}` };
+    const d = M.player.pos.distanceTo(R.pos);
+    const M2 = G.space, rb = M2.reboot && M2.reboot.o === R.native;
+    if (rb) return { o: `Religando a ${st.name}: fique por perto`, p: M2.reboot.t / M2.reboot.dur };
+    return { o: `Tome posse da ${st.name} · ${fmtDist(d)}`, h: d < 200 ? (R.native ? 'Encoste e aperte [F] para religar os sistemas' : 'Encoste e aperte [F] para abordar') : 'Nave à deriva, sem tripulação' };
+  },
+  mark(m, st, mode, col) { const R = Missions.rt(m); if (R.pos) Markers.add(R.pos, `◆ ${st.name} · ${fmtDist(R.pos.distanceTo(mode.player.pos))}`, col, true, 'mis'); },
+};
+// ---------- etapas na superfície ----------
+const MisSurf = {
+  onPlanet(st) { const S = G.surface; return G.mode === S && G.state === 'surface' && S.gi === st.g && S.si === st.s && S.pi === st.pi; },
+  spaceText(st) {
+    const M = G.space, pl = MIS.planet(st.g, st.s, st.pi);
+    if (G.state === 'surface') return { o: `Planeta errado: o alvo fica em ${pl.nome}`, h: 'Volte à órbita' };
+    const P = M && M.planets && M.planets[st.pi], d = P && G.mode === M ? ' · ' + fmtDist(Math.max(0, P.pos.distanceTo(M.player.pos) - P.radius)) : '';
+    return { o: `Pouse em ${pl.nome}${d}`, h: Touch.enabled ? '' : 'Aproxime-se e aperte [L]' };
+  },
+  spaceMark(st, mode, col) { const P = mode.planets[st.pi]; if (P) Markers.add(P.pos, `◆ ${P.nome} · ${fmtDist(Math.max(0, P.pos.distanceTo(mode.player.pos) - P.radius))}`, col, true, 'mis'); },
+  poi(mode, type) { return mode.pois.find(p => p.type === type) || mode.pois.find(p => p.type === 'posto') || mode.pois[0]; },
+  fresh(R, mode) { if (R.poi && !mode.pois.includes(R.poi)) { R.poi = null; R.relic = null; R.guards = false; R.beam = null; R.tot = 0; R.dead = 0; } },
+};
+MisStage.post = {
+  far(m, st) { return `Ataque o posto da milícia em ${MIS.planet(st.g, st.s, st.pi).nome} (${MIS.sysN(st.g, st.s)})`; },
+  'surface:load'(m, st, mode) { if (MisSurf.onPlanet(st)) { const R = Missions.rt(m); R.poi = MisSurf.poi(mode, 'posto'); } },
+  surfTick(m, st, mode) {
+    const R = Missions.rt(m); if (!MisSurf.onPlanet(st)) return; MisSurf.fresh(R, mode); if (!R.poi) R.poi = MisSurf.poi(mode, 'posto');
+    const poi = R.poi; if (!poi || !poi.spawned) { R.tot = 0; return; }
+    let tot = 0, dead = 0; for (const e of poi.ents) if (e.kind === 'turret' || e.kind === 'trooper') { tot++; if (!e.alive) dead++; }
+    if (R.tot && R.dead > dead) G.msg('A milícia reforçou o posto enquanto você estava longe.', 'warn');
+    R.tot = tot; R.dead = dead;
+    if (tot && dead >= tot) {
+      FX.ring(MIS.v1.set(poi.x, poi.h + 4, poi.z), 60, 0xffd36a, 1.4); MIS.sfx(() => Sfx.dock());
+      if (st.codes) { MisComms.say('brasa', STORY_LN.c3_post); G.msg('Códigos de acesso da Patrulha copiados do terminal do posto.', 'good'); }
+      else G.msg('Posto da milícia neutralizado. As caixas são suas.', 'good');
+      Missions.advance(m);
+    }
+  },
+  text(m, st) {
+    if (!MisSurf.onPlanet(st)) return MisSurf.spaceText(st);
+    const R = Missions.rt(m), poi = R.poi, P = G.surface.playerPos();
+    const d = poi ? ' · ' + fmtDist(Math.hypot(P.x - poi.x, P.z - poi.z)) : '';
+    return R.tot ? { o: `Neutralize o posto da milícia (${R.dead}/${R.tot})${d}`, h: 'Torretas e milicianos', p: R.dead / R.tot } : { o: `Ataque o posto da milícia${d}`, h: 'Voe baixo ou desembarque perto (F)' };
+  },
+  mark(m, st, mode, col) { if (Missions.inSys(st)) MisSurf.spaceMark(st, mode, col); },
+  smark(m, st, mode, col) {
+    const poi = Missions.rt(m).poi; if (!poi || !MisSurf.onPlanet(st)) return; const P = mode.playerPos();
+    Markers.add(MIS.v1.set(poi.x, poi.h + 18, poi.z), `◆ ALVO · Posto da milícia · ${fmtDist(Math.hypot(P.x - poi.x, P.z - poi.z))}`, col, true, 'mis');
+  },
+};
+MisStage.relic = {
+  far(m, st) { return `Recupere ${st.nome} em ${MIS.planet(st.g, st.s, st.pi).nome} (${MIS.sysN(st.g, st.s)})`; },
+  enter(m) { delete G.d.looted[`mis-${m.id}-${m.st}`]; },
+  'surface:load'(m, st, mode) { if (MisSurf.onPlanet(st)) { const R = Missions.rt(m); R.poi = MisSurf.poi(mode, 'ruina'); R.relic = null; } },
+  surfTick(m, st, mode) {
+    const R = Missions.rt(m); if (!MisSurf.onPlanet(st)) return; MisSurf.fresh(R, mode); if (!R.poi) R.poi = MisSurf.poi(mode, 'ruina');
+    const poi = R.poi; if (!poi) return;
+    if (!poi.spawned) { R.relic = null; return; }
+    if (R.relic && mode.artifacts.includes(R.relic)) { if (R.beam) R.beam.material.opacity = 0.25 + Math.sin(G.time * 3) * 0.1; return; }
+    const key = `mis-${m.id}-${m.st}`; if (G.d.looted[key]) return;
+    const M = MisProps.M(), art = new THREE.Group(), lz = poi.type === 'ruina' ? -15 : 0, lx = poi.type === 'ruina' ? 0 : 6;
+    art.position.set(lx, 3, lz); poi.group.add(art);
+    mk(art, new THREE.IcosahedronGeometry(0.9, 0), M.relic);
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xffd080, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true })); sp.scale.setScalar(8); art.add(sp);
+    const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 1.6, 90, 10, 1, true), M.beam.clone()); beam.position.set(lx, 45, lz); poi.group.add(beam); R.beam = beam;
+    R.relic = { pos: new V3(poi.x + lx, poi.h + 3, poi.z + lz), mesh: art, key, taken: false, poi, misId: m.id };
+    mode.artifacts.push(R.relic);
+    if (!R.guards) { // guardiões: fauna agressiva do planeta
+      R.guards = true; const ag = mode.species.filter(s => s.aggr && s.kind !== 'voador');
+      if (ag.length) for (let i = 0, n = 2 + Math.floor((m.tier || 2) / 2); i < n; i++) { const a = rand(0, TAU); try { mode.spawnCreature(pickR(ag), poi.x + Math.cos(a) * 24, poi.z + Math.sin(a) * 24, poi); } catch (e) { console.warn(e); } }
+    }
+  },
+  'artifact:taken'(m, st, a) {
+    if (!a || a.misId !== m.id) return; const R = Missions.rt(m); if (R.beam) R.beam.visible = false;
+    G.msg(`${st.nome.charAt(0).toUpperCase() + st.nome.slice(1)} está no seu porão.`, 'good');
+    if (m.story) MisComms.say('brasa', STORY_LN.c4_got);
+    Missions.advance(m);
+  },
+  text(m, st) {
+    if (!MisSurf.onPlanet(st)) return MisSurf.spaceText(st);
+    const R = Missions.rt(m), P = G.surface.playerPos(), q = R.relic ? R.relic.pos : R.poi ? MIS.v1.set(R.poi.x, R.poi.h, R.poi.z) : null;
+    const d = q ? fmtDist(Math.hypot(P.x - q.x, P.z - q.z)) : '';
+    return { o: `Pegue ${st.nome} nas ruínas${d ? ' · ' + d : ''}`, h: R.relic ? 'Desembarque e aperte [F] ao lado do feixe de luz' : 'Siga o marcador até as ruínas' };
+  },
+  mark(m, st, mode, col) { if (Missions.inSys(st)) MisSurf.spaceMark(st, mode, col); },
+  smark(m, st, mode, col) {
+    const R = Missions.rt(m); if (!MisSurf.onPlanet(st) || !R.poi) return; const P = mode.playerPos(), q = R.relic ? R.relic.pos : MIS.v1.set(R.poi.x, R.poi.h + 10, R.poi.z);
+    Markers.add(q, `◆ ${st.nome} · ${fmtDist(Math.hypot(P.x - q.x, P.z - q.z))}`, col, true, 'mis');
+  },
+};
+// ---------- o grande final: a nau capitânia Implacável ----------
+MisStage.finale = {
+  far(m, st) { return `A Implacável espera em ${MIS.sysN(st.g, st.s)}`; },
+  spawn(m, st, mode, R) {
+    G.provoked = true; const p = mode.player, base = mode.station ? mode.station.pos : p.pos;
+    const c = MIS.spot(mode, 3300, base, new V3());
+    const f = { type: Missions.capType('patrulha'), fac: 'patrulha', name: 'Implacável · nau capitânia', capital: true };
+    const cap = Missions.makeCapital(mode, f, c, true, () => (st.prism ? 1 : 0.3));
+    cap.misKey = Missions.key(m); cap.misRole = 'alvo'; cap.misIdx = 0; R.cap = cap; R.focus = cap; R.ships.push(cap);
+    if (cap.misNative && st.prism) { cap.shield = 0; cap.maxShield = 0; }
+    FX.ring(c, 600, 0x9ad8ff, 2.2); FX.flash(c, 90000, 0x9ad8ff); G.shake(0.5); MIS.sfx(() => Sfx.jumpBoom());
+    const esc = mode.spawnGroup('patrulha', 3, c.clone().add(MIS.v1.set(0, 80, 140)), true);
+    for (const s of esc) { s.name = 'Escolta da Implacável'; s.misKey = Missions.key(m); s.misRole = 'escolta'; R.ships.push(s); }
+    // aliados
+    p.fwd(MIS.v1); const ap = MIS.v2.copy(p.pos).addScaledVector(MIS.v1, -160).add(MIS.v3.set(60, 30, 0));
+    const br = mode.makeNPC('leviata', 'jogador', ap, 'Brasa · "Velha Senhora"'); MIS_PROT.aliado(br); br.misRole = 'aliado'; R.allies = [br]; FX.ring(br.pos, 90, 0xff7a3a, 1);
+    if (MisStory.flags().zarko === 1) { const z = mode.makeNPC('corsario', 'jogador', ap.clone().add(MIS.v3.set(-120, 0, 40)), 'Zarko "Dente-de-Ouro"'); MIS_PROT.aliado(z); z.misRole = 'aliado'; R.allies.push(z); FX.ring(z.pos, 80, 0x8dff6a, 1); }
+    else { const z = mode.makeNPC('corsario', 'pirata', c.clone().add(MIS.v1.set(-300, 40, 200)), 'Zarko "Dente-de-Ouro" (traíra)'); z.misKey = Missions.key(m); z.misRole = 'escolta'; R.ships.push(z); }
+    R.tq = {}; R.prT = 0;
+    if (!st.intro) { st.intro = true; MisDlg.play(STORY_LN.c7_vaz, { vars: Missions.liveVars(), focus: cap, wait: 1.2, tag: 'FREQUÊNCIA DA PATRULHA' }); }
+    else MisComms.say('vaz', 'De volta, corsário? A Implacável não esquece. Eu também não.');
+  },
+  tick(m, st, mode, dt) {
+    const R = Missions.rt(m), cap = R.cap, p = mode.player; if (!cap) return;
+    if (!cap.alive) { R.respT = (R.respT == null ? 18 : R.respT) - dt; if (R.respT <= 0) { R.respT = null; R.spawned = false; MisComms.say('vaz', 'Você destruiu a minha nave? Eu tenho outra. Igualzinha. Tome isto!'); } return; }
+    if (!st.prism && p.alive) {
+      if (p.pos.distanceTo(cap.pos) < 700 + cap.radius) { R.prT += dt; if (R.prT >= 4) MisStage.finale.prism(m, st, mode, cap); } else R.prT = Math.max(0, R.prT - dt * 0.5);
+    }
+    const f = cap.hull / cap.maxHull;
+    for (const [k, lim] of [['f75', 0.75], ['f50', 0.5], ['f25', 0.3]]) if (f < lim && !R.tq[k]) { R.tq[k] = 1; MisComms.say('vaz', STORY_LN[k]); }
+    if (cap.disabled && !R.tq.dis) { R.tq.dis = 1; MisComms.say('brasa', STORY_LN.fdis); }
+    for (const a of R.allies || []) if (a.alive && a.ai && !a.target) { a.ai.home.copy(cap.pos); }
+  },
+  prism(m, st, mode, cap) {
+    st.prism = true;
+    if (cap.subs && cap.killSub) for (const sb of cap.subs) if (sb.kind === 'escudo' && sb.alive) { try { cap.killSub(sb, mode.player); } catch (e) { console.warn(e); } }
+    cap.shield = 0; cap.maxShield = 0; if (cap.dmgMul) cap.dmgMul *= 0.7;
+    FX.ring(cap.pos, cap.radius * 9, 0xb080ff, 1.8); FX.ring(mode.player.pos, 120, 0xb080ff, 1); FX.flash(cap.pos, 80000, 0xb080ff); G.shake(0.45);
+    MIS.sfx(() => { Sfx.jumpBoom(); Sfx.tone('sine', 180, 1200, 1.2, 0.08); });
+    MisComms.say('brasa', STORY_LN.prism1); MisComms.say('vaz', STORY_LN.prism2);
+    G.msg('O Prisma de Dobra apagou os escudos da Implacável!', 'good');
+  },
+  'ship:captured'(m, st, s) {
+    const R = Missions.rt(m); if (s !== R.cap && !(Missions.mine(m, s) && s.misRole === 'alvo')) return;
+    const h = G.d.hangar[G.d.active]; if (h) { h.misCap = true; h.name = `${SHIP_TYPES[h.type] ? SHIP_TYPES[h.type].nome : 'Nau'} "Implacável"`; }
+    else { const last = G.d.hangar[G.d.hangar.length - 1]; if (last) last.misCap = true; }
+    // a escolta bate em retirada
+    const mode = G.space; if (h && mode.player) mode.player.name = h.name;
+    for (const o of mode.ships.slice()) if (o.alive && o !== mode.player && !o.misAlly && (o.faction === 'patrulha' || o.misRole === 'escolta' || (hostile(o.faction, 'jogador') && o.pos.distanceTo(mode.player.pos) < 6000))) { FX.ring(o.pos, 80, 0x9ad8ff, 1); FX.flash(o.pos, 15000, 0x9ad8ff); mode.despawn(o); }
+    MisComms.say('oficial', 'Nau capitânia perdida! Todas as unidades: recuar, recuar!');
+    G.provoked = false; Missions.advance(m);
+  },
+  'ship:stolen'(m, st, s) { MisStage.finale['ship:captured'](m, st, s); },
+  text(m, st) {
+    const R = Missions.rt(m), cap = R.cap, M = G.space;
+    if (!cap || !cap.alive) return { o: 'A Implacável vai sair do salto...' };
+    const d = G.mode === M ? M.player.pos.distanceTo(cap.pos) : 0, hp = Math.round(Math.max(0, cap.hull) / cap.maxHull * 100);
+    if (!st.prism) return { o: `Chegue a 700 m da Implacável para o Prisma agir · ${fmtDist(d)}`, h: R.prT > 0 ? `Prisma de Dobra: ${Math.min(4, R.prT).toFixed(1)}/4 s` : 'Os escudos dela são fortes demais sem o Prisma', p: R.prT / 4 };
+    if (cap.misNative) return Missions.capText(cap, 'Implacável');
+    if (cap.disabled) return { o: `ABORDE a Implacável! [F] colado nela · ${fmtDist(d)}` };
+    return { o: `Derrube o casco da Implacável (${hp}%) · ${fmtDist(d)}`, h: 'Abaixo de 20% ela fica à deriva', p: hp / 100 };
+  },
+  mark(m, st, mode, col) {
+    const R = Missions.rt(m), P = mode.player.pos;
+    if (R.cap && R.cap.alive) { if (R.cap.misNative) Missions.capMark(R.cap, 'IMPLACÁVEL', col); else Markers.add(R.cap.pos, `◆ ${R.cap.disabled ? 'ABORDAR · ' : ''}IMPLACÁVEL · ${fmtDist(R.cap.pos.distanceTo(P))}`, col, true, 'mis'); }
+    for (const a of R.allies || []) if (a.alive) Markers.add(a.pos, `${a.name.split(' ·')[0].split(' "')[0]} · aliada`, '#8dff7a', false);
+  },
+};
+
+// =====================================================================
+//  CONTRATOS PROCEDURAIS — o quadro do Porto Livre
+// =====================================================================
+const MIS_NAMES = {
+  capitaes: ['"Sete-Dedos" Morvan', '"Ferrugem" Taliá', 'Nádia "Garra" Quaresma', '"Boca-Suja" Ortega', '"O Bispo" Kalu', 'Irmã Vex', '"Tio" Bruno Calhau', '"Meia-Lua" Sabrina', '"Barbas" Oliveira', '"Cachorro-Louco" Duda', '"Pólvora" Pinto', '"A Baronesa" Iris Quell', '"Sorriso" Tavares', '"Mão-de-Vaca" Leopoldo'],
+  clientes: ['O Sindicato do Vácuo', 'Madame Oruã', 'Os Primos Kessler', 'Um colecionador anônimo', 'A Seguradora Sideral (sim, uma seguradora)', 'Padre Lúcio, da Capela da Ferrugem', 'Bartolomeu Carcará', 'A Cooperativa dos Contrabandistas Aposentados', 'A Doutora Yuna Pax', 'Um sujeito de capuz que não quis dar o nome', 'A viúva de um caçador de recompensas', 'O dono de um bar que você nunca visitou'],
+  reliquias: ['o Olho de Vidro de Ur', 'a Concha Cantante', 'o Prisma Menor de Tessar', 'a Coroa de Espinhos Azuis', 'o Ídolo Que Ri', 'a Chave dos Mil Silêncios', 'o Metrônomo dos Antigos', 'a Lâmpada Que Não Apaga'],
+  apelidos: ['Fortuna Ingrata', 'Pérola do Abismo', 'Menina dos Olhos', 'Dona Encrenca', 'Sem Volta', 'Saudade', 'Mimosa', 'Joia Rara', 'Boa Viagem', 'Carta Branca'],
+};
+const MIS_BARKS = {
+  alvo: ['Quem mandou você? Diga que eu mando lembranças. Em pedaços.', 'Ah, um caçador de recompensas. Eu coleciono vocês. Na parede.', 'Você sabe quanto vale a minha cabeça? Eu sei. Eu mesmo aumentei o preço.', 'Mais um herói. O último virou sucata em dois minutos. Bateu o recorde.'],
+  dono: ['Tire as mãos da minha nave! Ainda estou pagando as parcelas!', 'Escolta! Tem um pirata olhando para a minha nave do jeito errado!', 'Essa nave é seguro, garantia e herança da minha avó. Nem pense nisso.'],
+  capital: ['Aqui é o comando do cruzador. Nave pirata, afaste-se ou será vaporizada.', 'Um caça contra um cruzador? Que coragem. Que burrice.'],
+  abutre: ['Essa sucata tem dono: o primeiro que chegar. E chegamos.', 'Saia de perto da carga e ninguém se machuca. Muito.', 'Destroço achado é destroço repartido. Repartido para nós.'],
+  comboio: ['Comboio sob escolta da Patrulha Colonial. Mantenha distância.', 'Atenção, comboio: nave suspeita se aproximando. Fechar formação.'],
+};
+const MisBoard = {
+  tierOf(g, s) { return clamp(MIS.sys(g, s).danger + g, 1, 6); },
+  mulOf(g, s) { return (0.75 + 0.3 * MIS.sys(g, s).danger) * (1 + 0.6 * g) * (1 + 0.03 * Math.min(20, Missions.d.rep)); },
+  epoch() { return Math.floor(G.d.playTime / 600); },
+  get() {
+    const d = Missions.d, gd = G.d, key = `${gd.g}-${gd.s}-${this.epoch()}`;
+    if (!d.board || d.board.key !== key) d.board = { key, offers: this.gen(gd.g, gd.s, key) };
+    return d.board;
+  },
+  gen(g, s, key) {
+    const r = new RNG(hash(Universe.seed, 'quadro', key)), jr = MIS.jr(), gal = Universe.galaxy(g);
+    const C = gal.systems.map((x, i) => ({ i, h: MisRoute.hops(g, s, i, jr) })).filter(x => x.h >= 0 && x.h <= 3);
+    const out = [];
+    for (const k of MIS.shuffle(Object.keys(this.T), r)) { if (out.length >= 5) break; const o = this.T[k].call(this, r, g, s, C); if (o) out.push(o); }
+    return out;
+  },
+  // cria uma oferta de um tipo específico aqui (usado pelos testes e pela depuração)
+  make(kind, seed = 1) {
+    const gd = G.d, r = new RNG(seed), jr = MIS.jr(), gal = Universe.galaxy(gd.g);
+    const C = gal.systems.map((x, i) => ({ i, h: MisRoute.hops(gd.g, gd.s, i, jr) })).filter(x => x.h >= 0 && x.h <= 3);
+    return this.T[kind].call(this, r, gd.g, gd.s, C);
+  },
+  pickC(r, C, f) { const L = C.filter(f); return L.length ? r.p(L) : null; },
+  T: {
+    cacada(r, g, s, C) {
+      const c = this.pickC(r, C, x => x.h <= 2); if (!c) return null;
+      const tier = this.tierOf(g, c.i), fac = r.c(0.6) ? 'pirata' : 'cacador', nm = r.p(MIS_NAMES.capitaes), short = nm.split(' ')[0];
+      const lt = tier >= 4 ? 'leviata' : tier >= 2 ? 'corsario' : 'vespa', esc = clamp(Math.round(tier * 0.7), 1, 4);
+      const foes = [{ type: lt, fac, name: (fac === 'pirata' ? 'Capitão ' : 'Caçador ') + nm, role: 'alvo', hp: 1.2 + tier * 0.15 }];
+      for (let i = 0; i < esc; i++) foes.push({ type: r.p(['vespa', 'corsario', 'vespa']), fac, name: `Ala de ${short}`, role: 'escolta', count: false });
+      const client = r.p(MIS_NAMES.clientes), sn = MIS.sysN(g, c.i);
+      return {
+        kind: 'cacada', title: nm, client, tier, g, s: c.i, dl: (14 + 7 * c.h) * 60, reward: MIS.round((2200 + 900 * esc) * this.mulOf(g, c.i)),
+        desc: r.p([`${client} quer ${nm} fora do jogo. Dívidas, ofensas e uma nave roubada: escolha o motivo.`, `${nm} anda cobrando pedágio em ${sn} sem pagar comissão a quem devia. Resolva isso.`, `Recompensa por ${nm}, vivo ou em pedaços. O cliente prefere em pedaços.`]) + ` Escolta de ${esc} nave${esc > 1 ? 's' : ''}.${fac === 'pirata' ? ' Piratas fogem quando apanham: não deixe escapar.' : ''}`,
+        stages: [{ k: 'kill', g, s: c.i, foes, dead: [], need: 1, prog: 0, failFlee: true, label: nm, bark: 'alvo' }],
+      };
+    },
+    contrabando(r, g, s, C) {
+      const c = this.pickC(r, C, x => x.h >= 1 && MIS.sys(g, x.i).station); if (!c) return null;
+      const tier = this.tierOf(g, c.i), n = r.i(4, 8), dep = MIS.round(n * GOODS.contrabando.preco * 0.5);
+      const reward = MIS.round(n * GOODS.contrabando.preco * (1 + 0.35 * c.h) * this.mulOf(g, c.i) + 1200) + dep, sn = MIS.sysN(g, c.i);
+      return {
+        kind: 'contrabando', title: `${n} caixas para ${sn}`, client: r.p(MIS_NAMES.clientes), tier, g, s: c.i, dl: (12 + 6 * c.h) * 60, reward, dep, give: { good: 'contrabando', n },
+        desc: `Leve ${n} caixas de contrabando ao ${MIS.port(g, c.i)}, em ${sn}. Não abra, não pergunte e não pare para a Patrulha (ou pare, e perca tudo). Caução de ₡${fmt(dep)}, devolvida na entrega.`,
+        stages: [{ k: 'deliver', g, s: c.i, good: 'contrabando', n, strict: true, insp: clamp(0.45 + tier * 0.08, 0.45, 0.9) }],
+      };
+    },
+    roubo(r, g, s, C) {
+      const c = this.pickC(r, C, x => x.h <= 2); if (!c) return null;
+      const tier = this.tierOf(g, c.i), cap = tier >= 5 || (g >= 1 && tier >= 4);
+      const type = cap ? Missions.capType('patrulha') : tier <= 2 ? 'mula' : tier === 3 ? 'corsario' : 'leviata';
+      const nick = r.p(MIS_NAMES.apelidos), tn = cap ? (type !== 'leviata' ? SHIP_TYPES[type].nome : 'Cruzador') : SHIP_TYPES[type].nome;
+      const fac = cap ? 'patrulha' : r.c(0.55) ? 'mercante' : 'pirata', ef = fac === 'mercante' ? 'patrulha' : fac, client = r.p(MIS_NAMES.clientes);
+      const foes = [{ type, fac, name: `${tn} "${nick}"`, role: 'alvo', capture: true, capital: cap, hp: cap ? 1 : 1.1 }];
+      const ne = cap ? 3 + (tier >= 6 ? 1 : 0) : fac === 'mercante' ? 1 + (tier >= 3 ? 1 : 0) : 2;
+      for (let i = 0; i < ne; i++) foes.push({ type: r.p(cap ? ['corsario', 'leviata', 'vespa'] : ['vespa', 'corsario']), fac: ef, name: ef === 'patrulha' ? 'Escolta da Patrulha' : `Ala da "${nick}"`, role: 'escolta', count: false });
+      const reward = MIS.round(cap ? 26000 * this.mulOf(g, c.i) : (SHIP_TYPES[type].preco * 0.22 + 1800) * this.mulOf(g, c.i));
+      return {
+        kind: 'roubo', title: `${tn} "${nick}"`, client, tier, g, s: c.i, dl: (16 + 7 * c.h) * 60, reward, hangar: true,
+        desc: cap ? `${client} quer o cruzador "${nick}" da Patrulha. Sim, a nave capital. Derrube escudos, motores e torretas e aborde pela eclusa. Ninguém disse que ia ser fácil; disseram que ia pagar.`
+          : `${client} quer a ${tn} "${nick}" ${fac === 'mercante' ? 'de um mercante que deve a quem não devia' : 'de uma gangue rival'}. Desative (casco abaixo de 20%) e aborde com F. A nave fica com você; o cliente só quer ver o dono chorar.`,
+        stages: [{ k: 'capture', g, s: c.i, foes, dead: [], label: `${tn} "${nick}"`, hname: `${cap ? (SHIP_TYPES[type] ? SHIP_TYPES[type].nome : 'Cruzador') : tn} "${nick}"` }],
+      };
+    },
+    posto(r, g, s, C) {
+      const c = this.pickC(r, C, x => x.h <= 2); if (!c) return null;
+      const D = Universe.system(g, c.i).detail, pi = r.i(0, D.planets.length - 1), pl = D.planets[pi], client = r.p(MIS_NAMES.clientes);
+      return {
+        kind: 'posto', title: `Posto em ${pl.nome}`, client, tier: this.tierOf(g, c.i), g, s: c.i, dl: (20 + 7 * c.h) * 60, reward: MIS.round(3000 * this.mulOf(g, c.i)),
+        desc: r.p([`A milícia de ${pl.nome} anda cobrando "taxa de proteção" de quem não pediu proteção. ${client} quer o posto avançado no chão.`, `${client} precisa que o posto da milícia em ${pl.nome} pare de funcionar. Torretas, milicianos, a cafeteira: tudo.`]) + ' Pouse e limpe o posto.',
+        stages: [{ k: 'post', g, s: c.i, pi }],
+      };
+    },
+    artefato(r, g, s, C) {
+      const c = this.pickC(r, C, x => x.h >= 1) || this.pickC(r, C, () => true); if (!c) return null;
+      const D = Universe.system(g, c.i).detail, pi = r.i(0, D.planets.length - 1), pl = D.planets[pi], rel = r.p(MIS_NAMES.reliquias), client = r.p(MIS_NAMES.clientes);
+      return {
+        kind: 'artefato', title: rel.charAt(0).toUpperCase() + rel.slice(1), client, tier: this.tierOf(g, c.i), g, s: c.i, dl: (24 + 8 * c.h) * 60, reward: MIS.round(4200 * this.mulOf(g, c.i)),
+        desc: `${client} quer ${rel}, nas ruínas de ${pl.nome} (${MIS.sysN(g, c.i)}). Traga até aqui, no ${MIS.port(g, s)}. As criaturas que guardam o lugar não foram consultadas.`,
+        stages: [{ k: 'relic', g, s: c.i, pi, nome: rel }, { k: 'deliver', g, s, good: 'artefato', n: 1, strict: true }],
+      };
+    },
+    resgate(r, g, s, C) {
+      const c = this.pickC(r, C, x => x.h <= 2); if (!c) return null;
+      const tier = this.tierOf(g, c.i), type = r.p(['mula', 'mula', 'corsario', 'leviata']), nm = `${SHIP_TYPES[type].nome} "${r.p(MIS_NAMES.apelidos)}"`, client = r.p(MIS_NAMES.clientes);
+      if (r.c(0.45)) return {
+        kind: 'resgate', title: `Reboque: ${nm}`, client, tier, g, s: c.i, dl: (18 + 7 * c.h) * 60, reward: MIS.round(1800 * this.mulOf(g, c.i) + SHIP_TYPES[type].preco * 0.05), hangar: true,
+        desc: `A ${nm} está à deriva em ${MIS.sysN(g, c.i)}, sem tripulação e sem dono. ${client} paga para vê-la registrada no nome de alguém. Que tal o seu? Encoste e aborde com F.`,
+        stages: [{ k: 'claim', g, s: c.i, type, name: nm }],
+      };
+      return {
+        kind: 'resgate', title: `Salvamento: ${nm}`, client, tier, g, s: c.i, dl: (18 + 7 * c.h) * 60, reward: MIS.round(2600 * this.mulOf(g, c.i)),
+        desc: `A ${nm} foi abandonada em ${MIS.sysN(g, c.i)} com a carga intacta. Fique colado nela enquanto a carga é transferida. Os abutres vão sentir o cheiro.`,
+        stages: [{ k: 'hold', g, s: c.i, obj: 'derelict', type, name: nm, secs: 24 + tier * 3, r: 230, prog: 0, wf: [], verb: 'Transfira a carga', waves: [{ at: 0.18, fac: 'pirata', n: 1 + Math.floor(tier / 2) }, { at: 0.6, fac: tier >= 3 ? 'cacador' : 'pirata', n: 2 + Math.floor(tier / 3) }], loot: [['tecnologia', 2 + tier], ['sucata', 3]] }],
+      };
+    },
+    comboio(r, g, s, C) {
+      const c = this.pickC(r, C, x => x.h <= 2); if (!c) return null;
+      const tier = this.tierOf(g, c.i), tr = r.p(TRADERS);
+      return {
+        kind: 'comboio', title: `Comboio da ${tr}`, client: r.p(MIS_NAMES.clientes), tier, g, s: c.i, dl: (16 + 7 * c.h) * 60, reward: MIS.round(3600 * this.mulOf(g, c.i)),
+        desc: `Um comboio da ${tr} cruza ${MIS.sysN(g, c.i)}: 3 cargueiros e escolta da Patrulha. Destrua ou capture 2 antes que saltem para fora. O que cair no vácuo é seu.`,
+        stages: [{ k: 'convoy', g, s: c.i, n: 3, need: 2, kills: 0, gone: 0, left: 170, trader: tr, esc: 1 + Math.floor(tier / 2) }],
+      };
+    },
+  },
+  reqFail(o) {
+    if (Missions.d.active.length >= 3) return 'Máximo de 3 contratos ao mesmo tempo. Ganância tem limite (o seu é três).';
+    if (o.give && G.cargoFree() < o.give.n) return `Porão sem espaço: precisa de ${o.give.n} livres.`;
+    if (o.dep && G.d.credits < o.dep) return `Caução de ₡${fmt(o.dep)}: créditos insuficientes.`;
+    if (o.hangar && G.d.hangar.length >= Missions.hangarMax()) return `Hangar cheio (${Missions.hangarMax()} naves). Venda uma antes de roubar outra.`;
+    return null;
+  },
+  accept(i) {
+    const b = this.get(), o = b.offers[i]; if (!o) return;
+    const why = this.reqFail(o); if (why) { MisUI.note(why, 'warn'); MIS.sfx(() => Sfx.deny()); return; }
+    const m = JSON.parse(JSON.stringify(o)); const d = Missions.d;
+    m.id = 'c' + (d.nextId++); m.status = 'ativa'; m.st = 0; m.deadline = o.dl ? G.d.playTime + o.dl : 0; m.from = { g: G.d.g, s: G.d.s };
+    b.offers.splice(i, 1);
+    if (o.dep) G.d.credits -= o.dep;
+    if (o.give) G.d.cargo[o.give.good] = (G.d.cargo[o.give.good] || 0) + o.give.n;
+    d.active.push(m); d.tracked = m.id; Missions.rt(m).arrived = true; Missions.enter(m);
+    const K = MIS_KINDS[m.kind]; MIS.sfx(() => { Sfx.coin(); Sfx.ui(); });
+    MisUI.note(`<b style="color:${K.cor}">${K.ico} Contrato aceito:</b> ${MIS.esc(m.title)}. Ao desatracar, siga o rastreador${Touch.enabled ? ' e toque em ROTA ◆' : ' e aperte N para traçar a rota'}.`, 'good');
+    Bus.emit('mission:accepted', m); G.save();
+  },
+  abandon(id) {
+    const m = Missions.d.active.find(x => x.id === id); if (!m) return;
+    Missions.fail(m, 'Abandonado. O cliente vai lembrar disso. Clientes sempre lembram.');
+  },
+  skulls(t) { return '☠'.repeat(clamp(Math.ceil(t / 1.2), 1, 5)); },
+  card(o, i) {
+    const K = MIS_KINDS[o.kind], h = MisRoute.hops(G.d.g, G.d.s, o.s, MIS.jr()), sn = MIS.sysN(o.g, o.s), dg = MIS.sys(o.g, o.s).danger, why = this.reqFail(o);
+    return `<div class="mcard" style="--k:${K.cor}"><div class="mh">${K.ico} ${K.nome}<span class="rw">₡ ${fmt(o.reward)}</span></div>` +
+      `<div class="mt">${MIS.esc(o.title)}</div><div class="md">${MIS.esc(o.desc)}</div>` +
+      `<div class="mm">${MIS.esc(sn)} ${'▲'.repeat(dg)} · ${h <= 0 ? 'neste sistema' : h + (h > 1 ? ' saltos' : ' salto')} · prazo ${Math.round(o.dl / 60)} min · <span class="sk">${this.skulls(o.tier)}</span></div>` +
+      `<div><span class="btn ${why ? 'dis' : ''}" data-a="mAcc:${i}">ACEITAR</span>${why ? `<span class="dim" style="font-size:11.5px">${MIS.esc(why)}</span>` : ''}</div></div>`;
+  },
+  activeCard(m, at = 'data-a') {
+    const K = Missions.kindOf(m), T = Missions.objText(m), left = m.deadline ? m.deadline - G.d.playTime : 0, tr = Missions.trackedM() === m;
+    return `<div class="mcard" style="--k:${K.cor}"><div class="mh">${K.ico} ${K.nome}${tr ? ' · RASTREADO' : ''}<span class="rw">₡ ${fmt(m.reward)}</span></div>` +
+      `<div class="mt">${MIS.esc(m.title)}</div><div class="mp">▸ ${MIS.esc(T.o)}</div>` +
+      `<div class="mm">${m.deadline ? `prazo ${MIS.clock(left)} de voo` : 'sem prazo'}${T.h ? ' · ' + MIS.esc(T.h) : ''}</div>` +
+      `<div>${tr ? '' : `<span class="btn" ${at}="mTrk:${m.id}">RASTREAR</span>`}<span class="btn red" ${at}="mAbn:${m.id}">${Missions.confirm === m.id ? 'CONFIRMAR ABANDONO?' : 'ABANDONAR'}</span></div></div>`;
+  },
+  storyBox() {
+    const S = Missions.d.story, m = S.m;
+    if (S.done) return `<div class="mstory"><img src="${MisPortraits.url('brasa')}" alt=""><div><div class="sc">✦ A LENDA DO CORSÁRIO · CONCLUÍDA</div><div class="st">Você é a lenda.</div><div class="so">Os portos ainda contam a história da Implacável. Reveja as cenas no Diário de Bordo (pausa).</div></div></div>`;
+    if (!m) return '';
+    const T = Missions.objText(m);
+    return `<div class="mstory"><img src="${MisPortraits.url('brasa')}" alt=""><div style="min-width:0"><div class="sc">✦ A LENDA DO CORSÁRIO · CAPÍTULO ${m.ch + 1}/${STORY_CH.length}</div><div class="st">${MIS.esc(m.title)}</div><div class="so">▸ ${MIS.esc(T.o)}</div></div></div>`;
+  },
+  // aba CONTRATOS da estação
+  tab: {
+    id: 'contratos',
+    get label() { return 'CONTRATOS'; },
+    render() {
+      const d = Missions.d, b = MisBoard.get(), mins = Math.max(1, Math.ceil(((MisBoard.epoch() + 1) * 600 - G.d.playTime) / 60));
+      const lv = d.rep >= 20 ? 'Lendário' : d.rep >= 10 ? 'Temido' : d.rep >= 4 ? 'Conhecido' : 'Novato';
+      let h = MisBoard.storyBox();
+      h += `<h3>QUADRO DE CONTRATOS <span class="dim" style="font-size:11px;letter-spacing:1px">· renova em ${mins} min de voo · reputação: ${lv} (${d.rep})</span></h3>`;
+      h += b.offers.length ? `<div class="mgrid">${b.offers.map((o, i) => MisBoard.card(o, i)).join('')}</div>` : '<p class="dim">Quadro vazio. Volte mais tarde ou tente outro porto.</p>';
+      h += `<h3>SEUS CONTRATOS (${d.active.length}/3)</h3>`;
+      h += d.active.length ? `<div class="mgrid">${d.active.map(m => MisBoard.activeCard(m)).join('')}</div>` : '<p class="dim">Nenhum contrato ativo.</p>';
+      h += '<p class="dim" style="font-size:12px">Prazos contam só o tempo de voo. Morrer cancela os contratos ativos. Recompensas crescem com o perigo do sistema (▲) e com a galáxia.</p>';
+      return h;
+    },
+    act(cmd, x) {
+      if (cmd === 'mAcc') { MisBoard.accept(+x); return true; }
+      if (cmd === 'mTrk') { Missions.d.tracked = x; MIS.sfx(() => Sfx.ui()); return true; }
+      if (cmd === 'mAbn') { if (Missions.confirm === x) { Missions.confirm = null; MisBoard.abandon(x); } else { Missions.confirm = x; MIS.sfx(() => Sfx.ui()); } return true; }
+      return false;
+    },
+  },
+};
+
+// =====================================================================
+//  CAMPANHA: A LENDA DO CORSÁRIO (7 capítulos)
+//  Brasa (mentora contrabandista, ex-Patrulha), Zarko Dente-de-Ouro (rival),
+//  Almirante Vaz (obcecado por você e pela Brasa), Carcará (o agiota).
+// =====================================================================
+const STORY_LN = {
+  intro: [
+    { card: { t: 'A LENDA DO CORSÁRIO', s: 'Capítulo 1 · Pedágio', d: 3.2 } },
+    { w: 'carcara', if: v => v.novo, t: 'Bom dia, capitão. Bartolomeu Carcará, do Banco Fraterno do Vácuo. Fraterno porque eu trato todo devedor como família. Família que me deve.' },
+    { w: 'carcara', if: v => !v.novo, t: 'Capitão! Quanto tempo. Bartolomeu Carcará, do Banco Fraterno do Vácuo. Revisando a contabilidade, encontrei um pequeno detalhe a seu respeito.' },
+    { w: 'carcara', t: 'A {nave}? Fui eu que financiei. Ela é sua, tecnicamente. Até a última parcela, ela é minha, emocionalmente.' },
+    {
+      w: 'carcara', t: 'Saldo devedor: ₡ {divida}. Uma parcela de ₡ {parcela} a cada 15 minutos de voo, juros de 1% por período. Os juros são camaradas. Os cobradores, menos.', o: [
+        { t: 'Eu vou pagar. Algum dia.', r: [{ w: 'carcara', t: '"Algum dia" não é uma data, capitão. Mas eu anoto mesmo assim. Eu anoto tudo.' }] },
+        { t: 'E se eu simplesmente sumir?', r: [{ w: 'carcara', t: 'Ninguém some do Carcará. Um devedor se escondeu num buraco negro, uma vez. Mandei a fatura para o horizonte de eventos. Ele pagou.' }] }],
+    },
+    { w: 'carcara', t: 'Pague em qualquer Porto Livre, na aba DÍVIDA. Tenha um ótimo dia. Ou pelo menos um dia lucrativo.' },
+    { w: 'brasa', glitch: true, t: '...kssshh... Ei, você aí na lata velha! Sim, você, com o motor tossindo que nem avô em velório.' },
+    {
+      w: 'brasa', t: 'Ouvi a conversa. Todo mundo deve ao Carcará: ele é a gravidade desta galáxia. Me chamam de Brasa. Contrabandeio desde que a Patrulha usava fralda.', o: [
+        { t: 'E o que você quer comigo?', r: [{ w: 'brasa', t: 'Alguém desesperado o bastante para aceitar trabalho sujo. Dá para ouvir a sua dívida daqui.' }] },
+        { t: 'Quem garante que você não é pior que o agiota?', r: [{ w: 'brasa', t: 'Ninguém. Mas eu pago adiantado em conselhos e em dia em créditos. É mais do que ele pode dizer.' }] }],
+    },
+    { w: 'brasa', t: 'Primeiro, um teste. Dois cobradores de pedágio dos Cães do Vácuo estão achacando quem sai deste porto. Eles acham que a rota é deles.' },
+    { w: 'brasa', t: 'Mostre que a rota é de quem atira melhor. Depois atraque e venha tomar um café. O café é horrível. Mas é de graça.', fn: () => MisUI.tip() },
+  ],
+  pedagio: 'Pedágio, amigo! Cinquenta por cento de tudo. Ou cem por cento de você.',
+  c1_fim: [
+    { w: 'brasa', t: 'Nada mal. Os Cães vão uivar por uma semana. E o café estava mesmo horrível, não estava?' },
+    { w: 'brasa', t: 'Aqui: ₡ 1.500 pelo serviço. Sugiro dar uma parte ao Carcará antes que ele mande alguém medir a sua nave para um caixão.' },
+  ],
+  c2_ini: [
+    { card: { t: 'CAPÍTULO 2', s: 'Carga Quente' } },
+    { w: 'brasa', t: 'Agora, o trabalho de verdade. Seis caixas de "peças de reposição". Não abra. Sério. O último que abriu ainda está procurando as sobrancelhas.' },
+    {
+      w: 'brasa', t: 'Leve até o {porto2}, em {sis2}. A Patrulha adora parar quem passa com cara de culpado. E você tem cara de culpado.', o: [
+        { t: 'E se a Patrulha mandar parar?', r: [{ w: 'brasa', t: 'Você pode parar e perder a carga, a dignidade e o meu contato. Ou não parar. Eu recomendo não parar.' }] },
+        { t: 'Eu nunca paro.', r: [{ w: 'brasa', t: 'É o que todos dizem. Até o primeiro míssil.' }] }],
+    },
+    { w: 'brasa', t: 'Mais uma coisa: um pirata metido, Zarko Dente-de-Ouro, anda rondando essa rota. Se ele aparecer, não discuta. Ele adora discutir.' },
+  ],
+  z1: 'Ora, ora! A entrega da velha Brasa! O Dente-de-Ouro agradece a gentileza e aceita a carga como presente.',
+  z1flee: 'Isso não acabou! Ninguém arranha a pintura do Dente-de-Ouro e sai sorrindo!',
+  z1out: 'Lembre deste sorriso, parceiro. Ele brilha no escuro.',
+  c2_fim: [
+    { w: 'brasa', glitch: true, t: 'Entregou? Com a carga inteira? Estou quase emocionada. Quase.' },
+    { w: 'brasa', t: 'Esse Zarko Malvês é um pirata de vitrine: muito brilho, pouco casco. Mas tem amigos onde não deveria ter. Fique de olho nele.' },
+  ],
+  c3_ini: [
+    { card: { t: 'CAPÍTULO 3', s: 'Códigos de Acesso' } },
+    { w: 'brasa', t: 'Próximo passo: preciso de códigos de acesso da Patrulha. A milícia de {pl3}, em {sis3}, guarda uma cópia num posto avançado.' },
+    {
+      w: 'brasa', t: 'Pouse, desmonte o posto e o terminal entrega os códigos sozinho. Terminais são como milicianos: sem ninguém vigiando, contam tudo.', o: [
+        { t: 'Para que você quer códigos da Patrulha?', r: [{ w: 'brasa', t: 'Curiosidade profissional. Pergunte de novo daqui a uns capítulos da sua vida.' }] },
+        { t: 'Desmontar um posto inteiro? Fácil.', r: [{ w: 'brasa', t: 'Gosto da confiança. Leve a escopeta também: confiança não para bala.' }] }],
+    },
+  ],
+  c3_post: 'Códigos copiados. Agora suba para a órbita antes que a milícia chame os primos. Eles têm muitos primos.',
+  c3_vaz: [
+    { w: 'vaz', glitch: true, t: 'Então é você. O corsário que anda fazendo barulho no meu setor.' },
+    {
+      w: 'vaz', t: 'Almirante Tancredo Vaz, Patrulha Colonial. Você não me conhece. Eu conheço você. Tenho uma pasta. Uma pasta grossa.', o: [
+        { t: 'Tem foto boa minha?', r: [{ w: 'vaz', t: 'Tenho três. Em todas você está fugindo.' }] },
+        { t: 'Almirante de quê? Daquele posto que eu acabei de desmontar?', r: [{ w: 'vaz', t: 'Aquele posto custou quarenta mil créditos ao contribuinte. Eu vou cobrar. Com juros. Aprendi com um conhecido seu.' }] }],
+    },
+    { w: 'vaz', t: 'Diga a quem está puxando as suas cordas: eu também sei puxar. E as minhas cordas têm canhões.' },
+  ],
+  c3_fim: [
+    {
+      w: 'brasa', t: 'O Vaz falou com você? Pessoalmente? ...Interessante.', o: [
+        { t: 'Você conhece ele?', r: [{ w: 'brasa', t: 'Todo mundo conhece o Vaz. Ele faz questão.' }] },
+        { t: 'Ele tem uma pasta sobre mim.', r: [{ w: 'brasa', t: 'Ele tem pasta sobre todo mundo. A sua deve ser a mais fina. Por enquanto.' }] }],
+    },
+    { w: 'brasa', t: 'Bom trabalho com os códigos. Aqui estão ₡ 4.000. Gaste com juízo. Ou com o Carcará, que dá no mesmo.' },
+  ],
+  c4_ini: [
+    { card: { t: 'CAPÍTULO 4', s: 'O Prisma' } },
+    { w: 'brasa', t: 'Os códigos abrem portas. Mas aonde vamos, precisamos de algo mais antigo: um Prisma de Dobra. Há um enterrado nas ruínas de {pl4}, em {sis4}.' },
+    { w: 'brasa', t: 'Os antigos que construíram aquilo sumiram faz um milhão de anos. Os bichos que guardam o lugar, infelizmente, não.' },
+  ],
+  c4_got: 'Sentiu o zumbido? É ele. Agora saia daí antes que os donos voltem. Os donos têm dentes.',
+  c4_fim: [
+    {
+      w: 'brasa', t: 'O Prisma de Dobra. Os antigos usavam isso para apagar o escudo de qualquer coisa que voasse. Até das grandes.', o: [
+        { t: 'Grandes quanto?', r: [{ w: 'brasa', t: 'Grandes o bastante para ter um almirante dentro.' }] },
+        { t: 'Quanto vale isso?', r: [{ w: 'brasa', t: 'Mais que este porto inteiro. Não venda. Estou falando sério. Estou olhando para você.' }] }],
+    },
+  ],
+  c5_ini: [
+    { card: { t: 'CAPÍTULO 5', s: 'Traição' } },
+    {
+      w: 'brasa', t: 'Notícia ruim: o Zarko mandou recado. Quer fazer as pazes e oferece ajuda. Encontro em {sis5}.', o: [
+        { t: 'Vou, mas com o dedo no gatilho.', r: [{ w: 'brasa', t: 'É o único jeito de ir a qualquer lugar.' }] },
+        { t: 'Isso tem cheiro de armadilha.', r: [{ w: 'brasa', t: 'Tudo tem cheiro de armadilha. Vá mesmo assim. E volte.' }] }],
+    },
+  ],
+  z2: 'Aí está a estrela do show! Desculpe, parceiro. Nada pessoal: o Vaz paga melhor que a velha.',
+  v2: 'Obrigado pela entrega, Malvês. Mas a Patrulha não negocia com pirata. Fogo em todos.',
+  z2b: 'Ei! EI! Isso não estava no contrato!',
+  z2adrift: 'Motor fundido! Ei, parceiro... uma mãozinha? Pelos velhos tempos? Que velhos tempos? Sei lá, inventa uns!',
+  c5_escolha: [
+    { w: 'zarko', t: 'Tá bom, tá bom. Eu vendi você. Em minha defesa: o Vaz ofereceu muito dinheiro. E eu também devo ao Carcará. Todo mundo deve ao Carcará.' },
+    {
+      w: 'zarko', t: 'E aí ele mandou atirar em mim também. Dá para acreditar? Não se pode confiar em ninguém hoje em dia.', o: [
+        { t: 'Rebocar o Zarko até um porto. (Você vai se arrepender.)', f: () => { MisStory.flags().zarko = 1; }, r: [{ w: 'zarko', t: 'Você é um otário, parceiro. Um otário de coração de ouro. O Dente-de-Ouro paga as dívidas. Às vezes.' }] },
+        { t: 'Deixar o Zarko flutuando. (Ele vai se arrepender.)', f: () => { MisStory.flags().zarko = 0; }, r: [{ w: 'zarko', t: 'Ei! EI! Isso é muito pirata da sua parte! ...Respeito. Mas eu volto para me vingar, tá?' }] }],
+    },
+    { w: 'brasa', glitch: true, t: 'Escutei tudo. Volte para o {porto}. Está na hora de você saber de umas coisas.', fn: () => MisStory.zarkoExit() },
+  ],
+  c5_fim: [
+    {
+      w: 'brasa', t: 'Então o Vaz já está mordendo a isca. Ótimo.', o: [
+        { t: 'Isca? Que isca?', r: [{ w: 'brasa', t: 'Senta. Hora de uma história.' }] },
+        { t: 'Por que eu tenho a impressão de que a isca sou eu?', r: [{ w: 'brasa', t: 'Porque você é mais esperto do que parece. O que, convenhamos, não é difícil.' }] }],
+    },
+    { w: 'brasa', t: 'Trinta anos atrás, a Patrulha tinha uma comandante promissora: Iracema Valdez. Segunda no comando de um certo capitão Tancredo Vaz.' },
+    {
+      w: 'brasa', t: 'Um dia ela pegou uma fragata da Patrulha "emprestada". Nunca devolveu. Desde então, o Vaz caça qualquer coisa que cheire a mim.', o: [
+        { t: 'Você me usou como isca!', r: [{ w: 'brasa', t: 'Usei. E você foi uma isca excelente: barulhenta, endividada e impossível de ignorar.' }] },
+        { t: 'Você era da Patrulha?!', r: [{ w: 'brasa', t: 'Ninguém é perfeito. Eu me recuperei.' }] }],
+    },
+    { w: 'brasa', t: 'O Vaz nunca tira a nau capitânia do núcleo. A Implacável: a maior coisa que a Patrulha já pôs no vácuo. Mas por você... ele tiraria.' },
+    {
+      w: 'brasa', t: 'Com os códigos, ele vai achar que encontrou o nosso esconderijo. O Prisma apaga os escudos dela. E você entra pela porta da frente.', o: [
+        { t: 'E o que eu ganho?', r: [{ w: 'brasa', t: 'Uma nave capital, criança. Entregue ao Carcará e a dívida vira lembrança. Ou fique com ela e vire lenda.' }] },
+        { t: 'Isso é loucura.', r: [{ w: 'brasa', t: 'Loucura é pagar parcela para o Carcará até morrer. Isto aqui é História.' }] }],
+    },
+  ],
+  c6_ini: [
+    { card: { t: 'CAPÍTULO 6', s: 'O Farol' } },
+    { w: 'brasa', t: 'Vá até {sisG}, o sistema do Portal. Tem uma repetidora da Patrulha lá. Fique colado nela enquanto os códigos falsos são transmitidos.' },
+    { w: 'brasa', t: 'Vai ter companhia. A Patrulha não gosta que mexam nas antenas dela. Ninguém gosta, na verdade.' },
+  ],
+  c6_a: 'Acesso não autorizado à repetidora! Todas as unidades: interceptar!',
+  c6_mordeu: [['vaz', 'Achei vocês. Finalmente. Fiquem exatamente onde estão.'], ['brasa', 'Ele mordeu! Atraque no {portoG} e se prepare. Eu chego já.']],
+  c6_fim: [
+    { w: 'brasa', t: 'Cheguei. Trouxe café. Continua horrível.' },
+    { w: 'brasa', t: 'A Implacável sai do salto em minutos. Repare a nave, recarregue os mísseis, reze se for do tipo que reza.' },
+    {
+      w: 'brasa', t: 'Quando você desatracar, a festa começa. Chegue perto dela e o Prisma apaga os escudos. Derrube o casco, ela fica à deriva, e você aborda.', o: [
+        { t: 'E se der errado?', r: [{ w: 'brasa', t: 'Aí você morre famoso. Também é um jeito de quitar dívida.' }] },
+        { t: 'Pronto. Vamos roubar uma nave capital.', r: [{ w: 'brasa', t: 'Essa é a frase mais bonita que eu ouço em trinta anos.' }] }],
+    },
+  ],
+  c7_ini: [{ card: { t: 'CAPÍTULO 7', s: 'A Lenda do Corsário', d: 3.2 } }],
+  c7_vaz: [
+    { w: 'vaz', cam: 'alvo', glitch: true, t: 'Eu esperei trinta anos por este dia, Valdez. Eu sei que você está aí.' },
+    { w: 'brasa', cam: 'eu', t: 'Oi, Tancredo. Você engordou. A nave, digo.' },
+    {
+      w: 'vaz', cam: 'alvo', t: 'E você, corsário. Você é só um peão. Renda-se e eu deixo você esfregar o convés da Implacável pelo resto da vida.', o: [
+        { t: 'Vim buscar a nave, Almirante. Pode deixar a chave na ignição.', r: [{ w: 'vaz', cam: 'alvo', t: '...Fogo. Fogo com tudo.' }] },
+        { t: 'O convés tem vista?', r: [{ w: 'vaz', cam: 'alvo', t: 'TODOS OS CANHÕES. AGORA.' }] }],
+    },
+    { w: 'zarko', if: () => MisStory.flags().zarko === 1, glitch: true, t: 'E o Dente-de-Ouro chegou para a festa! Falei que pago as minhas dívidas. Às vezes. Hoje é uma dessas vezes!' },
+    { w: 'zarko', if: () => MisStory.flags().zarko !== 1, glitch: true, cam: 'alvo', t: 'Lembra de mim, parceiro? Aquele que você deixou flutuando? Agora eu trabalho para o Almirante. Surpresa!' },
+    { w: 'brasa', cam: 'eu', t: 'Plano simples: chegue a 700 metros dela e o Prisma apaga os escudos. Derrube o casco, ela fica à deriva, você aborda. Eu cuido das escoltas.' },
+  ],
+  f75: 'Isso é um arranhão. A Implacável já sobreviveu a guerras.',
+  f50: 'Engenharia! Por que a minha nave está fazendo esse barulho?',
+  f25: 'Isso não é possível. Eu tenho uma pasta sobre você. Uma pasta GROSSA.',
+  fdis: 'Ela está à deriva! Encoste e aborde, rápido!',
+  prism1: 'Agora! O Prisma apagou os escudos dela!',
+  prism2: 'O que foi isso? ...Valdez. Sempre trapaceando.',
+  c7_fim: [
+    { w: 'brasa', t: 'Você fez. Você realmente fez. A Implacável é nossa.', fn: v => { v.devia = !MisDebt.d.done && !MisDebt.d.frozen; } },
+    { w: 'vaz', glitch: true, t: 'Isso não acabou, corsário! Eu... eu vou abrir uma pasta NOVA!' },
+    { w: 'brasa', t: 'Deixe ele ir. Um almirante humilhado é a melhor propaganda que um pirata pode ter.' },
+    { w: 'carcara', if: v => v.devia, glitch: true, t: 'Capitão! Que dia, que dia. Escutei que você tem uma nave nova. Uma nave GRANDE.' },
+    {
+      w: 'carcara', if: v => v.devia, t: 'Proponho o seguinte: me entregue a Implacável e eu considero a sua dívida de ₡ {divida} quitada. Até o último centavo. Inclusive os juros que eu ainda ia inventar.', o: [
+        { t: 'Fechado. A nave é sua, Carcará. Estou livre.', f: () => MisStory.endChoice('entregar'), r: [{ w: 'carcara', t: 'Prazer em fazer negócios. Confesso que vou sentir falta das suas parcelas. Eram o ponto alto da minha semana.' }, { w: 'brasa', t: 'Livre. Pobre, mas livre. É um bom começo.' }] },
+        { t: 'A nave fica comigo. Quer cobrar? Venha cobrar pessoalmente.', f: () => MisStory.endChoice('ficar'), r: [{ w: 'carcara', t: '...Com essa nave apontada para mim? Pensando melhor, a sua dívida está renegociada. Juros zero. Sem parcelas. Pague quando quiser. Se quiser.' }, { w: 'brasa', t: 'Agora sim você é pirata.' }] }],
+    },
+    {
+      w: 'carcara', if: v => !v.devia, glitch: true, t: 'Capitão! Você não me deve mais nada, eu sei, dói lembrar. Mas eu compro a Implacável: ₡ 300.000 à vista.', o: [
+        { t: 'Vendida. Passe o dinheiro.', f: () => MisStory.endChoice('vender'), r: [{ w: 'carcara', t: 'Que prazer. Ela vai ficar linda na frente do meu cassino. Os canhões, então...' }] },
+        { t: 'Não está à venda.', f: () => MisStory.endChoice('manter'), r: [{ w: 'carcara', t: 'Uma pena. Se mudar de ideia, o meu cofre está sempre aberto. Para entradas.' }] }],
+    },
+    { w: 'brasa', t: 'Escute os portos. Já estão contando a história: uma nave velha, um pirata endividado... e a maior nave da Patrulha roubada na cara do almirante.' },
+    { w: 'brasa', t: 'Agora você tem um nome. Bem-vindo à Lenda do Corsário.' },
+    { card: { t: 'A LENDA DO CORSÁRIO', s: 'Fim. Mas a galáxia continua: contratos em qualquer Porto Livre.', d: 4 } },
+  ],
+  quitada: [
+    { w: 'carcara', glitch: true, t: 'Quitado. Até o último centavo. Conferi três vezes. Mandei um estagiário conferir a quarta.' },
+    {
+      w: 'carcara', t: 'Confesso que estou decepcionado. Já tinha uma placa com o seu nome no meu cemitério de devedores. Mármore bom.', o: [
+        { t: 'Pode derreter a placa.', r: [{ w: 'carcara', t: 'Derreter? Vou vender. Sempre tem alguém devendo.' }] },
+        { t: 'Foi um prazer, Carcará. Mentira.', r: [{ w: 'carcara', t: 'A mentira mais sincera que eu já ouvi.' }] }],
+    },
+    { w: 'carcara', t: 'Se precisar de um novo empréstimo... ah, quem eu quero enganar. Você vai precisar. Todo mundo volta.' },
+    { card: { t: 'DÍVIDA QUITADA', s: 'A {nave} agora é sua de verdade.', d: 3.6 } },
+  ],
+};
+
+const STORY_CH = [
+  {
+    nome: 'Pedágio', reward: 1500, cenas: ['intro', 'c1_fim'], build(B) {
+      return {
+        stages: [
+          { k: 'talk', id: 'intro', wait: 1.2 },
+          {
+            k: 'kill', g: B.g, s: B.s, at: 'station', need: 2, prog: 0, dead: [], label: 'os cobradores de pedágio', bark: 'pedagio', foes: [
+              { type: 'vespa', fac: 'pirata', name: 'Cobrador "Pança" · Cães do Vácuo', role: 'alvo', noFlee: true, hp: 0.7 },
+              { type: 'vespa', fac: 'pirata', name: 'Cobrador "Fiapo" · Cães do Vácuo', role: 'alvo', noFlee: true, hp: 0.7 }],
+          },
+          { k: 'dock', g: B.g, s: B.s },
+          { k: 'talk', id: 'c1_fim' }],
+      };
+    },
+  },
+  {
+    nome: 'Carga Quente', reward: 3000, cenas: ['c2_ini', 'c2_fim'], build(B) {
+      const s2 = MisStory.pick(B, { min: 1, max: 2, station: true });
+      return {
+        vars: { sis2: MIS.sysN(B.g, s2), porto2: MIS.port(B.g, s2) }, stages: [
+          { k: 'talk', id: 'c2_ini' },
+          { k: 'give', g: B.g, s: B.s, good: 'contrabando', n: 6 },
+          { k: 'deliver', g: B.g, s: s2, good: 'contrabando', n: 6, strict: true, back: -1, insp: 1, inspLate: true, ambush: 'zarko1' },
+          { k: 'talk', id: 'c2_fim' }],
+      };
+    },
+  },
+  {
+    nome: 'Códigos de Acesso', reward: 4000, cenas: ['c3_ini', 'c3_vaz', 'c3_fim'], build(B) {
+      const s3 = MisStory.pick(B, { min: 1, max: 2, score: c => -c.x.danger }), pi = MisStory.land(B.g, s3);
+      return {
+        vars: { sis3: MIS.sysN(B.g, s3), pl3: MIS.planet(B.g, s3, pi).nome }, stages: [
+          { k: 'talk', id: 'c3_ini' },
+          { k: 'post', g: B.g, s: s3, pi, codes: true },
+          { k: 'orbit', g: B.g, s: s3 },
+          { k: 'talk', id: 'c3_vaz', tag: 'FREQUÊNCIA DA PATRULHA' },
+          { k: 'dock', g: B.g, s: B.s },
+          { k: 'talk', id: 'c3_fim' }],
+      };
+    },
+  },
+  {
+    nome: 'O Prisma', reward: 5000, cenas: ['c4_ini', 'c4_fim'], build(B, S) {
+      const s4 = MisStory.pick(B, { min: 1, max: 3, avoid: [S.hist.s3], score: c => c.x.danger }), pi = MisStory.land(B.g, s4);
+      return {
+        vars: { sis4: MIS.sysN(B.g, s4), pl4: MIS.planet(B.g, s4, pi).nome }, stages: [
+          { k: 'talk', id: 'c4_ini' },
+          { k: 'relic', g: B.g, s: s4, pi, nome: 'o Prisma de Dobra' },
+          { k: 'deliver', g: B.g, s: B.s, good: 'artefato', n: 1, strict: true, back: -1 },
+          { k: 'talk', id: 'c4_fim' }],
+      };
+    },
+  },
+  {
+    nome: 'Traição', reward: 6000, cenas: ['c5_ini', 'c5_escolha', 'c5_fim'], build(B) {
+      const s5 = MisStory.pick(B, { min: 1, max: 2, noStation: true });
+      return {
+        vars: { sis5: MIS.sysN(B.g, s5) }, stages: [
+          { k: 'talk', id: 'c5_ini' },
+          {
+            k: 'kill', g: B.g, s: s5, near: 900, delay: 7, provoke: true, zarko: true, need: 4, prog: 0, dead: [], label: 'a emboscada', foes: [
+              { type: 'corsario', fac: 'pirata', name: 'Zarko "Dente-de-Ouro"', role: 'zarko', count: false, prot: 'zarko2', w: 0 },
+              { type: 'leviata', fac: 'patrulha', name: 'Patrulha · Fragata Severa', role: 'alvo', w: 1 },
+              { type: 'corsario', fac: 'patrulha', name: 'Patrulha · Corsário', role: 'alvo', w: 1 },
+              { type: 'vespa', fac: 'patrulha', name: 'Patrulha · Vespa', role: 'alvo', w: 1 },
+              { type: 'corsario', fac: 'cacador', name: 'Caçador "Gentil"', role: 'alvo', w: 1 },
+              { type: 'vespa', fac: 'cacador', name: 'Caçador "Ossada"', role: 'alvo', w: 1 }],
+          },
+          { k: 'talk', id: 'c5_escolha' },
+          { k: 'dock', g: B.g, s: B.s },
+          { k: 'talk', id: 'c5_fim' }],
+      };
+    },
+  },
+  {
+    nome: 'O Farol', reward: 8000, cenas: ['c6_ini', 'c6_fim'], build(B) {
+      let sg = Universe.galaxy(B.g).systems.findIndex(x => x.gate); if (sg < 0 || sg === B.s) sg = MisStory.pick(B, { min: 2, max: 4, station: true });
+      return {
+        vars: { sisG: MIS.sysN(B.g, sg), portoG: MIS.port(B.g, sg) }, stages: [
+          { k: 'talk', id: 'c6_ini' },
+          { k: 'hold', g: B.g, s: sg, obj: 'relay', name: 'Repetidora da Patrulha', verb: 'Transmita os códigos falsos', secs: 30, r: 260, prog: 0, wf: [], provoke: true, waves: [{ at: 0, fac: 'patrulha', n: 2 }, { at: 0.3, fac: 'patrulha', n: 2 }, { at: 0.65, fac: 'cacador', n: 2 }] },
+          { k: 'talk', id: 'c6_mordeu', comms: true },
+          { k: 'dock', g: B.g, s: sg },
+          { k: 'talk', id: 'c6_fim' }],
+      };
+    },
+  },
+  {
+    nome: 'A Lenda do Corsário', reward: 30000, cenas: ['c7_ini', 'c7_vaz', 'c7_fim'], build(B, S) {
+      const sg = S.hist.sg != null ? S.hist.sg : B.s;
+      return {
+        vars: { sisG: MIS.sysN(B.g, sg), portoG: MIS.port(B.g, sg) }, stages: [
+          { k: 'talk', id: 'c7_ini' },
+          { k: 'hangar' },
+          { k: 'finale', g: B.g, s: sg, prism: false },
+          { k: 'talk', id: 'c7_fim', tag: 'A LENDA DO CORSÁRIO', force: true }],
+      };
+    },
+  },
+];
+
+const MisStory = {
+  get S() { return Missions.d.story; },
+  flags() { return Missions.d.story.flags; },
+  start() {
+    const S = this.S; if (S.started) return;
+    S.started = true; S.ch = 0; S.base = { g: G.d.lastStation.g, s: G.d.lastStation.s }; S.hist = {};
+    this.make(0); Missions.d.tracked = 'story';
+  },
+  pick(B, o) {
+    const gal = Universe.galaxy(B.g), jr = Math.max(30, MIS.jr());
+    const L = gal.systems.map((x, i) => ({ i, x, h: MisRoute.hops(B.g, B.s, i, jr) })).filter(c => c.h >= 0 && !(o.avoid || []).includes(c.i));
+    const ok = c => c.h >= (o.min != null ? o.min : 1) && c.h <= (o.max != null ? o.max : 3) && (!o.station || c.x.station) && (!o.noStation || !c.x.station);
+    let A = L.filter(ok);
+    if (!A.length) A = L.filter(c => c.h >= 1 && (!o.station || c.x.station));
+    if (!A.length) A = L.filter(c => c.i !== B.s);
+    if (!A.length) A = L;
+    A.sort((a, b) => (o.score ? o.score(b) - o.score(a) : 0) || a.h - b.h || a.i - b.i);
+    return A[0].i;
+  },
+  land(g, s) { // planeta com terra firme de preferência
+    const P = Universe.system(g, s).detail.planets, i = P.findIndex(p => p.biome !== 'oceano');
+    return i >= 0 ? i : 0;
+  },
+  make(ch) {
+    const S = this.S, def = STORY_CH[ch], B = S.base;
+    if (!S.hist) S.hist = {};
+    const r = def.build(B, S);
+    const m = { id: 'h' + ch, story: true, ch, kind: 'historia', title: def.nome, st: 0, status: 'ativa', reward: def.reward, vars: Object.assign({ porto: MIS.port(B.g, B.s), sis: MIS.sysN(B.g, B.s) }, r.vars || {}), stages: r.stages };
+    for (const st of m.stages) { if (ch === 2 && st.k === 'post') S.hist.s3 = st.s; if (ch === 5 && st.k === 'hold') S.hist.sg = st.s; }
+    S.vars = S.vars || {}; S.vars[ch] = m.vars;
+    S.m = m; S.ch = ch; Missions.enter(m); Bus.emit('story:chapter', ch); G.save();
+  },
+  chapterDone(m) {
+    const S = this.S, r = m.reward;
+    if (r > 0) { G.d.credits += r; G.d.stats.earned += r; }
+    Missions.log({ title: `Capítulo ${m.ch + 1}: ${m.title}`, kind: 'historia', ok: true, r: r > 0 ? '+₡ ' + fmt(r) : '' });
+    if (G.state === 'station' || G.state === 'dialog') MisUI.note(`<b style="color:#ffd36a">✦ Capítulo ${m.ch + 1} concluído:</b> ${MIS.esc(m.title)}${r > 0 ? ` · <span class="good">+₡ ${fmt(r)}</span>` : ''}`, 'good');
+    else MisUI.banner(`CAPÍTULO ${m.ch + 1} CONCLUÍDO`, m.title, r > 0 ? `+ ₡ ${fmt(r)}` : '', '#ffd36a');
+    MIS.fanfare(true);
+    S.m = null;
+    if (m.ch + 1 < STORY_CH.length) this.make(m.ch + 1);
+    else this.finish();
+    G.save();
+  },
+  finish() {
+    const S = this.S; if (S.done) return;
+    S.done = true; S.m = null; Missions.d.feitos.lenda = Math.round(G.d.playTime);
+    G.d.notoriety = Math.max(G.d.notoriety, 3);
+    G.msg('A LENDA DO CORSÁRIO: história concluída. A galáxia continua aberta: contratos em qualquer Porto Livre.', 'good');
+  },
+  // a história nunca falha: volta à etapa anterior (ex.: buscar outra carga)
+  regress(m, st, msg) {
+    if (!st.back) return;
+    const to = m.st + st.back; if (to < 0) return;
+    m.reward = Math.max(500, m.reward - 1000);
+    m.st = to; const b = m.stages[to]; b.done = false; MRT.delete(m.id);
+    if (b.k === 'relic') delete G.d.looted[`mis-${m.id}-${to}`];
+    G.msg(msg || (b.k === 'relic' ? `${b.nome.charAt(0).toUpperCase() + b.nome.slice(1)} se perdeu. Volte às ruínas: ele "reapareceu" (coisas antigas fazem isso).` : 'A carga se perdeu. Volte ao porto da Brasa para buscar outra (ela vai descontar do pagamento).'), 'warn');
+    Missions.enter(m); G.save();
+  },
+  zarkoExit() {
+    const M = G.space; if (!M || !M.ships) return;
+    for (const s of M.ships.slice()) if (s.alive && s.misRole === 'zarko') { FX.ring(s.pos, 90, 0x8dff6a, 1); M.despawn(s); }
+  },
+  endChoice(c) {
+    const F = this.flags(); F.fim = c;
+    if (c === 'entregar') { MisDebt.payoff(true); this.removeCapital(); }
+    else if (c === 'ficar') MisDebt.freeze();
+    else if (c === 'vender') { G.d.credits += 300000; G.d.stats.earned += 300000; this.removeCapital(); }
+    G.save();
+  },
+  removeCapital() {
+    const d = G.d, i = d.hangar.findIndex(h => h.misCap); if (i < 0 || d.hangar.length < 2) return;
+    const wasActive = i === d.active; d.hangar.splice(i, 1);
+    if (wasActive) { d.active = Math.max(0, Math.min(i - 1, d.hangar.length - 1)); MisDlg.swapAfter = true; }
+    else if (d.active > i) d.active--;
+  },
+  swapShip() {
+    const M = G.space; if (G.mode !== M || !M.player) return;
+    const pos = M.player.pos.clone(), quat = M.player.quat.clone();
+    FX.ring(pos, 120, 0xffd36a, 1.2); M.replacePlayer({ type: 'here', pos, quat });
+    G.msg(`A Implacável foi rebocada para o cassino do Carcará. Você voltou para a ${G.ship().name}.`, 'info');
+  },
+  replay(ch) {
+    const def = STORY_CH[ch]; if (!def) return;
+    let lines = [];
+    for (const id of def.cenas) lines = lines.concat(STORY_LN[id].filter(L => !L.fn || L.t || L.card));
+    const vars = Missions.liveVars(this.histVars(ch)); vars.devia = MisStory.flags().fim === 'entregar' || MisStory.flags().fim === 'ficar';
+    MisDlg.play(lines, { vars, force: true, replay: true });
+  },
+  histVars(ch) { try { const S = this.S; if (S.m && S.m.ch === ch) return S.m.vars; return (S.vars && S.vars[ch]) || {}; } catch (e) { return {}; } },
+};
+
+// =====================================================================
+//  DIÁRIO DE BORDO (pausa), MAPA ESTELAR, HUD e ligações com o jogo
+// =====================================================================
+const MisLog = {
+  open() { $('sPause').classList.add('hidden'); MisUI.el.sMis.classList.remove('hidden'); this.render(); },
+  close() { MisUI.el.sMis.classList.add('hidden'); if (G.state === 'paused') $('sPause').classList.remove('hidden'); },
+  render() {
+    const d = Missions.d, S = d.story, D = MisDebt.d; let h = '';
+    h += '<h3>✦ A LENDA DO CORSÁRIO</h3>';
+    STORY_CH.forEach((c, i) => {
+      const done = S.done || (S.started && i < S.ch), cur = !S.done && S.started && i === S.ch;
+      h += `<div class="mchap ${done ? 'ok' : cur ? 'cur' : 'lock'}"><span class="n">${done ? '✓' : i + 1}</span><div style="flex:1;min-width:0"><b>${done || cur ? MIS.esc(c.nome) : '? ? ?'}</b>` +
+        `${cur && S.m ? `<div class="dim" style="font-size:12px">▸ ${MIS.esc(Missions.objText(S.m).o)}</div>` : ''}</div>${done ? `<span class="btn sm" data-ml="rev:${i}">▶ REVER CENAS</span>` : ''}</div>`;
+    });
+    h += `<h3>CONTRATOS ATIVOS (${d.active.length}/3)</h3>`;
+    h += d.active.length ? `<div class="mgrid">${d.active.map(m => MisBoard.activeCard(m, 'data-ml')).join('')}</div>` : '<p class="dim">Nenhum. O quadro de CONTRATOS de qualquer Porto Livre tem trabalho sujo e bem pago.</p>';
+    if (S.m && Missions.trackedM() !== S.m) h += '<span class="btn sm" data-ml="mTrk:story">RASTREAR A HISTÓRIA</span>';
+    h += '<h3>DÍVIDA COM O CARCARÁ</h3>';
+    if (D.done) h += `<p class="good">Quitada ✓ · ₡ ${fmt(D.total)} pagos (₡ ${fmt(D.interest)} de juros).</p>`;
+    else h += `<p>Saldo <b style="color:#ffcf5a">₡ ${fmt(D.bal)}</b> de ₡ ${fmt(D.total)} · ${D.frozen ? 'renegociada, sem parcelas' : D.late > 0 ? `<span class="bad">atrasada ₡ ${fmt(D.late)} (cobradores ativos)</span>` : `parcela ₡ ${fmt(MisDebt.need())} vence em ${MIS.clock(MisDebt.left())} de voo`}. Pague em qualquer Porto Livre, aba DÍVIDA.</p>`;
+    const F = d.feitos, fe = [];
+    if (F.quitada != null) fe.push('₡ Livre do Carcará');
+    if (F.lenda != null) fe.push('✦ A Lenda do Corsário');
+    if (d.rep >= 10) fe.push('☠ Temido no submundo');
+    if (fe.length) h += `<h3>CONQUISTAS</h3><p>${fe.map(x => `<span class="tag" style="color:#ffd36a">${MIS.esc(x)}</span>`).join(' ')}</p>`;
+    if (d.log.length) {
+      h += '<h3>HISTÓRICO</h3><div class="mlog">';
+      for (const e of d.log.slice(0, 12)) h += `<div class="row"><span>${e.ok ? '<span class="good">✓</span>' : '<span class="bad">✗</span>'} ${MIS.esc(e.title)}</span><span class="dim">${MIS.esc(e.r || '')}</span></div>`;
+      h += '</div>';
+    }
+    h += `<p class="dim" style="font-size:12px;margin-top:10px">${Touch.enabled ? 'ROTA ◆ no topo traça o caminho até o objetivo rastreado.' : 'N: rota automática até o objetivo rastreado · B: alternar missão rastreada.'}</p>`;
+    $('misLog').innerHTML = h;
+  },
+  act(a) {
+    const [c, x] = a.split(':');
+    if (c === 'back') { this.close(); MIS.sfx(() => Sfx.ui()); return; }
+    if (c === 'rev') { MisStory.replay(+x); return; }
+    if (c === 'mTrk') { Missions.d.tracked = x; MIS.sfx(() => Sfx.ui()); }
+    if (c === 'mAbn') { if (Missions.confirm === x) { Missions.confirm = null; MisBoard.abandon(x); } else Missions.confirm = x; }
+    this.render();
+  },
+};
+
+// ---------- HUD (rastreador, dívida, botão de rota no celular) ----------
+Object.assign(MisUI, {
+  debtHTML: '',
+  trackerHTML() {
+    const ms = Missions.all(); if (!ms.length) return '';
+    const tr = Missions.trackedM() || ms[0];
+    const one = (m, full) => {
+      const K = Missions.kindOf(m), T = Missions.objText(m), left = m.deadline ? m.deadline - G.d.playTime : 0, tt = Missions.titleOf(m);
+      if (!full) return `<div class="mini" style="color:${K.cor}">${K.ico} ${MIS.esc(tt)} <span style="color:#ccc">· ${MIS.esc(T.o)}</span></div>`;
+      return `<div class="tk" style="--mc:${K.cor}"><div class="th"><i>${K.ico}</i><b>${K.nome}</b><span>${MIS.esc(tt)}</span>${m.deadline ? `<em class="${left < 120 ? 'hot' : ''}">${MIS.clock(left)}</em>` : ''}</div>` +
+        `<div class="to">${MIS.esc(T.o)}</div>${T.h ? `<div class="tx">${MIS.esc(T.h)}</div>` : ''}${T.p != null ? `<div class="tb2"><i style="width:${(clamp(T.p, 0, 1) * 100).toFixed(0)}%"></i></div>` : ''}</div>`;
+    };
+    let h = one(tr, true); for (const m of ms) if (m !== tr) h += one(m, false);
+    return h;
+  },
+  updateHud() {
+    const st = G.state; if (st !== 'space' && st !== 'surface') return;
+    const E = this.el, h = this.trackerHTML(); if (h !== this.trkHTML) { this.trkHTML = h; E.misTrk.innerHTML = h; }
+    const dh = MisDebt.hud(); if (dh !== this.debtHTML) { this.debtHTML = dh; E.misDebt.innerHTML = dh; }
+    const b = E.tMisRoute;
+    if (b) {
+      let show = false;
+      if (st === 'space' && Touch.enabled) { const m = Missions.trackedM(), L = m && Missions.locOf(m); if (L && !MIS.here(L)) { const n = MisRoute.next(L), r = G.d.route; show = !!n && !n.err && !(r && r.g === n.g && r.s === n.s); } }
+      const v = show ? '' : 'none'; if (b.style.display !== v) b.style.display = v;
+    }
+  },
+});
+
+// ---------- mapa estelar: objetivos e rota em vários saltos ----------
+MapUI.decorators.push((g, view, pts) => {
+  if (!Missions.d) return;
+  const ms = Missions.all(), tr = Missions.trackedM();
+  if (tr && view === G.d.g) {
+    const L = Missions.locOf(tr);
+    if (L && L.g === view && L.s !== G.d.s) {
+      const p = MisRoute.path(view, G.d.s, L.s, MIS.jr()), col = Missions.kindOf(tr).cor;
+      if (p) {
+        g.save(); g.strokeStyle = col; g.lineWidth = 3; g.setLineDash([2, 8]); g.lineCap = 'round'; g.shadowColor = col; g.shadowBlur = 10;
+        g.beginPath(); p.forEach((i, k) => { const q = pts[i]; if (k) g.lineTo(q.x, q.y); else g.moveTo(q.x, q.y); }); g.stroke(); g.restore();
+        g.font = 'bold 11px Consolas,monospace'; g.fillStyle = col;
+        for (let k = 1; k < p.length; k++) { const a = pts[p[k - 1]], b = pts[p[k]]; g.fillText(String(k), (a.x + b.x) / 2 + 5, (a.y + b.y) / 2 - 5); }
+      }
+    }
+  }
+  const seen = {};
+  for (const m of ms) {
+    const L = Missions.locOf(m); if (!L || L.g !== view) continue;
+    const q = pts[L.s], K = Missions.kindOf(m), n = seen[L.s] = (seen[L.s] || 0) + 1, r = 15 + n * 6;
+    g.save(); g.strokeStyle = K.cor; g.lineWidth = m === tr ? 2.5 : 1.5; g.shadowColor = K.cor; g.shadowBlur = m === tr ? 14 : 6;
+    g.beginPath(); g.moveTo(q.x, q.y - r); g.lineTo(q.x + r, q.y); g.lineTo(q.x, q.y + r); g.lineTo(q.x - r, q.y); g.closePath(); g.stroke(); g.restore();
+    const lbl = `${K.ico} ${m.story ? 'HISTÓRIA' : K.nome}`; g.font = 'bold 11px Consolas,monospace';
+    const w = g.measureText(lbl).width; g.fillStyle = 'rgba(0,0,0,.6)'; g.fillRect(q.x - w / 2 - 4, q.y - r - 22 - (n - 1) * 15, w + 8, 15);
+    g.fillStyle = K.cor; g.fillText(lbl, q.x - w / 2, q.y - r - 11 - (n - 1) * 15);
+  }
+});
+MapUI.infoExtra.push((view, sel) => {
+  if (!Missions.d) return '';
+  let h = '';
+  const ms = Missions.all().filter(m => { const L = Missions.locOf(m); return L && L.g === view && L.s === sel; });
+  if (ms.length) {
+    h += '<h3 style="color:#ff5ad8">◆ OBJETIVOS AQUI</h3>';
+    for (const m of ms) { const K = Missions.kindOf(m); h += `<div style="color:${K.cor};font-size:13px;margin-top:4px">${K.ico} ${MIS.esc(Missions.titleOf(m))}</div><div class="dim" style="font-size:12px">${MIS.esc(Missions.objText(m).o)}</div>`; }
+  }
+  if (view === G.d.g && sel !== G.d.s) {
+    const p = MisRoute.path(view, G.d.s, sel, MIS.jr());
+    if (p && p.length > 2) h += `<p class="dim" style="font-size:12px;margin-top:8px">Caminho: ${p.slice(1).map(i => MIS.esc(MIS.sysN(view, i))).join(' → ')}</p><span class="btn" data-mis="via">ROTA AUTOMÁTICA (${p.length - 1} SALTOS)</span>`;
+  }
+  return h;
+});
+$('mapInfo').addEventListener('click', e => {
+  const b = e.target.closest('[data-mis]'); if (!b) return;
+  const t = { g: MapUI.view, s: MapUI.sel }, n = MisRoute.next(t); if (!n || n.err) { MIS.sfx(() => Sfx.deny()); return; }
+  G.d.route = { g: n.g, s: n.s }; Missions.d.auto = t; MIS.sfx(() => Sfx.ui());
+  G.msg(`Rota automática até ${MIS.sysN(t.g, t.s)}: primeiro salto para ${MIS.sysN(n.g, n.s)}. Os próximos são traçados sozinhos.`, 'info');
+  MapUI.draw(); MapUI.info();
+});
+
+// ---------- ganchos no jogo ----------
+(() => {
+  const desp = SpaceMode.prototype.despawn; // avisa quando uma nave sai de cena sem explodir (fugiu, saltou, foi capturada)
+  SpaceMode.prototype.despawn = function (s, msg) { const was = s && s.alive; const r = desp.call(this, s, msg); if (was) Bus.emit('ship:despawned', s, this); return r; };
+  const cap = G.capture; // personagens da história que não podem ser abordados
+  G.capture = function (o, m) { if (o && o.noCapture) { this.msg(o.noCapture, 'info'); MIS.sfx(() => Sfx.deny()); return; } return cap.call(this, o, m); };
+  if (typeof G.takeShip === 'function') { // tomada de posse (agente Naves): a nave some de cena, mas não fugiu
+    const take = G.takeShip;
+    G.takeShip = function (o, opts) { if (o) o._misTaking = true; const r = take.call(this, o, opts); if (r === false && o) o._misTaking = false; return r; };
+  }
+  const res = G.resume; // a tela do diário fecha junto com a pausa
+  G.resume = function () { MisUI.el.sMis.classList.add('hidden'); return res.apply(this, arguments); };
+})();
+Station.extra.push(MisBoard.tab, MisDebt.tab);
+MisUI.init(); MisDlg.init();
+
+Bus.on('save:ready', d => { Missions.init(d); MisDebt.init(d); MisUI.lateInit(); MisComms.clear(); MisDlg.q.length = 0; MisUI.bq.length = 0; MisUI.trkHTML = ''; MisUI.debtHTML = ''; });
+Bus.on('space:load', (mode, arr) => { MRT.clear(); if (!arr || arr.type === 'title') return; MisComms.drop(); MisDebt.colT = Math.min(MisDebt.colT, rand(45, 75)); });
+Bus.on('space:enter', () => { if (Missions.d && !Missions.d.story.started) MisStory.start(); });
+Bus.on('space:update', (mode, dt) => { if (!Missions.d) return; Missions.ensureSpawn(mode); Missions.dispatch('tick', mode, dt); MisDebt.spaceTick(mode, dt); });
+Bus.on('space:hud', mode => {
+  if (!Missions.d) return; const tr = Missions.trackedM();
+  for (const m of Missions.all()) { const st = Missions.stage(m), H = st && MisStage[st.k]; if (H && H.mark) H.mark(m, st, mode, m.story ? '#ffd36a' : m === tr ? '#ff5ad8' : 'rgba(255,90,216,.6)'); }
+});
+// a cena do espaço sobrevive ao pouso (a Atmosfera prepara a superfície durante a aproximação e retoma o espaço na subida
+// com 'space:resume'): o estado das missões no espaço só é zerado quando o espaço é recarregado de verdade ('space:load')
+Bus.on('surface:load', mode => { if (Missions.d) Missions.dispatch('surface:load', mode); });
+Bus.on('land', () => { if (Missions.d && G.surface) for (const m of Missions.all()) { const R = MRT.get(m.id); if (R) MisSurf.fresh(R, G.surface); } });
+Bus.on('space:resume', () => { if (Missions.d) Missions.trkT = 0; });
+Bus.on('surface:update', (mode, dt) => { if (!Missions.d) return; for (const m of Missions.all()) { const st = Missions.stage(m), H = st && MisStage[st.k]; if (H && H.surfTick) H.surfTick(m, st, mode, dt); } });
+Bus.on('surface:hud', mode => {
+  if (!Missions.d) return; const tr = Missions.trackedM();
+  for (const m of Missions.all()) { const st = Missions.stage(m), H = st && MisStage[st.k]; if (H && H.smark) H.smark(m, st, mode, m.story ? '#ffd36a' : m === tr ? '#ff5ad8' : 'rgba(255,90,216,.6)'); }
+});
+Bus.on('ship:destroyed', s => { if (Missions.d) Missions.dispatch('ship:destroyed', s); });
+Bus.on('ship:despawned', s => { if (Missions.d) Missions.dispatch('ship:despawned', s); });
+Bus.on('ship:captured', (type, s) => { if (Missions.d) Missions.dispatch('ship:captured', s); });
+Bus.on('ship:stolen', (type, s) => { if (Missions.d) Missions.dispatch('ship:stolen', s); });
+Bus.on('artifact:taken', a => { if (Missions.d) Missions.dispatch('artifact:taken', a); });
+Bus.on('dock', () => {
+  if (!Missions.d) return; MisComms.drop(); Missions.dispatch('dock'); Missions.slow();
+  if (MisDebt.active() && MisDebt.d.late > 0) MisUI.note(`<b class="bad">Dívida atrasada: ₡ ${fmt(MisDebt.d.late)}.</b> Os cobradores do Carcará estão atrás de você. Pague na aba DÍVIDA para cancelar a cobrança.`, 'warn');
+  if (G.state === 'station') Station.render();
+});
+Bus.on('undock', () => {
+  const T = Missions.d && Missions.d.tips; if (!T) return;
+  if (!T.board && Missions.d.story.ch >= 1) { T.board = 1; setTimeout(() => G.msg('Dica: o quadro de CONTRATOS de todo Porto Livre tem trabalho sujo e bem pago. A dívida se paga na aba DÍVIDA.', 'info'), 1500); }
+});
+Bus.on('jump', () => { if (Missions.d) Missions.onJump(); });
+Bus.on('player:died', () => {
+  if (!Missions.d) return; MisComms.clear();
+  const lost = Missions.d.active.filter(m => m.status === 'ativa');
+  for (const m of lost) Missions.fail(m, 'Você morreu. O contrato morreu junto.', true);
+  if (lost.length) { MisUI.banner(lost.length > 1 ? `${lost.length} CONTRATOS PERDIDOS` : 'CONTRATO PERDIDO', 'Morrer cancela os contratos ativos.', '', '#ff4d3a'); G.msg(`Contratos perdidos com a nave: ${lost.map(m => m.title).join(', ')}.`, 'warn'); }
+  MRT.clear();
+});
+Missions.frame = function (dt, st) {
+  if (!this.d) return;
+  MisDlg.tick(dt); MisComms.tick(dt); MisUI.tickBanner(dt);
+  if (st === 'space' || st === 'surface') {
+    MisDebt.tick(dt);
+    if (hit('KeyN')) { if (st === 'space') this.autoRoute(); else G.msg('Trace a rota em órbita (N no espaço).', 'info'); }
+    if (hit('KeyB')) this.cycleTrack();
+  }
+  this.slowT -= dt; if (this.slowT <= 0) { this.slowT = 0.5; this.slow(); }
+  this.trkT -= dt; if (this.trkT <= 0) { this.trkT = 0.25; MisUI.updateHud(); }
+};
+Bus.on('frame', (dt, st) => Missions.frame(dt, st));
+Object.defineProperty(G, 'dialogOpen', { get: () => !!MisDlg.cur, configurable: true }); // o Combate (e quem mais quiser) pode respeitar
+Object.assign(G, { portraits: MisPortraits, missions: Missions, debt: MisDebt, story: MisStory, dialog: MisDlg, board: MisBoard, comms: MisComms });
+}
 
 // =====================================================================
 //  CONTROLES DE TOQUE (celular / tablet)
