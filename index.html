@@ -257,11 +257,11 @@ body.touch #mapTop .gname{max-width:min(300px,42vw);overflow:hidden;text-overflo
 body.touch #mapInfo .btn{min-height:44px;display:inline-flex;align-items:center}
 /* ---- QA: alvos de toque >= 44px, fps oculto, título no retrato, número do acelerador ---- */
 #fps{display:none}
-body.touch #tTop .tb{height:40px;min-width:44px;padding:0 10px;font-size:10px}
-body.touch #msgs{top:52px}
+body.touch #tTop .tb{height:44px;min-width:46px;padding:0 10px;font-size:10px}
+body.touch #msgs{top:56px}
 body.touch #tRoll .tb{width:50px;height:44px}
-body.touch .screen .btn{min-height:42px;display:inline-flex;align-items:center;justify-content:center}
-body.touch .screen .btn.sm{min-height:36px}
+body.touch .screen .btn{min-height:44px;display:inline-flex;align-items:center;justify-content:center}
+body.touch .screen .btn.sm{min-height:40px}
 #tThrLbl{left:-14px;right:-14px;white-space:nowrap}
 @media (orientation:portrait){ h1.title{font-size:min(32px,8.5vw);letter-spacing:min(5px,1vw)} .card{max-width:calc(100vw - 24px)!important} }
 /* ---- safe areas (só têm efeito no app instalado, com viewport-fit=cover) ---- */
@@ -312,7 +312,7 @@ body.touch .screen .btn.sm{min-height:36px}
 </div>
 <div id="atmo"></div><div id="heat"></div><div id="dmg"><i></i><i></i><i></i><i></i></div>
 <div id="vig"></div><div id="jumpfx"></div><div id="fade"></div>
-<div id="rotate"><b>⟳</b>Gire o celular para a horizontal<span style="font-size:13px;opacity:.7;font-weight:normal">O jogo fica melhor com a tela deitada, um polegar de cada lado. Se o app não girar, abra o link no navegador do celular ou jogue na vertical.</span><span class="btn" id="btPortrait" style="margin-top:8px">JOGAR NA VERTICAL</span></div>
+<div id="rotate"><b>⟳</b>Gire o celular para a horizontal<span style="font-size:13px;opacity:.7;font-weight:normal">O jogo fica melhor com a tela deitada, um polegar de cada lado. Se não girar, confira o bloqueio de rotação do iPhone. Dentro de apps que não giram, abra o link no Safari e use Compartilhar → Adicionar à Tela de Início.</span><span class="btn sm" id="btPortrait" style="margin-top:10px;opacity:.75">JOGAR NA VERTICAL MESMO ASSIM (LIMITADO)</span></div>
 <div id="touch" class="hidden">
   <div id="tZoneL"></div><div id="tZoneR"></div>
   <div id="tStick"><div id="tKnob"></div></div>
@@ -4528,8 +4528,9 @@ class Ship {
     this.lastHit = G.time; this.hitBy = src || this.hitBy;
     const v = this.isPlayer ? 1 : Sfx.vol(point.distanceTo(camera.position), 200);
     sub.hp -= amt; this.hull -= amt * 0.18; FX.sparks(point, COL.spark, 12, 55, 1.6); Sfx.hitHull(v);
+    if (src && src.isPlayer && amt < 40) this.hull = Math.max(this.hull, this.maxHull * 0.12);
     if (this.isPlayer) G.onPlayerHit(amt, true, src);
-    else if (src && src.isPlayer) G.onPlayerHits(this, true);
+    else if (src && src.isPlayer) { G.onPlayerHits(this, true); Bus.emit('ship:hit', this, amt, point, true, sub); }
     if (this.ai && this.ai.onHit) this.ai.onHit(src);
     if (sub.hp <= 0 && sub.alive) this.killSub(sub, src);
     if (this.hull <= 0) this.explode(src);
@@ -4544,7 +4545,8 @@ class Ship {
     else if (sub.kind === 'motor' && this.grande) { if (!this.disabled) this.disable(src); }
     else if (sub.kind === 'motor') { this.engMul = this.subsAlive('motor') / Math.max(1, this.subsTotal('motor')); if (mine && this.engMul <= 0) G.msg(`${this.name} imobilizada: motores destruídos.`, 'good'); }
     if (this.targetSub === sub) this.targetSub = null;
-    if (mine && G.mode && G.mode.player && G.mode.player.targetSub === sub) G.mode.player.targetSub = null;
+    const PM = G.mode && G.mode.player; // alvo do jogador: pula sozinho para o próximo subsistema necessário
+    if (PM && PM.targetSub === sub) { const l = PM.target === this && G.mode.stealSubs ? G.mode.stealSubs(this) : []; PM.targetSub = l[0] || null; }
     if (mine && !this.grande && sub.kind !== 'escudo' && !(sub.kind === 'motor' && this.engMul <= 0)) G.msg(`${sub.nome} da ${this.name} destruído.`, 'good');
     if (this.isPlayer) { G.msg(`${sub.nome} avariado! A equipe de reparos leva uns 20 s.`, 'warn'); Sfx.alarm(); }
     Bus.emit('capital:subsystem', this, sub, src);
@@ -4566,7 +4568,8 @@ class Ship {
     if (this.jammedT > 0) this.jammedT = Math.max(0, this.jammedT - dt);
     if (this.disabled || still) { this.throttle = 0; this.vel.multiplyScalar(Math.max(0, 1 - (still ? 0.6 : 0.25) * dt)); if (still) this.angVel.multiplyScalar(Math.max(0, 1 - 0.4 * dt)); }
     else {
-      const tk = this.capital ? Math.max(0.12, em) : 1;
+      this.drift = this.isPlayer && !this.capital && c.boost && this.energy > 4 && Math.max(Math.abs(c.yaw), Math.abs(c.pitch)) > 0.55 && this.assist;
+      const tk = (this.capital ? Math.max(0.12, em) : 1) * (this.drift ? 1.5 : 1);
       this.angVel.x = damp(this.angVel.x, c.pitch * st.turn * tk, this.capital ? 2.2 : 7, dt);
       this.angVel.y = damp(this.angVel.y, c.yaw * st.turn * 0.85 * tk, this.capital ? 2.2 : 7, dt);
       this.angVel.z = damp(this.angVel.z, c.roll * st.roll * tk, this.capital ? 2 : 6, dt);
@@ -4579,7 +4582,7 @@ class Ship {
     if (!this.disabled && !still) {
       if (this.assist) {
         _v4.copy(_v1).multiplyScalar(this.throttle * maxSp).addScaledVector(_v2, c.sx * st.speed * 0.6 * em).addScaledVector(_v3, c.sy * st.speed * 0.6 * em);
-        _v4.sub(this.vel); const maxDv = st.accel * dt * (this.boosting ? 2.2 : 1) * (cruise > 1 ? 5 : 1) * Math.max(0.25, em);
+        _v4.sub(this.vel); const maxDv = st.accel * dt * (this.boosting ? 2.2 : 1) * (cruise > 1 ? 5 : 1) * Math.max(0.25, em) * (this.drift ? 0.3 : 1);
         if (_v4.length() > maxDv) _v4.setLength(maxDv); this.vel.add(_v4);
       } else {
         this.vel.addScaledVector(_v1, c.thrust * st.accel * dt * (this.boosting ? 2 : 1) * em).addScaledVector(_v2, c.sx * st.accel * 0.6 * dt * em).addScaledVector(_v3, c.sy * st.accel * 0.6 * dt * em);
@@ -4658,6 +4661,11 @@ class Ship {
     if (this.isPlayer && G.invuln > 0) return;
     if (this.isPlayer && src && !src.isPlayer && src.faction !== 'jogador') amt *= DMG_VS_PLAYER[sysDanger()];
     const big = src && src.isPlayer && amt >= 40; // míssil/explosão grande do jogador pode destruir direto
+    // desativada: os sistemas desligam e o casco segura a rajada que já estava no ar (1,6 s); depois, tiros leves pesam 35%
+    if (this.disabled && amt < 40) { // desativada: tiro leve (de qualquer um) não afunda; só míssil/dano grande ou o colapso do reator
+      if (G.time - (this.disabledAt || 0) < 1.6) { FX.sparks(point, COL.spark, 4, 30, 0.8); return; }
+      FX.sparks(point, COL.spark, 5, 35, 0.9); this.hull = Math.max(1, this.hull - amt * 0.35); this.lastHit = G.time; return;
+    }
     this.lastHit = G.time; this.hitBy = src || this.hitBy;
     let toHull = amt; const v = this.isPlayer ? 1 : Sfx.vol(this.pos.distanceTo(camera.position), this.capital ? 300 : 150);
     if (this.shield > 0 && !this.disabled) {
@@ -4668,15 +4676,16 @@ class Ship {
       const before = this.hull; this.hull -= toHull; FX.sparks(point, COL.spark, 10, 45, this.capital ? 1.8 : 1); Sfx.hitHull(v);
       // proteção contra excesso: o tiro que mataria uma nave ainda inteira a deixa desativada (dá para roubar); o próximo a destrói
       if (this.hull <= 0 && this.canDisable && !this.disabled && !this.spared && !big && before > this.maxHull * 0.25) { this.spared = true; this.hull = this.maxHull * 0.06; }
+      if (this.capital && src && src.isPlayer && !big && !this.boardable) this.hull = Math.max(this.hull, Math.min(before, this.maxHull * 0.12)); // o prêmio não some com tiro leve: só mísseis afundam uma capital
     }
     if (this.isPlayer) G.onPlayerHit(amt, toHull > 0, src);
-    else if (src && src.isPlayer) G.onPlayerHits(this, toHull > 0);
+    else if (src && src.isPlayer) { G.onPlayerHits(this, toHull > 0); Bus.emit('ship:hit', this, amt, point, toHull > 0, null); }
     if (this.ai && this.ai.onHit) this.ai.onHit(src);
     if (!this.isPlayer && !this.disabled && this.hull > 0 && this.hull < this.maxHull * 0.25 && this.canDisable) this.disable(src);
     if (this.hull <= 0) this.explode(src);
   }
   disable(src) {
-    this.disabled = true; this.disT = 40; this.shield = 0; this.target = null; this.locking = false; this.lockT = 0;
+    this.disabled = true; this.disabledAt = G.time; this.disT = 40; this.shield = 0; this.target = null; this.locking = false; this.lockT = 0;
     this.angVel.set(rand(-0.3, 0.3), rand(-0.3, 0.3), rand(-0.7, 0.7)).multiplyScalar(this.grande ? 0.4 : 1);
     const how = this.grande && this.subs && !this.subs[0].alive ? 'Motores destruídos: ' : '';
     const txt = `${how}${this.name} está DESATIVADA! Aproxime-se e aperte ${Touch.enabled ? 'ABORDAR' : '[F]'} para roubá-la (40 s até o reator colapsar).`;
@@ -4703,6 +4712,19 @@ class Ship {
 // =====================================================================
 //  IA DE NAVES — máquina de estados com perfis por facção
 // =====================================================================
+// perfis de combate: distância de quebra, tempo de afastamento, tempo máximo nas costas do jogador, quando fugir, quando zigue-zaguear
+const AI_ROLE = {
+  pirata: { br: 140, ext: [1.4, 2.4], extD: 650, tail: 3, flee: 0.32, jink: 0.8, thr: 0.95 },
+  cacador: { br: 110, ext: [1.1, 1.9], extD: 560, tail: 4, flee: 0.2, jink: 1.1, thr: 0.9 },
+  patrulha: { br: 200, ext: [1.8, 2.8], extD: 780, tail: 3, flee: 0, jink: 0.7, thr: 0.8 },
+};
+// líderes de esquadrilha têm nome (o jogador sabe quem caçar; abatê-lo desmonta a formação)
+const LEADER_TITLE = { pirata: 'Capitão', cacador: 'Caçador-chefe', patrulha: 'Tenente' };
+const FLEET_CALLSIGNS = {
+  pirata: ['"Dente-de-Lata"', '"Maré Baixa"', '"Sete Vidas"', '"Ferrolho"', '"Rato-de-Doca"', '"Olho de Vidro"', '"Barbacinza"', '"Pólvora"'],
+  cacador: ['"A Viúva"', '"O Cobrador"', '"Sete-Dedos"', '"Madame Nil"', '"Ossada"', '"Gentil"'],
+  patrulha: ['Rocha', 'Vasconcelos', 'Ibarra', 'Moraes', 'Kessler', 'Okafor', 'Lindqvist'],
+};
 class AI {
   constructor(ship, role) {
     this.s = ship; this.role = role; this.state = 'patrol'; this.t = 0; this.scan = rand(0, 0.5); this.miss = rand(4, 9);
@@ -4732,7 +4754,7 @@ class AI {
     const s = this.s, c = s.ctrl; c.fire1 = c.fire2 = c.boost = false; c.sx = c.sy = c.roll = 0; s.aimPoint = null;
     if (s.disabled) { s.locking = false; s.lockT = 0; return; }
     this.t -= dt; this.scan -= dt; this.miss -= dt;
-    if (s.target && s.target.isPlayer && s.jammedT > 0) { s.target = null; s.locking = false; s.lockT = 0; if (this.state === 'attack') { this.state = 'evade'; this.t = rand(0.8, 1.6); randDir(this.dir); } }
+    if (s.target && s.target.isPlayer && s.jammedT > 0) { s.target = null; s.locking = false; s.lockT = 0; if (this.state === 'run' || this.state === 'approach' || this.state === 'attack') { this.state = 'evade'; this.t = rand(0.8, 1.6); randDir(this.dir); } }
     if (this.role !== 'mercante' && this.scan <= 0) {
       this.scan = 0.6; const nt = mode.findTarget(s, this.aggroR, this.role);
       if (nt && (!s.target || !s.target.alive || s.target.disabled || this.state === 'patrol')) { s.target = nt; if (this.state === 'patrol') this.state = 'attack'; }
@@ -4749,6 +4771,11 @@ class AI {
       s.locking = cone; s.lockNeed = s.lockNeed || (this.role === 'cacador' ? 1.5 : rand(1.7, 2.0));
       s.lockT = cone ? (s.lockT || 0) + dt : Math.max(0, (s.lockT || 0) - dt);
     }
+    if (this.state === 'attack') this.state = 'approach'; // compatibilidade (missões ainda pedem 'attack')
+    if (t && t.alive && this.state === 'patrol') { this.state = 'approach'; this.t = 0; }
+    const P = AI_ROLE[this.role] || AI_ROLE.pirata;
+    if (t && P.flee && s.hull < s.maxHull * P.flee && !this.fled && this.state !== 'flee') { this.fled = true; this.state = 'flee'; this.t = 0; G.msgNear(s, `${s.name} está fugindo!`); }
+    const tp = t && t.isPlayer, L = this.leader && this.leader.alive && this.leader.ai && this.leader.target === t ? this.leader : null;
     switch (this.state) {
       case 'patrol': {
         if (this.leader && this.leader.alive) {
@@ -4762,38 +4789,89 @@ class AI {
         }
         break;
       }
-      case 'attack': {
-        _v1.subVectors(t.pos, s.pos); const dist = _v1.length(), tt = dist / PT.laser.speed;
-        s.aimPt.copy(t.pos).addScaledVector(_v3.subVectors(t.vel, s.vel), tt);
-        const j = dist * this.acc * 2 * (t.isPlayer ? AIM_VS_PLAYER[sysDanger()] : 1); s.aimPt.x += Math.sin(G.time * 2.3 + this.seedA) * j; s.aimPt.y += Math.cos(G.time * 1.7 + this.seedA) * j; s.aimPt.z += Math.sin(G.time * 2.9 + this.seedA * 2) * j;
-        s.aimPoint = s.aimPt;
-        _v2.subVectors(s.aimPt, s.pos).normalize(); const ang = this.steer(_v2);
-        const r = this.role;
-        if (r === 'patrulha') s.throttle = dist < 320 ? 0.3 : dist > 750 ? 1 : 0.7;
-        else if (r === 'cacador') { s.throttle = dist > 380 ? 1 : 0.65; c.boost = dist > 900 && s.energy > 40; }
-        else s.throttle = 0.92;
-        if (ang < 0.13 && dist < 1150) c.fire1 = true;
-        if (t.isPlayer) { // só solta o míssil depois de ~1,5-2 s travando (s.lockT / s.locking, mostrados pelo Combate)
-          if (s.locking && s.lockT >= s.lockNeed && ang < 0.6) { c.fire2 = true; s.lockT = 0; s.locking = false; this.miss = r === 'cacador' ? rand(5, 8) : rand(10, 18); }
-        } else if (s.missiles > 0 && this.miss <= 0 && ang < 0.4 && dist > 260 && dist < 1400) { c.fire2 = true; this.miss = r === 'cacador' ? rand(5, 8) : rand(10, 18); }
-        const minD = (r === 'patrulha' ? 230 : 120) + s.radius * 2 + t.radius;
-        if (dist < minD) {
-          this.state = 'break'; this.t = r === 'pirata' ? rand(2.6, 4) : rand(1.2, 2.2);
-          randDir(this.dir).addScaledVector(_v1.normalize(), -1.2).normalize();
-        }
-        if (G.time - s.lastHit < 0.25 && Math.random() < dt * (r === 'cacador' ? 2.5 : 1.2)) { this.state = 'evade'; this.t = rand(0.6, 1.1); randDir(this.dir); }
-        if (r === 'pirata' && s.hull < s.maxHull * 0.3 && !this.fled) { this.fled = true; this.state = 'flee'; G.msgNear(s, `${s.name} está fugindo!`); }
+      // aproximação: vem cruzando À FRENTE do alvo (entra no campo de visão do jogador); alas seguem o líder em formação
+      case 'approach': {
+        if (!t) { this.state = 'patrol'; break; }
+        _v1.subVectors(t.pos, s.pos); const dist = _v1.length();
+        if (L && L.ai.state === 'approach' && dist > 500) { _v2.copy(this.offset).applyQuaternion(L.quat).add(L.pos); }
+        else { t.fwd(_v3); _v2.copy(t.pos).addScaledVector(_v3, tp ? clamp(dist * 0.35, 0, 380) : 0); }
+        _v2.sub(s.pos).normalize(); const ang = this.steer(_v2, 2.2);
+        s.throttle = 1; c.boost = dist > 1400 && s.energy > 40;
+        if ((dist < 1150 && ang < 0.55) || (L && L.ai.state === 'run' && dist < 1500)) { this.state = 'run'; this.t = rand(3.2, 4.8); this.tailT = 0; this.chasedT = 0; }
         break;
       }
-      case 'break': this.steer(this.dir); s.throttle = 1; c.boost = this.role !== 'patrulha' && s.energy > 30; c.roll = 0.5; if (this.t <= 0) this.state = t ? 'attack' : 'patrol'; break;
-      case 'evade': this.steer(this.dir); s.throttle = 1; c.roll = 1; c.sx = Math.sin(G.time * 5); if (this.t <= 0) this.state = t ? 'attack' : 'patrol'; break;
+      // passada de ataque: mira no lead e atira só alinhado; quebra perto, e não fica eternamente colada nas costas do jogador
+      case 'run': {
+        if (!t) { this.state = 'patrol'; break; }
+        _v1.subVectors(t.pos, s.pos); const dist = _v1.length(), tt = dist / PT.laser.speed;
+        s.aimPt.copy(t.pos).addScaledVector(_v3.subVectors(t.vel, s.vel), tt);
+        const j = dist * this.acc * 2 * (tp ? AIM_VS_PLAYER[sysDanger()] : 1); s.aimPt.x += Math.sin(G.time * 2.3 + this.seedA) * j; s.aimPt.y += Math.cos(G.time * 1.7 + this.seedA) * j; s.aimPt.z += Math.sin(G.time * 2.9 + this.seedA * 2) * j;
+        s.aimPoint = s.aimPt;
+        _v2.subVectors(s.aimPt, s.pos).normalize(); const ang = this.steer(_v2);
+        s.throttle = dist > 700 ? 1 : P.thr; c.boost = dist > 900 && s.energy > 50;
+        if (ang < 0.12 && dist < 1100) c.fire1 = true;
+        if (tp) { if (s.locking && s.lockT >= s.lockNeed && ang < 0.6) { c.fire2 = true; s.lockT = 0; s.locking = false; this.miss = this.role === 'cacador' ? rand(5, 8) : rand(10, 18); } }
+        else if (s.missiles > 0 && this.miss <= 0 && ang < 0.4 && dist > 260 && dist < 1400) { c.fire2 = true; this.miss = rand(10, 18); }
+        if (tp) { // tempo nas costas do jogador: passa direto (overshoot) e aparece na frente dele
+          t.fwd(_v3); const behind = -_v3.dot(_v1) / Math.max(1, dist) < -0.35 && dist < 900;
+          this.tailT = behind ? (this.tailT || 0) + dt : Math.max(0, (this.tailT || 0) - dt);
+          if (this.tailT > P.tail) { this.state = 'break'; this.t = rand(1.3, 1.8); this.side = Math.random() < 0.5 ? 1 : -1; t.right(_v4); this.dir.copy(_v3).addScaledVector(_v4, this.side * 0.55).normalize(); this.over = true; break; }
+        }
+        // perseguido de perto: tesoura (zigue-zague) em vez de órbita
+        s.fwd(_v3); const chased = _v3.dot(_v1) / Math.max(1, dist) < -0.5 && dist < 650; t.fwd(_v4);
+        this.chasedT = chased && _v4.dot(_v1) < -0.8 * dist ? (this.chasedT || 0) + dt : 0;
+        if (this.chasedT > P.jink) { this.state = 'jink'; this.t = rand(1.8, 2.8); this.flipT = 0; this.side = Math.random() < 0.5 ? 1 : -1; break; }
+        const brk = P.br + s.radius * 2 + t.radius;
+        if (dist < brk || this.t <= 0 || (G.time - s.lastHit < 0.2 && Math.random() < dt * 1.2)) this.startBreak(_v1.normalize(), L);
+        break;
+      }
+      // curva de quebra: forte para um lado, com impulso
+      case 'break': {
+        const ang = this.steer(this.dir, 3); s.throttle = 1; c.boost = s.energy > 25 && this.role !== 'patrulha';
+        if (this.t <= 0 || (this.over && ang < 0.2 && this.t < 0.6)) {
+          this.state = 'extend'; this.t = rand(P.ext[0], P.ext[1]);
+          if (t) { _v1.subVectors(s.pos, t.pos).normalize(); if (tp) { t.fwd(_v3); _v1.addScaledVector(_v3, 0.9); } this.dir.copy(_v1).normalize(); }
+          this.over = false;
+        }
+        break;
+      }
+      // afasta para ganhar distância (de preferência à frente do jogador) antes de voltar
+      case 'extend': {
+        if (!t) { this.state = 'patrol'; break; }
+        this.steer(this.dir, 1.6); s.throttle = 1; c.boost = s.energy > 60 && this.t > 0.6;
+        const dist = s.pos.distanceTo(t.pos);
+        if ((this.t <= 0 && dist > P.extD) || dist > 1500 || this.t < -2.5) { this.state = 'reverse'; this.t = 4; }
+        break;
+      }
+      // reversão: curva aberta de volta para o alvo; alinhou, começa outra passada
+      case 'reverse': {
+        if (!t) { this.state = 'patrol'; break; }
+        _v1.subVectors(t.pos, s.pos).normalize(); const ang = this.steer(_v1, 2.4); s.throttle = 0.9;
+        if (ang < 0.45 || this.t <= 0) { this.state = 'run'; this.t = rand(3.2, 4.8); this.tailT = 0; this.chasedT = 0; }
+        break;
+      }
+      case 'jink': {
+        this.flipT -= dt; if (this.flipT <= 0) { this.flipT = rand(0.55, 0.8); this.side = -this.side; }
+        s.fwd(_v1); s.right(_v2); s.up(_v3); _v4.copy(_v1).addScaledVector(_v2, this.side * 0.95).addScaledVector(_v3, Math.sin(G.time * 2.2 + this.seedA) * 0.35).normalize();
+        this.steer(_v4, 3); s.throttle = 0.7; c.roll = this.side;
+        if (this.t <= 0 && t) { _v1.subVectors(t.pos, s.pos).normalize(); this.startBreak(_v1, null); }
+        break;
+      }
+      case 'evade': this.steer(this.dir); s.throttle = 1; c.roll = 1; c.sx = Math.sin(G.time * 5); if (this.t <= 0) this.state = t ? 'approach' : 'patrol'; break;
       case 'flee': {
         const th = (t && t.alive) ? t : (s.hitBy && s.hitBy.alive ? s.hitBy : null);
-        if (th) { _v1.subVectors(s.pos, th.pos); const d = _v1.length(); this.steer(_v1.normalize()); if (d > 2800) mode.despawn(s, `${s.name} fugiu.`); }
+        if (th) { _v1.subVectors(s.pos, th.pos); const d = _v1.length(); s.right(_v2); _v1.normalize().addScaledVector(_v2, Math.sin(G.time * 1.6 + this.seedA) * 0.45); this.steer(_v1.normalize()); if (d > 2800) mode.despawn(s, `${s.name} fugiu.`); }
         else this.state = 'patrol';
         s.throttle = 1; c.boost = s.energy > 10; break;
       }
+      default: this.state = t ? 'approach' : 'patrol';
     }
+  }
+  // quebra: perpendicular à linha de visada, lado alternado; a ala quebra para o lado oposto ao do líder
+  startBreak(los, L) {
+    this.side = L && L.ai.side ? -L.ai.side : (this.side ? -this.side : (Math.random() < 0.5 ? 1 : -1));
+    const s = this.s; s.up(_v5); this.dir.crossVectors(los, _v5).normalize().multiplyScalar(this.side).addScaledVector(los, -0.45).addScaledVector(_v5, rand(-0.35, 0.35)).normalize();
+    this.state = 'break'; this.t = rand(0.9, 1.4); this.over = false;
   }
   trader(dt, mode) {
     const s = this.s, c = s.ctrl;
@@ -4868,8 +4946,9 @@ const Markers = {
   // áreas proibidas: radar e, no toque, o rodapé de botões (relidas a cada 0,5 s)
   exclusions() {
     const now = performance.now(); if (now - this.exT < 500) return this.excl; this.exT = now; const out = [];
-    const ids = Touch.enabled ? ['radar', 'tFire', 'tB2', 'tB3', 'tB4', 'tRoll', 'tThr', 'tAct', 'tTop', 'tFlare', 'tMini'] : ['radar'];
-    for (const id of ids) { const e = document.getElementById(id); if (!e || (id !== 'radar' && !e.offsetParent)) continue; const r = e.getBoundingClientRect(); if (r.width > 2 && r.height > 2) out.push([r.left - 6, r.top - 6, r.right + 6, r.bottom + 6]); }
+    const ids = Touch.enabled ? ['radar', 'tFire', 'tB2', 'tB3', 'tB4', 'tRoll', 'tThr', 'tAct', 'tTop', 'tFlare', 'tMini', 'misTrk', 'misDebt', 'misComms']
+      : ['radar', 'statusL', 'statusR', 'tinfo', 'misTrk', 'misDebt', 'misComms', 'msgs', 'prompt'];
+    for (const id of ids) { const e = document.getElementById(id); if (!e || getComputedStyle(e).display === 'none' || (id !== 'radar' && !e.offsetParent && getComputedStyle(e).position !== 'fixed')) continue; const r = e.getBoundingClientRect(); if (r.width > 2 && r.height > 2) out.push([r.left - 6, r.top - 6, r.right + 6, r.bottom + 6]); }
     return this.excl = out;
   },
   add(world, label, color = '#9fd8ff', always = true, cls = '', prio) {
@@ -5165,7 +5244,8 @@ class SpaceMode {
       const type = i === 0 ? pools[fac][0] : pools[fac][1 + (i - 1) % (pools[fac].length - 1)];
       const p = _v1.copy(center).add(randDir(_v2).multiplyScalar(i === 0 ? 0 : 60 + i * 30));
       const s = this.makeNPC(type, fac, p);
-      if (leader) { s.ai.leader = leader; s.ai.offset.set((i % 2 ? 1 : -1) * (40 + i * 15), rand(-10, 10), 40 + i * 20); s.quat.copy(leader.quat); } else leader = s;
+      if (leader) { s.ai.leader = leader; s.ai.offset.set((i % 2 ? 1 : -1) * (40 + i * 15), rand(-10, 10), 40 + i * 20); s.quat.copy(leader.quat); s.name = `${SHIP_TYPES[type].nome} · ala de ${leader.callsign}`; }
+      else { leader = s; if (n > 1) { s.isLeader = true; s.callsign = pickR(FLEET_CALLSIGNS[fac] || FLEET_CALLSIGNS.pirata); s.name = `${LEADER_TITLE[fac] || 'Líder'} ${s.callsign}`; } }
       if (warp) { FX.ring(s.pos, 80, 0x9ad8ff, 1); FX.flash(s.pos, 20000, 0x9ad8ff); }
       out.push(s);
     }
@@ -5352,12 +5432,19 @@ class SpaceMode {
     for (const sub of s.subs) { if (!sub.alive) continue; const t = segHit(a, b, sub.lp, sub.r); if (t >= 0 && t < bt) { bt = t; best = sub; } }
     for (const x of s.boxes) { const t = segBox(a, b, x); if (t >= 0 && t < bb) bb = t; }
     if (!best && bb > 1) return false;
-    const useSub = best && bt <= bb + 0.03, t = useSub ? bt : bb;
+    const useSub = best && (bt <= bb + 0.03 || (bt - bb) * a.distanceTo(b) < best.r * 1.6), t = useSub ? bt : bb; // tiro que raspa o casco junto do subsistema conta no subsistema
     const pt = _cv3.copy(a).lerp(b, t).applyQuaternion(s.quat).add(s.pos).clone();
     if (useSub) s.damageSub(best, p.dmg, p.owner, pt); else s.damage(p.dmg, p.owner, pt);
     if (p.d.homing || p.type === 'canhao' || p.type === 'pesada' || p.type === 'plasma') FX.explosion(pt, p.d.homing ? 0.8 : 0.25);
     if (p.owner && p.owner.isPlayer) G.hitMarker();
     if (p.owner && p.owner.alive && p.owner.faction !== s.faction && (p.owner.isPlayer || hostile(s.faction, p.owner.faction))) { s.aggressor = p.owner; s.aggrT = G.time; }
+    return true;
+  }
+  // linha de tiro livre de "from" até o subsistema (o casco da própria capital não está no meio?)
+  capLOS(c, from, sub) {
+    if (!c.boxes) return true; _q2.copy(c.quat).invert();
+    const a = _cv1.copy(from).sub(c.pos).applyQuaternion(_q2), b = _cv2.copy(sub.lp); _cv3.subVectors(a, b).normalize(); b.addScaledVector(_cv3, sub.r * 1.3);
+    for (const x of c.boxes) if (segBox(a, b, x) >= 0) return false;
     return true;
   }
   // empurra uma nave para fora das caixas de casco de uma capital
@@ -5421,17 +5508,43 @@ class SpaceMode {
     c.fire1 = Input.l; c.fire2 = Input.rPressed;
     s.fwd(_v1); s.aimPoint = null;
     const t = s.target, ts = s.targetSub && s.targetSub.alive && s.targetSub.ship === t ? s.targetSub : null, tp = ts ? ts.pos : t && t.pos;
-    if (t && t.alive && (hostile(t.faction, 'jogador') || t.crimeDone || t.aggressor === s || t.disabled)) { // mira assistida não trava em neutros
-      const dist = tp.distanceTo(s.pos), tt = dist / PT.laser.speed;
-      this.leadPt = (this.leadPt || new V3()).copy(tp).addScaledVector(_v2.subVectors(t.vel, s.vel), tt);
-      _v3.subVectors(this.leadPt, s.pos).normalize();
-      if (_v3.dot(_v1) > (Touch.enabled ? 0.955 : 0.985)) { s.aimPt.copy(this.leadPt); s.aimPoint = s.aimPt; }
+    const aa = G.aimAssist != null ? G.aimAssist : (Touch.enabled ? 1 : 0.4);
+    this.leadOk = false; this.aligned = false; this.follow = false;
+    this.holdT = key('KeyT') ? (this.holdT || 0) + dt : 0;
+    if (t && t.alive && t.vel && !t.disabled && (hostile(t.faction, 'jogador') || t.crimeDone || t.aggressor === s)) { // mira assistida não trava em neutros nem em nave desativada
+      const lp = this.leadPt = this.leadPt || new V3(); _v2.subVectors(t.vel, s.vel); lp.copy(tp);
+      for (let k = 0; k < 2; k++) lp.copy(tp).addScaledVector(_v2, lp.distanceTo(s.pos) / PT.laser.speed);
+      this.leadOk = true;
+      _v3.subVectors(lp, s.pos).normalize(); const dot = _v3.dot(_v1), ang = Math.acos(clamp(dot, -1, 1));
+      _q2.copy(s.quat).invert(); _v4.copy(_v3).applyQuaternion(_q2);
+      const ey = -Math.atan2(_v4.x, -_v4.z), ep = Math.atan2(_v4.y, -_v4.z);
+      this.losBlocked = !!(ts && t.capital && this.capLOS && !this.capLOS(t, s.pos, ts));
+      if (this.holdT > 0.35 && !t.disabled) { // SEGUIR ALVO: segurando ALVO, o manche ajuda a manter o lead no centro
+        this.follow = true; let fy = ey, fp = ep;
+        if (this.losBlocked) { // subsistema escondido atrás do casco: contorna até ter linha de tiro
+          // por cima (ou por baixo) do subsistema: visível mesmo se a capital girar em volta do próprio eixo
+          _v5.subVectors(ts.pos, t.pos).normalize(); t.up(_v6); _v5.multiplyScalar(0.55).addScaledVector(_v6, ts.lp.y >= 0 ? 0.85 : -0.85).normalize();
+          _q2.copy(s.quat).invert(); _v4.copy(ts.pos).addScaledVector(_v5, 240 + t.ext.z * 0.6).sub(s.pos).normalize().applyQuaternion(_q2); // (capLOS sobrescreve _q2)
+          fy = -Math.atan2(_v4.x, -_v4.z); fp = Math.atan2(_v4.y, -_v4.z);
+        }
+        c.yaw = lerp(c.yaw, clamp(fy * 2.6, -1, 1), 0.8); c.pitch = lerp(c.pitch, clamp(fp * 2.6, -1, 1), 0.8);
+        // mantém distância de tiro (não entra no casco do alvo): acelerador automático enquanto segue
+        const dT = t.pos.distanceTo(s.pos), stand = 260 + (t.capital ? t.ext.z * 1.2 : t.radius * 4);
+        if (s.assist) s.throttle = this.losBlocked ? 1 : clamp((dT - stand) / 350, dT < stand * 0.6 ? -0.35 : 0.05, 1);
+      } else if (aa > 0 && ang < 0.17) { // fricção + magnetismo perto do lead (não tira o controle: só ajuda no fim)
+        const w = 1 - ang / 0.17, f = 1 - 0.45 * aa * w;
+        c.yaw = c.yaw * f + clamp(ey * 3, -0.4, 0.4) * aa * (0.25 + 0.55 * w); c.pitch = c.pitch * f + clamp(ep * 3, -0.4, 0.4) * aa * (0.25 + 0.55 * w);
+      }
+      const cone = aa > 0 ? (Touch.enabled ? 0.955 : 0.985) : 0.993; // convergência dos canhões no lead
+      if (dot > cone && t.alive) { s.aimPt.copy(lp); s.aimPoint = s.aimPt; this.aligned = true; }
     }
     if (!s.aimPoint) { s.aimPt.copy(s.pos).addScaledVector(_v1, 700); s.aimPoint = s.aimPt; }
   }
   // subsistemas que importam para o roubo: geradores → motores → torretas (as torretas contam como um item: a viva mais próxima)
   stealSubs(t) {
-    const alive = t.subs.filter(x => x.alive), out = alive.filter(x => x.kind === 'escudo').concat(alive.filter(x => x.kind === 'motor'));
+    if (!t.subs) return [];
+    const P = this.player.pos, near = (a, b) => a.pos.distanceToSquared(P) - b.pos.distanceToSquared(P);
+    const alive = t.subs.filter(x => x.alive), out = alive.filter(x => x.kind === 'escudo').sort(near).concat(alive.filter(x => x.kind === 'motor').sort(near));
     let tb = null, bd = 1e9; for (const x of alive) if (x.kind === 'torreta') { const d = x.pos.distanceToSquared(this.player.pos); if (d < bd) { bd = d; tb = x; } }
     if (tb) out.push(tb); return out;
   }
@@ -5455,6 +5568,7 @@ class SpaceMode {
     if (!list.length) { s.target = null; G.msg('Nenhuma nave por perto.', 'info'); return; }
     const k = list.findIndex(c => c.o === t), nt = list[(k + 1) % list.length].o;
     s.target = nt; this._cycT = nt; this.subCycleDone = false; Sfx.ui();
+    if (nt.subs && !nt.disabled && !nt.boardable) s.targetSub = this.stealSubs(nt)[0] || null; // já mira o subsistema necessário
     const key = Touch.enabled ? 'ALVO' : 'T';
     if (!hos.length && !nt.disabled && !hostile(nt.faction, 'jogador')) { if (Sfx.gate('neutralHint', 30000)) G.msg(`${nt.name} é neutra: atacá-la é crime (★). A mira assistida não trava em neutros.`, 'warn'); }
     else if (nt.grande && nt.subs && Sfx.gate('grandeHint', 30000)) G.msg(`${nt.def.nome}: nave grande. Aperte ${key} de novo para mirar o BLOCO DE MOTORES: destruí-lo desativa a nave e você pode roubá-la.`, 'info');
@@ -5597,7 +5711,7 @@ class SpaceMode {
     const s = this.player, H = HUD;
     H.bars(s.hull, s.maxHull, s.shield, s.maxShield, s.energy, s.st.energy);
     const spd = s.vel.length(); this.safe = this.station_safe();
-    H.speed(spd, 'm/s', [this.cruise ? 'CRUZEIRO' : '', s.boosting ? 'IMPULSO' : '', s.assist ? 'ASSIST.' : 'INÉRCIA', this.safe ? 'ZONA SEGURA' : '', s.capital ? this.capStatus(s) : ''].filter(Boolean).join(' · '), s.throttle);
+    H.speed(spd, 'm/s', [this.cruise ? 'CRUZEIRO' : '', this.follow ? 'SEGUINDO ALVO' : '', s.drift ? 'DERIVA' : s.boosting ? 'IMPULSO' : '', s.assist ? 'ASSIST.' : 'INÉRCIA', this.safe ? 'ZONA SEGURA' : '', s.capital ? this.capStatus(s) : ''].filter(Boolean).join(' · '), s.throttle);
     H.common(`MÍSSEIS ${s.missiles}/${s.st.missiles}`, `${s.name}`);
     H.loc(this.sys.nome, `${this.gal.nome} · ${this.sys.star.nome} · Perigo ${'▲'.repeat(this.sys.danger)}`);
     H.route();
@@ -5619,9 +5733,10 @@ class SpaceMode {
       H.target(ts ? `${t.def.nome} ▸ ${ts.nome}` : t.name, (FACTIONS[t.faction] ? FACTIONS[t.faction].nome : t.faction) + st, t.maxShield > 0 ? t.shield / t.maxShield : 0, Math.max(0, t.hull) / t.maxHull, fmtDist(ts ? ts.pos.distanceTo(s.pos) : d));
       const col = t.disabled || t.boardable ? '#8dff7a' : hos ? '#ff4d3a' : '#e8e0d0';
       if (ts) H.tbox(ts.pos, ts.r * 1.3, '#ffb454'); else H.tbox(t.pos, t.capital ? t.ext.z * 0.75 : t.radius, col);
-      H.lead(this.leadPt && d < 1500 + (t.capital ? t.radius : 0) ? this.leadPt : null);
+      H.lead(this.leadOk && d < 1500 + (t.capital ? t.radius : 0) ? this.leadPt : null);
+      if (H.el.lead && H.el.lead._on !== this.aligned) { H.el.lead._on = this.aligned; H.el.lead.classList.toggle('on', this.aligned); }
     } else { H.target(null); H.tbox(null); H.lead(null); }
-    if (this.subsHUD) this.subsHUD(t && t.alive && t.subs && !t.disabled ? t : null, ts);
+    if (this.subsHUD) this.subsHUD(t && t.alive ? t : null, ts);
     // marcadores
     Markers.begin();
     for (const p of this.planets) Markers.add(p.pos, `${p.nome} · ${BIOMES[p.biome].nome} · ${fmtDist(Math.max(0, p.pos.distanceTo(s.pos) - p.radius))}`, G.d.planetsVisited[`${this.gi}-${this.si}-${p.idx}`] ? '#8dff7a' : '#9fd8ff');
@@ -5631,13 +5746,11 @@ class SpaceMode {
     for (const o of this.ships) {
       if (o === s || !o.alive) continue; const d = o.pos.distanceTo(s.pos);
       if (o.disabled) { Markers.add(o.pos, `ABORDAR · ${o.def.nome} · ${fmtDist(d)}`, '#8dff7a', d < 4000, '', 5); continue; }
-      if (o === t && o.grande && o.subs && o.subs[0].alive && o.subs[0] !== ts && d < 2000) Markers.add(o.subs[0].pos, '', '#ffb454', false, 'sub');
       if (o.capital) {
         if (o.boardable) { if (!this.boarding) Markers.add(o.airlockPos, `ECLUSA · ${o.def.nome} · ${fmtDist(o.airlockPos.distanceTo(s.pos))}`, '#8dff7a', true, '', 5); continue; }
         const hos = hostile(o.faction, 'jogador') || o.aggressor === s;
         if (d < 9000) Markers.add(o.pos, `${o.def.nome.toUpperCase()} · ${fmtDist(d)}`, o === t ? '#ffffff' : hos ? '#ff7a5a' : '#e8e0d0', d < 6000, 'cap', o === t ? 7 : hos ? 4 : 2);
         if (hos && d < 2500) threats += 2;
-        if (o === t && d < 3000) for (const sb of o.subs) if (sb.alive && sb !== ts) Markers.add(sb.pos, '', sb.kind === 'escudo' ? '#6fe3ff' : '#ffb454', false, 'sub');
         continue;
       }
       const hos = hostile(o.faction, 'jogador');
@@ -5649,6 +5762,7 @@ class SpaceMode {
     }
     HUD.txt('threat', threats ? `⚠ ${threats} HOSTI${threats > 1 ? 'S' : 'L'} POR PERTO` : '');
     if (this.fleetMarkers) this.fleetMarkers(s);
+    if (this.combatHUD) this.combatHUD(s, dt);
     Bus.emit('space:hud', this);
     Markers.end();
     // radar
@@ -5712,6 +5826,21 @@ const OUT_MATS = {
   crateOpen: new THREE.MeshStandardMaterial({ color: 0x3a3a3a, map: PANEL, metalness: .3, roughness: .8 }),
   stripe: new THREE.MeshBasicMaterial({ color: 0xffb454 }),
 };
+// coleta geometrias/texturas/instâncias de uma cena (exceto câmera, partículas do FX e alvos de renderização)
+function surfGpuCollect(root) {
+  const out = { geo: new Set(), tex: new Set(), inst: new Set() };
+  const skip = new Set([camera, FX.add && FX.add.obj, FX.smoke && FX.smoke.obj, ...(FX.rings || []), ...(FX.lights || [])]);
+  const walk = o => {
+    if (skip.has(o) || (o.userData && o.userData.keepGPU)) return;
+    if (o.geometry) out.geo.add(o.geometry);
+    if (o.isInstancedMesh) out.inst.add(o);
+    const mats = Array.isArray(o.material) ? o.material : o.material ? [o.material] : [];
+    for (const m of mats) for (const k in m) { const v = m[k]; if (v && v.isTexture && !v.isRenderTargetTexture && !v.isCubeTexture) out.tex.add(v); }
+    for (const c of o.children) walk(c);
+  };
+  walk(root); return out;
+}
+function surfGpuMerge(a, b) { for (const k of ['geo', 'tex', 'inst']) for (const x of b[k]) a[k].add(x); return a; }
 // ---------- terreno: detalhe procedural no fragmento (sem textura, sem repetição) ----------
 function makeTerrainMat() {
   const m = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
@@ -5790,12 +5919,21 @@ class SurfaceMode {
     this.hitList = [];
   }
   clear() {
+    // memória de GPU: guarda o que a cena antiga usava; o que não voltar a ser usado é liberado logo depois (ver freeGPU)
+    if (this.scene.children.length) { const o = surfGpuCollect(this.scene); this._gpuOld = this._gpuOld ? surfGpuMerge(this._gpuOld, o) : o; clearTimeout(this._gpuT); this._gpuT = setTimeout(() => this.freeGPU(), 2500); }
     this.proj.clear();
     for (const [, ch] of this.chunks) this.disposeChunk(ch);
     this.chunks.clear(); this.queue = [];
     while (this.scene.children.length) this.scene.remove(this.scene.children[0]);
     this.creatures = []; this.troopers = []; this.turrets = []; this.pickups = []; this.pois = []; this.crates = []; this.artifacts = []; this.deposits = []; this.boxes = [];
     this.templates = {}; this.ship = null; this.player = null;
+  }
+  freeGPU() {
+    const old = this._gpuOld; this._gpuOld = null; if (!old) return;
+    const cur = surfGpuCollect(this.scene); if (G.space && G.space.scene) surfGpuMerge(cur, surfGpuCollect(G.space.scene)); // nada que a outra cena use
+    for (const g of old.geo) if (!cur.geo.has(g)) g.dispose();
+    for (const t of old.tex) if (!cur.tex.has(t)) t.dispose();
+    for (const m of old.inst) if (!cur.inst.has(m)) m.dispose();
   }
   load(gi, si, pi, opts = {}) {
     this.clear();
@@ -10035,29 +10173,197 @@ const FleetUI = {
 };
 
 // ---------- painel de subsistemas no quadro do alvo ----------
-const SUB_ROWS = [['escudo', 'GERADORES', 'GER'], ['motor', 'MOTORES', 'MOT'], ['torreta', 'TORRETAS', 'TOR'], ['ponte', 'PONTE', 'PON'], ['hangar', 'HANGAR', 'HAN']];
-SpaceMode.prototype.subsHUD = function (cap, ts) {
-  const el = $('tiSubs'); if (!el) return;
-  if (!cap) { if (el._k !== '') { el._k = ''; el.innerHTML = ''; el.style.display = 'none'; } return; }
-  let key = (cap.boardable ? 'B' : cap.shield > 0 ? 'S' : 'N') + (ts ? ts.id : '-');
-  for (const s of cap.subs) key += s.alive ? Math.ceil(s.hp / s.maxHp * 12) : 'x';
-  if (key === el._k) return; el._k = key;
-  let h = '';
-  const tc = Touch.enabled; key += tc ? 't' : '';
-  for (const [kind, lbl, sh] of SUB_ROWS) {
-    const list = cap.subs.filter(s => s.kind === kind); if (!list.length) continue;
-    const alive = list.filter(s => s.alive).length;
-    h += `<div class="sr ${kind}${alive ? '' : ' dead'}"><span>${tc ? sh : `${lbl} ${alive}/${list.length}`}</span><i>`;
-    for (const s of list) h += `<b class="${s.alive ? '' : 'x'}${s === ts ? ' s' : ''}"><u style="width:${s.alive ? Math.max(4, s.hp / s.maxHp * 100).toFixed(0) : 0}%"></u></b>`;
-    h += '</i></div>';
+// ---------- PLANO DE ROUBO: passos numerados para o alvo atual (no celular, só o passo da vez) ----------
+const SUB_ROWS = [['escudo', 'Geradores de escudo', 'GER'], ['motor', 'Motores', 'MOT'], ['torreta', 'Torretas', 'TOR'], ['ponte', 'Ponte', 'PON'], ['hangar', 'Hangar', 'HAN']];
+const WP_COL = { escudo: '#5ab8ff', motor: '#ff9a3a', torreta: '#ff4d3a', ponte: '#ffffff', hangar: '#c89aff', eclusa: '#8dff7a' };
+function stealPlan(t, ts, P) {
+  const steps = [], key = Touch.enabled ? 'ALVO' : 'T', segs = list => list.map(x => `<b class="${x.alive ? '' : 'x'}${x === ts ? ' s' : ''}"><u style="width:${x.alive ? Math.max(4, x.hp / x.maxHp * 100).toFixed(0) : 0}%"></u></b>`).join('');
+  const tc = Touch.enabled, F = tc ? 'ABORDAR' : '[F]';
+  if (t.capital) {
+    for (const [kind, nome, sh] of SUB_ROWS.slice(0, 3)) { const l = t.subs.filter(x => x.kind === kind), a = l.filter(x => x.alive).length; steps.push({ ok: !a, txt: tc ? `${kind === 'escudo' ? 'Geradores' : kind === 'motor' ? 'Motores' : 'Torretas'} ${l.length - a}/${l.length}` : `${kind === 'escudo' ? 'Derrube o escudo: ' : kind === 'motor' ? 'Imobilize: ' : 'Cale as '}${nome.toLowerCase()} ${l.length - a}/${l.length}`, kind, bars: segs(l), sh }); }
+    const ad = t.airlockPos.distanceTo(P.pos);
+    steps.push({ ok: false, txt: t.boardable ? `${tc ? 'ECLUSA' : 'Aborde na ECLUSA'} · ${fmtDist(ad)} ${F}` : `Aborde na ECLUSA ${F}`, kind: 'eclusa', go: t.boardable });
+  } else if (t.grande && t.subs) {
+    const m = t.subs[0];
+    if (t.maxShield > 0) steps.push({ ok: t.shield <= 0 || !m.alive, txt: `${tc ? 'Escudo' : 'Derrube o escudo'} ${Math.round(t.shield / t.maxShield * 100)}%`, kind: 'escudo' });
+    steps.push({ ok: !m.alive || t.disabled, txt: m.alive ? `${tc ? 'Motores' : 'Bloco de motores'} ${Math.round(m.hp / m.maxHp * 100)}%` : 'Motores destruídos', kind: 'motor', bars: segs([m]) });
+    steps.push({ ok: false, txt: `Encoste e ${F}`, kind: 'eclusa', go: t.disabled });
+  } else {
+    const h = Math.max(0, t.hull / t.maxHull);
+    steps.push({ ok: t.disabled, txt: t.disabled ? 'Desativada' : tc ? `Casco ${Math.round(h * 100)}% → 25% · só laser` : `Casco até 25% · só laser · agora ${Math.round(h * 100)}%`, kind: 'motor' });
+    steps.push({ ok: false, txt: `Encoste e ${F}`, kind: 'eclusa', go: t.disabled });
   }
-  if (cap.grande) h += `<em class="${ts ? 'sel' : ''}">${ts ? '▶ ' + ts.nome + ' · destrua para desativar' : 'Mire os motores (' + (tc ? 'ALVO' : 'T') + ') para desativar e roubar'}</em>`;
-  else if (cap.boardable) h += '<em class="ok">ABORDÁVEL · VÁ ATÉ A ECLUSA [F]</em>';
-  else if (ts) h += `<em class="sel">▶ ${ts.nome}</em>`;
-  else if (cap.shield > 0) h += `<em>Escudo ativo: mire os geradores (${Touch.enabled ? 'ALVO' : 'T'})</em>`;
-  else h += '<em>Sem escudo: derrube torretas e motores</em>';
+  let cur = steps.findIndex(x => !x.ok); if (cur < 0) cur = steps.length - 1;
+  return { steps, cur, key };
+}
+SpaceMode.prototype.subsHUD = function (t, ts) {
+  const el = $('tiSubs'); if (!el) return;
+  const P = this.player, ok = t && t.alive && !t.isPlayer && !t.derelict && (t.capital || t.canDisable);
+  // marca dos 25% na barra de casco do alvo (naves pequenas e grandes)
+  const tr = $('tiH') && $('tiH').parentElement; if (tr && !tr._mk) { const i = document.createElement('i'); i.className = 'mk25'; tr.appendChild(i); tr._mk = i; }
+  if (tr) { const show = !!(ok && !t.capital && !t.disabled); if (tr._mk._s !== show) { tr._mk._s = show; tr._mk.style.display = show ? '' : 'none'; } }
+  if (!ok) { if (el._k !== '') { el._k = ''; el.innerHTML = ''; el.style.display = 'none'; } return; }
+  const neutral = !hostile(t.faction, 'jogador') && !t.disabled && !t.crimeDone && t.aggressor !== P;
+  const pl = stealPlan(t, ts, P), tc = Touch.enabled;
+  let key = (neutral ? 'n' : '') + pl.cur + (ts ? ts.id : '-') + (tc ? 't' : '') + pl.steps.map(x => x.txt + (x.ok ? 1 : 0)).join('|');
+  if (t.subs) for (const x of t.subs) key += x.alive ? Math.ceil(x.hp / x.maxHp * 12) : 'x';
+  if (key === el._k) return; el._k = key;
+  let h = `<div class="ph">PLANO DE ROUBO <span>${pl.cur + 1}/${pl.steps.length}</span></div>`;
+  pl.steps.forEach((st, i) => {
+    if (tc && i !== pl.cur) return;
+    h += `<div class="sr ${st.kind}${st.ok ? ' ok' : i === pl.cur ? ' cur' : ''}${st.go ? ' go' : ''}"><span>${tc ? `ROUBO ${i + 1}/${pl.steps.length} · ` : st.ok ? '✓ ' : (i + 1) + '. '}${st.txt}</span>${st.bars ? `<i>${st.bars}</i>` : ''}</div>`;
+  });
+  if (neutral) h += '<em class="bad">Alvo neutro: atacar é crime (★)</em>';
+  else if (ts && !tc) h += `<em class="sel">▶ ${ts.nome} · ${pl.key} pula para o próximo</em>`;
+  else if (!tc && !t.disabled && !t.boardable) h += `<em>Segure ${pl.key} para seguir o alvo</em>`;
   el.innerHTML = h; el.style.display = '';
 };
+
+// ---------- feedback de combate, pontos fracos e avisos (bloco próprio: nomes não vazam para o módulo) ----------
+{
+  const css = `
+#lead{width:20px;height:20px;margin:-10px 0 0 -10px;border-width:2.5px;box-shadow:0 0 0 2px rgba(0,0,0,.35),0 0 8px rgba(255,77,58,.6);transition:transform .08s,background .08s}
+#lead::after{content:"";position:absolute;left:50%;top:50%;width:4px;height:4px;margin:-2px 0 0 -2px;border-radius:50%;background:var(--red)}
+#lead.on{border-color:#8dff7a;background:rgba(141,255,122,.22);transform:scale(1.25);box-shadow:0 0 0 2px rgba(0,0,0,.35),0 0 12px rgba(141,255,122,.8)}
+#lead.on::after{background:#8dff7a}
+#tbox.fxhit{filter:brightness(2.4) drop-shadow(0 0 4px #fff)}
+#tinfo .track{position:relative}
+#tinfo .mk25{position:absolute;left:25%;top:-2px;bottom:-2px;width:2px;background:#fff;box-shadow:0 0 3px #000}
+#tiSubs .ph{font-size:10px;letter-spacing:2px;color:var(--amber);margin-bottom:2px}#tiSubs .ph span{opacity:.7;letter-spacing:0}
+#tiSubs .sr span{width:auto;flex:1;white-space:normal;line-height:1.25}
+#tiSubs .sr.ok span{color:#8dff7a;opacity:.75}
+#tiSubs .sr.cur span{color:#fff}
+#tiSubs .sr.go span{color:#8dff7a;font-weight:bold;animation:fxBlink .7s steps(2) infinite}
+#tiSubs .sr i{flex:none}
+#tiSubs .sr.motor b u{background:linear-gradient(90deg,#ff7a1a,#ffc070)}#tiSubs .sr.torreta b u{background:linear-gradient(90deg,#ff3a2a,#ff8a6a)}
+#tiSubs em.bad{color:#ff8a7a}
+@keyframes fxBlink{50%{opacity:.45}}
+#wkPts{position:absolute;inset:0;pointer-events:none}
+#wkPts .wp{position:absolute;left:0;top:0;will-change:transform}
+#wkPts .wp b{position:absolute;left:-11px;top:-11px;width:22px;height:22px;border-radius:50%;background:conic-gradient(var(--c) var(--p),rgba(255,255,255,.16) 0);-webkit-mask:radial-gradient(circle,transparent 52%,#000 55%);mask:radial-gradient(circle,transparent 52%,#000 55%);animation:fxPulse 1s ease-in-out infinite}
+#wkPts .wp i{position:absolute;left:-3px;top:-3px;width:6px;height:6px;border-radius:50%;background:var(--c);box-shadow:0 0 6px var(--c)}
+#wkPts .wp span{position:absolute;left:-40px;width:80px;top:13px;text-align:center;font-size:10px;font-weight:bold;color:var(--c);text-shadow:0 0 3px #000,0 0 2px #000;white-space:nowrap}
+#wkPts .wp.mini b{display:none}#wkPts .wp.mini i{opacity:.65}
+#wkPts .wp.sel b{left:-17px;top:-17px;width:34px;height:34px}
+#wkPts .wp.sel::before{content:"";position:absolute;left:-21px;top:-21px;width:38px;height:38px;border:1.5px dashed #fff;border-radius:50%;opacity:.8;animation:fxSpin 3s linear infinite}
+@keyframes fxPulse{50%{transform:scale(1.18)}}@keyframes fxSpin{to{transform:rotate(360deg)}}
+#dmgPops{position:absolute;inset:0;pointer-events:none}
+#dmgPops div{position:absolute;left:0;top:0;font-weight:bold;font-size:14px;color:#fff;text-shadow:0 0 3px #000,0 0 2px #000;white-space:nowrap;will-change:transform,opacity}
+#dmgPops div.sh{color:#7ad8ff;font-size:12px}#dmgPops div.sub{color:#ffb454;font-size:13px}#dmgPops div.crit{color:#ff6a4a}
+.fxPop{font-size:22px;font-weight:bold;letter-spacing:4px;color:#ffd36a;text-shadow:0 0 10px rgba(255,160,40,.8),0 0 3px #000;text-align:center;animation:fxPopIn .25s ease-out}
+.fxPop small{display:block;font-size:12px;letter-spacing:1px;color:#fff}
+.fxPop.ok{color:#8dff7a;text-shadow:0 0 10px rgba(120,255,100,.7),0 0 3px #000}
+@keyframes fxPopIn{from{transform:scale(1.6);opacity:0}}
+#fxSix{display:none;text-align:center;color:#ff5a4a;font-weight:bold;letter-spacing:2px;font-size:14px;text-shadow:0 0 6px rgba(255,60,40,.8),0 0 2px #000;animation:fxBlink .5s steps(2) infinite}
+#fxSix small{display:block;font-size:10.5px;letter-spacing:.5px;color:#ffd0c8;animation:none}
+#fxTip{display:none;max-width:400px;padding:8px 12px;font-size:12px;line-height:1.45;text-align:left;pointer-events:auto}
+#fxTip b{color:var(--amber);letter-spacing:2px;display:block;margin-bottom:3px}
+body.touch #wkPts .wp span{font-size:9px}
+body.touch .fxPop{font-size:17px}
+body.touch #fxTip{max-width:300px;font-size:10px;line-height:1.35;padding:4px 8px}body.touch #fxTip b{font-size:10px;margin-bottom:1px}
+body.touch #tiSubs .ph{display:none}
+body.touch #tiSubs .sr{font-size:9px}
+`;
+  const st = document.createElement('style'); st.textContent = css; document.head.appendChild(st);
+  const hud = $('hud'), stack = $('alertStack') || hud;
+  const mkEl = (id, parent, cls) => { const e = document.createElement('div'); e.id = id; if (cls) e.className = cls; parent.appendChild(e); return e; };
+  const wkBox = mkEl('wkPts', hud), popBox = mkEl('dmgPops', hud), six = mkEl('fxSix', stack), tip = mkEl('fxTip', stack, 'panel');
+  tip.addEventListener('click', () => { tip.style.display = 'none'; });
+  const wk = [], pops = [], popPool = [], banners = [];
+  const proj = (p, out) => { _v1.copy(p).project(camera); if (_v1.z > 1) return false; out.x = (_v1.x * 0.5 + 0.5) * innerWidth; out.y = (-_v1.y * 0.5 + 0.5) * innerHeight; return out.x > -20 && out.x < innerWidth + 20 && out.y > -20 && out.y < innerHeight + 20; };
+  const scr = { x: 0, y: 0 }, glowC = new THREE.Color();
+  const tipShow = (k, title, html) => {
+    const T = G.d.tips || (G.d.tips = {}); if (T[k]) return; T[k] = 1;
+    tip.innerHTML = `<b>${title}</b>${html}${Touch.enabled ? '' : '<br><span class="dim">(clique para fechar)</span>'}`; tip.style.display = 'block'; clearTimeout(tip._t); tip._t = setTimeout(() => { tip.style.display = 'none'; }, Touch.enabled ? 8000 : 11000);
+  };
+  const banner = (txt, sub, cls) => {
+    const e = document.createElement('div'); e.className = 'fxPop ' + (cls || ''); e.innerHTML = `${txt}${sub ? `<small>${sub}</small>` : ''}`; stack.appendChild(e); banners.push(e);
+    while (banners.length > 2) { const o = banners.shift(); o.remove(); }
+    setTimeout(() => { e.remove(); const i = banners.indexOf(e); if (i >= 0) banners.splice(i, 1); }, 1500);
+  };
+  // números de dano: agrega por alvo/subsistema em janelas de 0,3 s
+  const popAt = (ship, point, txt, cls, key) => {
+    let p = pops.find(q => q.key === key && q.age < 0.3);
+    if (!p) { const el = popPool.pop() || (() => { const d = document.createElement('div'); popBox.appendChild(d); return d; })(); el.style.display = ''; p = { el, key, age: 0, amt: 0, ship, off: new V3(), jx: rand(-14, 14) }; pops.push(p); }
+    p.off.copy(point).sub(ship.pos); p.age = 0; p.ship = ship; p.txt = txt; p.cls = cls; p.el.className = cls; return p;
+  };
+  Bus.on('ship:hit', (ship, amt, point, hull, sub) => {
+    if (!point) return;
+    if (sub) { const p = popAt(ship, sub.pos, '', 'sub', sub); p.el.textContent = `${SUB_ROWS.find(r => r[0] === sub.kind)[2]} ${sub.alive && sub.hp > 0 ? Math.max(1, Math.round(sub.hp / sub.maxHp * 100)) + '%' : 'DESTRUÍDO'}`; }
+    else { const p = popAt(ship, point, '', hull ? (ship.hull < ship.maxHull * 0.35 ? 'crit' : '') : 'sh', ship); p.amt += amt; p.el.textContent = `-${Math.round(p.amt)}`; }
+    const tb = HUD.el.tbox; if (tb && G.space && G.space.player && G.space.player.target === ship) { tb.classList.add('fxhit'); clearTimeout(tb._fx); tb._fx = setTimeout(() => tb.classList.remove('fxhit'), 80); }
+    if (hull && point.distanceToSquared(camera.position) < 1500 * 1500) { // pedaços do casco
+      for (let i = 0; i < 3; i++) { randDir(_v2).multiplyScalar(rand(18, 45)); FX.smoke.emit(point.x, point.y, point.z, ship.vel.x + _v2.x, ship.vel.y + _v2.y, ship.vel.z + _v2.z, COL.smoke, rand(0.5, 1.1) * (ship.capital ? 3 : 1), rand(0.6, 1.1), 0, 0.3, 0, 0.95); }
+      randDir(_v2).multiplyScalar(30); FX.add.emit(point.x, point.y, point.z, ship.vel.x + _v2.x, ship.vel.y + _v2.y, ship.vel.z + _v2.z, COL.fire[1], 1.6, 0.5, 0, 0.8);
+    }
+  });
+  let streak = 0, streakT = -99;
+  const bounty = s => (s.faction === 'pirata' || s.faction === 'cacador') && !s.capital ? Math.round((50 + 35 * ((G.space && G.space.sys && G.space.sys.danger) || 1)) * (s.isLeader ? 2 : 1) * (s.type === 'vespa' ? 0.8 : s.def.grande ? 1.6 : 1)) : 0;
+  Bus.on('ship:destroyed', (s, src) => {
+    if (!src || !src.isPlayer || s.isPlayer) return;
+    if (G.time - streakT < 7) streak++; else streak = 1; streakT = G.time;
+    const b = Math.round(bounty(s) * (1 + 0.5 * (streak - 1)));
+    if (b) G.collect('creditos', b, true);
+    banner(s.capital ? 'CAPITAL DESTRUÍDA' : s.isLeader ? 'LÍDER ABATIDO' : streak >= 3 ? 'ABATE TRIPLO' : streak === 2 ? 'ABATE DUPLO' : 'ABATIDO', b ? `${s.def.nome} · +₡ ${fmt(b)} de recompensa` : s.def.nome);
+    if (Sfx.coin && b) Sfx.coin();
+    if (s.isLeader && G.space) for (const o of G.space.ships) if (o.ai && o.ai.leader === s && o.alive && !o.disabled && Math.random() < 0.5) { o.ai.state = 'flee'; o.ai.fled = true; G.msgNear(o, `${o.name} perdeu o líder e está fugindo!`); }
+  });
+  Bus.on('ship:disabled', (s, src) => { if (src && src.isPlayer) banner('DESATIVADA', `${s.def.nome} · encoste e aborde [F]`, 'ok'); });
+  // dicas únicas de roubo, na primeira vez que o jogador mira cada porte
+  const tipsFor = t => {
+    if (!t || !t.alive || t.isPlayer || !hostile(t.faction, 'jogador')) return;
+    const k = Touch.enabled ? 'ALVO' : 'T';
+    if (Touch.enabled) {
+      if (t.capital) tipShow('roubo_cap', 'ROUBAR UMA CAPITAL', `Derrube <span style="color:${WP_COL.escudo}">geradores</span>, <span style="color:${WP_COL.motor}">motores</span> e <span style="color:${WP_COL.torreta}">torretas</span> (ALVO pula para o próximo) e aborde na <span style="color:${WP_COL.eclusa}">ECLUSA</span>.`);
+      else if (t.grande) tipShow('roubo_grande', 'ROUBAR NAVE GRANDE', `ALVO já mira o <span style="color:${WP_COL.motor}">bloco de motores</span>. Destrua: ela para. Encoste e toque ABORDAR.`);
+      else if (t.canDisable) tipShow('roubo_caca', 'ROUBAR UM CAÇA', 'Só laser até o casco passar da marca de 25% (mísseis destroem). DESATIVADA? Encoste e toque ABORDAR. Segure ALVO para seguir o alvo.');
+      return;
+    }
+    if (t.capital) tipShow('roubo_cap', 'COMO ROUBAR UMA CAPITAL', `1. <span style="color:${WP_COL.escudo}">Geradores (azul)</span>: sem eles o escudo cai.<br>2. <span style="color:${WP_COL.motor}">Motores (laranja)</span>: ela para.<br>3. <span style="color:${WP_COL.torreta}">Torretas (vermelho)</span>: ela para de atirar.<br>4. <span style="color:${WP_COL.eclusa}">ECLUSA (verde)</span>: encoste, ${Touch.enabled ? 'ABORDAR' : '[F]'} e aguente 15 s.<br>${k} pula sozinho para o próximo ponto necessário.`);
+    else if (t.grande) tipShow('roubo_grande', 'COMO ROUBAR UMA NAVE GRANDE', `1. ${k} já mira o <span style="color:${WP_COL.motor}">BLOCO DE MOTORES</span> (anel laranja).<br>2. Derrube o escudo e depois os motores: ela fica DESATIVADA.<br>3. Encoste e ${Touch.enabled ? 'toque ABORDAR' : 'aperte [F]'}.`);
+    else if (t.canDisable) tipShow('roubo_caca', 'COMO ROUBAR UM CAÇA', `1. Atire com o <b style="display:inline;letter-spacing:0;color:#fff">laser</b> até o casco passar da marca branca (25%). Mísseis destroem.<br>2. Apareceu DESATIVADA? Encoste e ${Touch.enabled ? 'toque ABORDAR' : 'aperte [F]'}.<br>Segure ${k} para SEGUIR o alvo: o manche ajuda a manter a mira.`);
+  };
+  let lastT = null, sixT = 0, sixD = 0;
+  SpaceMode.prototype.combatHUD = function (s, dt) {
+    const t = s.target && s.target.alive ? s.target : null, ts = s.targetSub && s.targetSub.alive ? s.targetSub : null;
+    if (t !== lastT) { lastT = t; tipsFor(t); }
+    // pontos fracos do alvo: brilho pulsante no casco (partículas, 0 draw call extra) + anel de vida na tela
+    let n = 0;
+    const show = (pos, kind, frac, lbl, sel, r, vel, mini) => {
+      if (pos.distanceToSquared(camera.position) < 3500 * 3500) { glowC.set(WP_COL[kind]); const pu = 1 + 0.3 * Math.sin(G.time * 7 + n); FX.add.emit(pos.x, pos.y, pos.z, vel.x, vel.y, vel.z, glowC, r * (sel ? 2.4 : 1.7) * pu, Math.max(0.06, dt * 1.6), 0, 0); }
+      if (!proj(pos, scr)) return;
+      let e = wk[n]; if (!e) { e = document.createElement('div'); e.className = 'wp'; e.innerHTML = '<b></b><i></i><span></span>'; wkBox.appendChild(e); e._s = e.lastChild; wk.push(e); }
+      n++; if (e.style.display === 'none') e.style.display = '';
+      e.style.transform = `translate(${scr.x | 0}px,${scr.y | 0}px)`;
+      const k = kind + (sel ? 1 : mini ? 2 : 0); if (e._k !== k) { e._k = k; e.style.setProperty('--c', WP_COL[kind]); e.classList.toggle('sel', !!sel); e.classList.toggle('mini', !!mini); }
+      const p = Math.round(frac * 100) + '%'; if (e._p !== p) { e._p = p; e.style.setProperty('--p', p); }
+      if (e._l !== lbl) { e._l = lbl; e._s.textContent = lbl; }
+    };
+    if (t && t.subs && !t.disabled && t.pos.distanceTo(s.pos) < 4000) {
+      if (t.boardable) show(t.airlockPos, 'eclusa', 1, `ECLUSA ${fmtDist(t.airlockPos.distanceTo(s.pos))}`, true, 6, t.vel);
+      else {
+        const need = this.stealSubs ? this.stealSubs(t) : [], stepK = need.length ? need[0].kind : '';
+        for (const x of t.subs) if (x.alive) { const sh = SUB_ROWS.find(r => r[0] === x.kind)[2], lbl = x === ts || (!Touch.enabled && x.kind === stepK) ? `${sh} ${Math.round(x.hp / x.maxHp * 100)}%` : ''; show(x.pos, x.kind, x.hp / x.maxHp, lbl, x === ts, x.r, t.vel, x !== ts && x.kind !== stepK); }
+      }
+    }
+    for (let i = n; i < wk.length; i++) if (wk[i].style.display !== 'none') wk[i].style.display = 'none';
+    // números de dano subindo
+    for (let i = pops.length - 1; i >= 0; i--) {
+      const p = pops[i]; p.age += dt;
+      if (p.age > 0.85 || !proj(_v2.copy(p.ship.pos).add(p.off), scr)) { if (p.age > 0.85 || !p.ship.alive) { p.el.style.display = 'none'; popPool.push(p.el); pops.splice(i, 1); } else p.el.style.opacity = '0'; continue; }
+      p.el.style.opacity = Math.min(1, (0.85 - p.age) * 4).toFixed(2); p.el.style.transform = `translate(${(scr.x + p.jx) | 0}px,${(scr.y - 18 - p.age * 40) | 0}px) scale(${p.age < 0.1 ? 1.35 : 1})`;
+    }
+    // inimigo colado nas costas: aviso com seta e dica de manobra
+    let bd = 1e9, bo = null; s.fwd(_v3);
+    for (const o of this.ships) { if (o === s || !o.alive || o.disabled || o.target !== s || o.capital) continue; _v4.subVectors(o.pos, s.pos); const d = _v4.length(); if (d < 750 && _v4.dot(_v3) < -0.55 * d && d < bd) { bd = d; bo = o; } }
+    sixT = bo ? sixT + dt : Math.max(0, sixT - dt * 3); if (bo) sixD = bd;
+    const sv = sixT > 1.1, txt = sv ? `▼ NA SUA COLA · ${fmtDist(sixD)}<small>${Touch.enabled ? 'curva fechada segurando IMPULSO (deriva) ou ESQUIVA' : 'curva fechada segurando Shift (deriva) ou esquiva [ESPAÇO]'}</small>` : '';
+    if (six._t !== txt) { six._t = txt; six.innerHTML = txt; six.style.display = sv ? 'block' : 'none'; if (sv && Sfx.gate('fxSix', 6000)) Sfx.contact && Sfx.contact(); }
+    if (this.losBlocked && ts) { if (Sfx.gate('fxLos', 7000)) G.msg(`${ts.nome} está do outro lado do casco: contorne a nave${Touch.enabled ? ' (ou segure ALVO: o piloto contorna sozinho)' : ' (ou segure T: o piloto contorna sozinho)'}.`, 'warn'); }
+    if (this.follow && Sfx.gate('fxFollow', 1e9)) G.msg('SEGUINDO ALVO: enquanto segura, o manche ajuda a manter a mira no lead.', 'info');
+  };
+  Bus.on('space:load', () => { lastT = null; sixT = 0; for (const p of pops) { p.el.style.display = 'none'; popPool.push(p.el); } pops.length = 0; });
+}
 
 // ---------- naves abandonadas ----------
 SpaceMode.prototype.spawnDerelict = function (type, pos, opts = {}) {
