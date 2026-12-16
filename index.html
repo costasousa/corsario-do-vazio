@@ -178,7 +178,7 @@ body.touch #mapInfo{width:260px;font-size:12px;padding:6px 8px}
  body.touch #tB2{right:110px;bottom:10px;width:56px;height:56px}
  body.touch #tB3{right:20px;bottom:112px;width:56px;height:56px}
  body.touch #tB4{right:96px;bottom:84px;width:50px;height:50px}
- body.touch #mapTop{right:8px;top:auto;bottom:8px}
+ body.touch #mapTop{right:auto;top:8px;bottom:auto}
  body.touch #radar{width:92px;height:92px}
  body.touch #tinfo{top:104px;width:150px}
  body.touch #tTop .tb{padding:0 6px;font-size:9px;height:30px}
@@ -246,6 +246,24 @@ body.touch #tiD{display:none}
  body.touch #tRoll{right:84px;bottom:146px}
 }
 
+#alertStack{position:absolute;left:50%;top:21%;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none;z-index:2}
+#alertStack>*{position:static!important;transform:none!important;margin:0!important}
+body.touch #alertStack{top:calc(50% + 34px)}
+#mapHint{pointer-events:none}
+body.touch #mapHint{display:none}
+body.touch #mapTop{left:10px;right:auto;top:8px;display:flex;gap:8px;align-items:center}
+body.touch #mapTop .btn{min-height:44px;min-width:44px;display:inline-flex;align-items:center;justify-content:center;padding:0 14px;margin:0;font-size:13px}
+body.touch #mapTop .gname{max-width:min(300px,42vw);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;line-height:44px}
+body.touch #mapInfo .btn{min-height:44px;display:inline-flex;align-items:center}
+/* ---- QA: alvos de toque >= 44px, fps oculto, título no retrato, número do acelerador ---- */
+#fps{display:none}
+body.touch #tTop .tb{height:40px;min-width:44px;padding:0 10px;font-size:10px}
+body.touch #msgs{top:52px}
+body.touch #tRoll .tb{width:50px;height:44px}
+body.touch .screen .btn{min-height:42px;display:inline-flex;align-items:center;justify-content:center}
+body.touch .screen .btn.sm{min-height:36px}
+#tThrLbl{left:-14px;right:-14px;white-space:nowrap}
+@media (orientation:portrait){ h1.title{font-size:min(32px,8.5vw);letter-spacing:min(5px,1vw)} .card{max-width:calc(100vw - 24px)!important} }
 /* ---- safe areas (só têm efeito no app instalado, com viewport-fit=cover) ---- */
 :root{--sl:env(safe-area-inset-left,0px);--sr:env(safe-area-inset-right,0px);--st:env(safe-area-inset-top,0px);--sb:env(safe-area-inset-bottom,0px)}
 #hud,#touch{left:var(--sl);right:var(--sr);top:var(--st);bottom:var(--sb)}
@@ -289,6 +307,7 @@ body.touch #tiD{display:none}
   <div id="statusR" class="panel"><div>CRÉDITOS <b id="tCred" style="color:var(--amber)"></b></div><div>CARGA <b id="tCargo"></b></div><div id="tAmmo"></div><div id="tShip" style="opacity:.65;font-size:11px"></div></div>
   <div id="prompt" class="hidden"></div>
   <div id="cmsg"></div><div id="warnmsg"></div><div id="threat"></div>
+  <div id="alertStack"></div>
   <div id="fps"></div>
 </div>
 <div id="atmo"></div><div id="heat"></div><div id="dmg"><i></i><i></i><i></i><i></i></div>
@@ -1819,7 +1838,17 @@ const Universe = {
     let station = null;
     if (sys.station) {
       const host = r.p(planets), dir = host.pos.clone().normalize().applyAxisAngle(AX_Y, r.r(-0.6, 0.6));
-      station = { nome: 'Porto Livre ' + makeName(r, 2), pos: host.pos.clone().addScaledVector(dir, -(host.radius * 2 + 500)), host: host.idx };
+      const nome = 'Porto Livre ' + makeName(r, 2);
+      // a estação fica do lado de FORA do planeta-hospedeiro (longe da estrela) e longe de qualquer outro planeta
+      let pos = null;
+      for (let k = 0; k < 48 && !pos; k++) {
+        const d = dir.clone().applyAxisAngle(AX_Y, (k % 2 ? 1 : -1) * Math.ceil((k % 16) / 2) * 0.35);
+        if (d.dot(host.pos) < 0) continue;
+        const c = host.pos.clone().addScaledVector(d, host.radius * (2 + (k >> 4)) + 500 + (k >> 4) * 300);
+        if (planets.every(q => q === host || c.distanceTo(q.pos) > q.radius * 3 + 600) && c.length() > 2600) pos = c;
+      }
+      if (!pos) pos = host.pos.clone().addScaledVector(host.pos.clone().setY(0).normalize(), host.radius * 2 + 500);
+      station = { nome, pos, host: host.idx };
     }
     const belt = sys.belt ? { r: r.r(2400, orbit - 600), w: r.r(250, 450) } : null;
     const wrecks = [];
@@ -5536,11 +5565,77 @@ const OUT_MATS = {
   crateOpen: new THREE.MeshStandardMaterial({ color: 0x3a3a3a, map: PANEL, metalness: .3, roughness: .8 }),
   stripe: new THREE.MeshBasicMaterial({ color: 0xffb454 }),
 };
+// ---------- terreno: detalhe procedural no fragmento (sem textura, sem repetição) ----------
+function makeTerrainMat() {
+  const m = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
+  const U = { uSea: { value: -1e4 }, uShore: { value: new THREE.Color(0xd8c89a) }, uDetail: { value: 1 }, uSeed: { value: 0 } };
+  m.userData.U = U;
+  m.onBeforeCompile = sh => {
+    Object.assign(sh.uniforms, U);
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vWP;')
+      .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvWP = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
+varying vec3 vWP; uniform float uSea; uniform vec3 uShore; uniform float uDetail; uniform float uSeed;
+float tH(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float tN(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(tH(i), tH(i + vec2(1, 0)), f.x), mix(tH(i + vec2(0, 1)), tH(i + vec2(1, 1)), f.x), f.y); }
+float tF(vec2 p){ float a = 0.5, s = 0.0; for (int i = 0; i < 3; i++) { s += a * tN(p); p = p * 2.03 + 17.1; a *= 0.5; } return s; }`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+vec2 tp = vWP.xz + uSeed;
+float macro = tF(tp * 0.018), mid = tF(tp * 0.11), fine = tN(tp * 0.9);
+float tShade = (0.80 + 0.30 * macro) * (0.90 + 0.15 * mid) * (0.95 + 0.07 * fine);
+tShade = mix(1.0, tShade, uDetail);
+diffuseColor.rgb *= tShade;
+diffuseColor.rgb *= mix(vec3(1.0), vec3(1.05, 0.98, 0.92), smoothstep(0.45, 0.75, macro) * 0.6 * uDetail);
+float shoreK = 1.0 - smoothstep(uSea + 0.5 + mid * 0.9, uSea + 1.6 + mid * 1.2, vWP.y);
+diffuseColor.rgb = mix(diffuseColor.rgb, uShore * (0.9 + 0.2 * fine), shoreK);
+float wetK = 1.0 - smoothstep(uSea - 0.2, uSea + 0.6, vWP.y);
+diffuseColor.rgb *= 1.0 - 0.35 * wetK;`)
+      .replace('#include <normal_fragment_begin>', `#include <normal_fragment_begin>
+{ float hb = (tF(tp * 0.35) * 0.6 + tN(tp * 1.7) * 0.4) * 0.55 * uDetail;
+  vec3 sX = dFdx(-vViewPosition), sY = dFdy(-vViewPosition);
+  vec3 R1 = cross(sY, normal), R2 = cross(normal, sX); float det = dot(sX, R1);
+  vec2 dH = vec2(dFdx(hb), dFdy(hb));
+  vec3 gr = sign(det) * (dH.x * R1 + dH.y * R2);
+  normal = normalize(abs(det) * normal - gr); }`);
+  };
+  m.customProgramCacheKey = () => 'terreno-v2';
+  return m;
+}
+// luas/planetas no céu da superfície: crateras (rochosa) ou faixas e tempestades (gasosa)
+function skyMoonTex(seed, hue, gas) {
+  const W = 256, H = 128, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const g = cv.getContext('2d'), rnd = mulberry32((seed ^ 0x51ab) >>> 0), pn = new Perlin(seed ^ 0x1234), img = g.createImageData(W, H), c = new THREE.Color();
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const u = x / W * TAU, v = y / H * Math.PI, px = Math.cos(u) * Math.sin(v), pz = Math.sin(u) * Math.sin(v), py = Math.cos(v);
+    let l;
+    if (gas) { const band = Math.sin(py * 14 + pn.n3(px * 2, py * 6, pz * 2) * 3.5); l = 0.5 + band * 0.18 + pn.n3(px * 6, py * 18, pz * 6) * 0.12; c.setHSL((hue + band * 0.04 + 1) % 1, 0.45, l); }
+    else { const n = pn.n3(px * 3, py * 3, pz * 3) * 0.5 + pn.n3(px * 9, py * 9, pz * 9) * 0.25; l = 0.52 + n * 0.35; c.setHSL(hue, 0.12, l); }
+    const i = (y * W + x) * 4; img.data[i] = c.r * 255; img.data[i + 1] = c.g * 255; img.data[i + 2] = c.b * 255; img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  if (!gas) for (let k = 0; k < 70; k++) { // crateras
+    const x = rnd() * W, y = H * (0.15 + rnd() * 0.7), r = 1.5 + rnd() ** 3 * 14;
+    const gr = g.createRadialGradient(x - r * 0.25, y - r * 0.25, r * 0.1, x, y, r);
+    gr.addColorStop(0, 'rgba(0,0,0,0.28)'); gr.addColorStop(0.75, 'rgba(0,0,0,0.12)'); gr.addColorStop(0.92, 'rgba(255,255,255,0.22)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = gr; g.beginPath(); g.ellipse(x, y, r * 1.6, r, 0, 0, TAU); g.fill();
+  } else { // grande tempestade
+    const x = rnd() * W, y = H * (0.3 + rnd() * 0.4), r = 6 + rnd() * 8; c.setHSL((hue + 0.05) % 1, 0.6, 0.62);
+    g.fillStyle = `#${c.getHexString()}`; g.globalAlpha = 0.85; g.beginPath(); g.ellipse(x, y, r * 2, r, 0, 0, TAU); g.fill(); g.globalAlpha = 1;
+  }
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.wrapS = THREE.RepeatWrapping; t.anisotropy = 4; return t;
+}
+function skyRingTex(seed, hue) {
+  const W = 256, cv = document.createElement('canvas'); cv.width = W; cv.height = 4;
+  const g = cv.getContext('2d'), rnd = mulberry32((seed ^ 0x7a11) >>> 0), c = new THREE.Color();
+  for (let x = 0; x < W; x++) { const a = (0.25 + 0.6 * rnd()) * Math.sin(x / W * Math.PI) * (x % 37 < 3 ? 0.15 : 1); c.setHSL(hue, 0.25, 0.55 + rnd() * 0.25); g.fillStyle = `rgba(${c.r * 255 | 0},${c.g * 255 | 0},${c.b * 255 | 0},${a.toFixed(3)})`; g.fillRect(x, 0, 1, 4); }
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
 class SurfaceMode {
   constructor() {
     this.scene = new THREE.Scene(); this.proj = new Projectiles(); this.isSurface = true;
     this.chunks = new Map(); this.queue = []; this.CH = 144; this.RES = 28;
-    this.terrainMat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
+    this.terrainMat = makeTerrainMat();
     this.camQ = new Q4(); this.camPos = new V3(); this.vc = { x: 0, y: 0 }; this.cruise = false; this.jump = null;
     this.foot = { pos: new V3(), vel: new V3(), yaw: 0, pitch: 0, onGround: false, hp: 100, maxHp: 100, jet: 100, alive: true, faction: 'jogador', radius: 0.8, c: new V3(), isPlayer: true, lastHit: -99, bob: 0, fireT: 0, fire2T: 0, recoil: 0 };
     this.foot.damage = (a, s, p) => this.footDamage(a, s, p);
@@ -5561,6 +5656,7 @@ class SurfaceMode {
     this.planet = p; this.sys = sys; this.B = B; this.C = planetColors(p); this.noise = new Perlin(p.seed); this.n2 = new Perlin(p.seed ^ 0xbeef);
     this.gi = gi; this.si = si; this.pi = pi; this.danger = sys.danger; this.sea = B.sea; this.hasWater = B.sea > -900; this.grav = p.grav;
     this.base = this.hasWater ? this.sea : -B.amp * 0.8;
+    { const U = this.terrainMat.userData.U; U.uSea.value = this.hasWater && !B.ice && !B.lava ? this.sea : -1e4; U.uShore.value.copy(this.C.shore); U.uDetail.value = B.ice ? 0.55 : B.lava ? 1.15 : 1.0; U.uSeed.value = (p.seed % 997) * 0.731; }
     this.view = QUALITY === 'alta' ? 3 : 2; this.maxCreatures = QUALITY === 'alta' ? 16 : 11;
     sc.add(this.proj.group); FX.attach(sc); sc.add(camera);
     const r = new RNG(p.seed ^ 0x77);
@@ -5572,8 +5668,16 @@ class SurfaceMode {
     this.skyDome.renderOrder = -10; this.skyDome.frustumCulled = false; sc.add(this.skyDome);
     // lua/planeta no céu
     if (r.c(0.7)) {
-      const moon = new THREE.Mesh(new THREE.SphereGeometry(r.r(60, 160), 24, 16), new THREE.MeshLambertMaterial({ color: new THREE.Color().setHSL(r.n(), 0.3, 0.6), fog: false }));
+      const rad = r.r(60, 160), hue = r.n(), gas = r.c(0.5), ringed = gas && r.c(0.55);
+      const moon = new THREE.Mesh(new THREE.SphereGeometry(rad, 40, 24), new THREE.MeshLambertMaterial({ map: skyMoonTex(p.seed, hue, gas), fog: false }));
+      moon.rotation.set(r.r(-0.5, 0.5), r.r(0, TAU), r.r(-0.4, 0.4));
       const ma = a + r.r(1, 2.5); moon.position.set(Math.cos(ma) * 1200, r.r(350, 700), Math.sin(ma) * 1200); this.skyDome.add(moon);
+      if (ringed) {
+        const rg = new THREE.RingGeometry(rad * 1.35, rad * 2.3, 96, 1), uv = rg.attributes.uv, pos = rg.attributes.position;
+        for (let i = 0; i < pos.count; i++) { const d = Math.hypot(pos.getX(i), pos.getY(i)); uv.setXY(i, (d - rad * 1.35) / (rad * 0.95), 0.5); }
+        const ring = new THREE.Mesh(rg, new THREE.MeshBasicMaterial({ map: skyRingTex(p.seed, hue), transparent: true, side: THREE.DoubleSide, depthWrite: false, fog: false }));
+        ring.rotation.x = -Math.PI / 2 + r.r(-0.5, 0.5); ring.rotation.y = r.r(-0.3, 0.3); moon.add(ring);
+      }
     }
     const hemi = new THREE.HemisphereLight(this.C.sky.clone().lerp(new THREE.Color(0xffffff), 0.4), this.C.low.clone().lerp(new THREE.Color(0x808080), 0.4), 2.0); sc.add(hemi);
     const sun = new THREE.DirectionalLight(starC, 2.2); sun.position.copy(this.sunDir).multiplyScalar(100); sc.add(sun);
@@ -5637,7 +5741,7 @@ class SurfaceMode {
   groundAt(x, z) { const h = this.heightAt(x, z); return this.B.ice ? Math.max(h, this.sea) : h; }
   colorAt(x, z, h, slope, out) {
     const C = this.C, B = this.B, A = B.amp;
-    if (this.hasWater && h < this.sea + 1.2) out.copy(C.shore);
+    if (this.hasWater && !this.B.ice && !this.B.lava && h < this.sea + 1.2 && this.shoreInVC) out.copy(C.shore);
     else {
       const t = clamp((h - this.base) / (A * 1.5), 0, 1);
       if (t < 0.45) out.copy(C.low).lerp(C.mid, t / 0.45); else out.copy(C.mid).lerp(C.high, (t - 0.45) / 0.55);
@@ -5653,14 +5757,14 @@ class SurfaceMode {
     let lx = 0, lz = 0;
     if (wet) for (let i = 0; i < 500; i++) { const a = i * 2.4, d = i * 10, x = Math.cos(a) * d, z = Math.sin(a) * d; if (this.rawH(x, z) > sea + 4) { lx = x; lz = z; break; } }
     this.landing = new V3(lx, 0, lz);
-    this.flats = [{ x: lx, z: lz, r: 18, h: wet ? Math.max(this.rawH(lx, lz), sea + 2) : this.rawH(lx, lz) }];
+    this.flats = [{ x: lx, z: lz, r: 18, h: wet ? Math.max(this.rawH(lx, lz), sea + 2) : (B.ice ? Math.max(this.rawH(lx, lz), sea + 0.6) : this.rawH(lx, lz)) }];
     this.pois = [];
     const place = (dmin, dmax, rad, type) => {
       for (let t = 0; t < 14; t++) {
         const a = r.r(0, TAU), d = r.r(dmin, dmax), x = lx + Math.cos(a) * d, z = lz + Math.sin(a) * d, h = this.rawH(x, z);
         if (this.pois.some(p => Math.hypot(p.x - x, p.z - z) < p.r + rad + 50)) continue;
         if (wet && h < sea + 2 && t < 13) continue;
-        const fh = wet ? Math.max(h, sea + 2.5) : (B.lava ? Math.max(h, sea + 2) : h);
+        const fh = wet ? Math.max(h, sea + 2.5) : (B.lava ? Math.max(h, sea + 2) : (B.ice ? Math.max(h, sea + 0.6) : h));
         const poi = { type, x, z, r: rad, h: fh, id: type.slice(0, 3) + this.pois.length, spawned: false, alert: false };
         this.pois.push(poi); if (type !== 'deposito') this.flats.push({ x, z, r: rad, h: fh });
         return poi;
@@ -6244,13 +6348,17 @@ const MapUI = {
   known(gi) { return gi === G.d.g || Object.keys(G.d.visited).some(k => k.startsWith(gi + '-')); },
   render() {
     const dpr = Math.min(devicePixelRatio || 1, 2); this.cv.width = innerWidth * dpr; this.cv.height = innerHeight * dpr; this.g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    this.layout(); this.draw(); this.info(); this.top();
+    this.top(); this.layout(); this.draw(); this.info();
   },
   layout() {
-    const gal = Universe.galaxy(this.view), W = innerWidth - (Touch.enabled ? 290 : 370), H = innerHeight - 90, ox = 30, oy = 60;
+    const gal = Universe.galaxy(this.view), portrait = innerHeight > innerWidth;
+    let W, H, ox = 30, oy = 60;
+    if (Touch.enabled && portrait) { W = innerWidth - 130; H = innerHeight * 0.5 - 90; oy = 80; }
+    else if (Touch.enabled) { W = innerWidth - 290 - 130; H = innerHeight - 70 - 46; ox = 24; oy = 72; }
+    else { W = innerWidth - 370 - 60; H = innerHeight - 140; oy = Math.max(60, ($('mapTop').getBoundingClientRect().bottom || 50) + 46); }
     this.scale = Math.min(W, H * 1.3) / 100;
     this.pts = gal.systems.map(s => ({ x: ox + s.x * W / 100, y: oy + s.y * H / 100 }));
-    this.kx = W / 100;
+    this.kx = W / 100; this.ky = H / 100;
   },
   draw() {
     const g = this.g, gal = Universe.galaxy(this.view), W = innerWidth, H = innerHeight, t = performance.now() / 1000;
@@ -6268,7 +6376,7 @@ const MapUI = {
     }
     if (here) {
       const p = this.pts[G.d.s];
-      g.strokeStyle = 'rgba(111,227,255,.45)'; g.setLineDash([4, 6]); g.beginPath(); g.ellipse(p.x, p.y, jr * this.kx, jr * (innerHeight - 90) / 100, 0, 0, TAU); g.stroke(); g.setLineDash([]);
+      g.strokeStyle = 'rgba(111,227,255,.45)'; g.setLineDash([4, 6]); g.beginPath(); g.ellipse(p.x, p.y, jr * this.kx, jr * this.ky, 0, 0, TAU); g.stroke(); g.setLineDash([]);
       g.fillStyle = 'rgba(111,227,255,.04)'; g.fill();
       for (let i = 0; i < gal.systems.length; i++) { if (i === G.d.s) continue; if (Universe.dist(cur, gal.systems[i]) <= jr) { g.strokeStyle = 'rgba(111,227,255,.3)'; g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(this.pts[i].x, this.pts[i].y); g.stroke(); } }
     }
@@ -6288,11 +6396,16 @@ const MapUI = {
       }
     });
     for (const f of this.decorators) { try { f(g, this.view, this.pts); } catch (e) { console.error(e); } }
-    g.fillStyle = '#ffb454'; g.font = 'bold 18px "Trebuchet MS",sans-serif'; g.fillText(known ? gal.nome.toUpperCase() : 'GALÁXIA DESCONHECIDA', 30, 78);
+    if (!Touch.enabled) { g.fillStyle = '#ffb454'; g.font = 'bold 18px "Trebuchet MS",sans-serif'; g.fillText(known ? gal.nome.toUpperCase() : 'GALÁXIA DESCONHECIDA', 30, ($('mapTop').getBoundingClientRect().bottom || 50) + 28); }
   },
   top() {
     let h = '';
     for (let i = 0; i < Universe.GAL; i++) { const k = this.known(i); h += `<span class="btn sm ${i === this.view ? 'on' : ''}" data-g="${i}">${k ? Universe.galaxy(i).nome : 'Galáxia ' + ROMAN[i] + ' ?'}</span>`; }
+    if (Touch.enabled) {
+      const gname = this.known(this.view) ? Universe.galaxy(this.view).nome : 'Galáxia ' + ROMAN[this.view] + ' ?';
+      $('mapTop').innerHTML = `<span class="btn sm" data-g="prev">◀</span><span class="btn sm on gname" data-g="${this.view}">${gname}</span><span class="btn sm" data-g="next">▶</span><span class="btn sm" data-g="close">FECHAR</span>`;
+      return;
+    }
     $('mapTop').innerHTML = h + '<span class="btn sm" data-g="close" style="float:right">FECHAR [M]</span>';
   },
   info() {
@@ -6330,7 +6443,9 @@ const MapUI = {
   },
 };
 $('mapc').addEventListener('click', e => MapUI.click(e.clientX, e.clientY));
-$('mapTop').addEventListener('click', e => { const b = e.target.closest('[data-g]'); if (!b) return; if (b.dataset.g === 'close') { G.closeMap(); return; } MapUI.view = +b.dataset.g; MapUI.sel = 0; Sfx.ui(); MapUI.render(); });
+$('mapTop').addEventListener('click', e => { const b = e.target.closest('[data-g]'); if (!b) return; if (b.dataset.g === 'close') { G.closeMap(); return; }
+  if (b.dataset.g === 'prev' || b.dataset.g === 'next') { MapUI.view = (MapUI.view + (b.dataset.g === 'next' ? 1 : -1) + Universe.GAL) % Universe.GAL; MapUI.sel = 0; Sfx.ui(); MapUI.render(); return; }
+  MapUI.view = +b.dataset.g; MapUI.sel = 0; Sfx.ui(); MapUI.render(); });
 $('mapInfo').addEventListener('click', e => { const b = e.target.closest('[data-a]'); if (!b) return; G.d.route = { g: MapUI.view, s: MapUI.sel }; Sfx.ui(); G.msg(`Rota traçada para ${Universe.galaxy(MapUI.view).systems[MapUI.sel].nome}. Afaste-se de planetas e aperte J.`, 'info'); MapUI.draw(); MapUI.info(); });
 
 // =====================================================================
@@ -6343,14 +6458,38 @@ const G = {
   warnT: 0, warnText: '', missileWarn: null, transitioning: false, ignoreUnlock: false, saveT: 0, perf: { t: -4, n: 0, acc: 0, bad: 0, good: 0 }, msgs: [],
   defaultSave(seed) {
     return {
-      v: 1, seed, credits: 2500, notoriety: 1, notT: 0, g: 0, s: 0, where: 'space', pi: 0, lastStation: { g: 0, s: 0 }, route: null,
-      hangar: [{ type: 'corsario', upg: {}, hull: 0.8, missiles: 6, name: 'Corsário "Maré Vermelha"' }], active: 0,
+      v: 1, seed, credits: 2500, notoriety: 0, notT: 0, g: 0, s: 0, where: 'space', pi: 0, lastStation: { g: 0, s: 0 }, route: null,
+      hangar: [{ type: 'corsario', upg: {}, hull: 1, missiles: 6, name: 'Corsário "Maré Vermelha"' }], active: 0,
       cargo: {}, visited: { '0-0': 1 }, planetsVisited: {}, looted: {}, warpCore: false, suit: 0,
       stats: { kills: 0, planets: 0, loot: 0, deaths: 0, jumps: 0, earned: 0 }, playTime: 0,
     };
   },
-  save() { if (!this.d) return; try { localStorage.setItem(SAVE_KEY, JSON.stringify(this.d)); } catch (e) { } },
-  loadSave() { try { const s = localStorage.getItem(SAVE_KEY); const d = s ? JSON.parse(s) : null; return d && d.v === 1 && d.hangar && d.hangar.length ? d : null; } catch (e) { return null; } },
+  save() {
+    if (!this.d) return;
+    const m = this.mode; // lembrar se o capitão estava a pé (e onde a nave ficou estacionada)
+    if (m && m.isSurface && m.onFoot && m.ship) this.d.footSave = { sx: +m.ship.pos.x.toFixed(1), sz: +m.ship.pos.z.toFixed(1) };
+    else if (m && (m.isSurface || this.state === 'space')) delete this.d.footSave;
+    try { localStorage.setItem(SAVE_KEY, JSON.stringify(this.d)); } catch (e) { }
+  },
+  loadSave() {
+    try {
+      const s = localStorage.getItem(SAVE_KEY); const d = s ? JSON.parse(s) : null;
+      if (!d || d.v !== 1 || !Array.isArray(d.hangar)) return null;
+      // saves corrompidos ou de versões antigas: conserta o que dá em vez de travar
+      d.hangar = d.hangar.filter(h => h && SHIP_TYPES[h.type]);
+      if (!d.hangar.length) d.hangar.push({ type: 'corsario', upg: {}, hull: 1, missiles: 6, name: 'Corsário "Maré Vermelha"' });
+      for (const h of d.hangar) { h.upg = h.upg || {}; h.hull = clamp(+h.hull || 1, 0.05, 1); h.missiles = Math.max(0, h.missiles | 0); }
+      d.active = clamp(d.active | 0, 0, d.hangar.length - 1);
+      if (!Number.isInteger(d.g) || d.g < 0 || d.g >= Universe.GAL) d.g = 0;
+      if (!Number.isInteger(d.s) || d.s < 0) d.s = 0;
+      if (!Number.isFinite(d.seed)) d.seed = (Math.random() * 2 ** 31) | 0;
+      { const def = this.defaultSave(d.seed); for (const k in def) if (d[k] === undefined || (d[k] === null && k !== 'route')) d[k] = def[k]; d.stats = Object.assign(def.stats, d.stats || {}); if (!d.lastStation || !Number.isInteger(d.lastStation.g)) d.lastStation = { g: 0, s: 0 }; }
+      d.credits = Number.isFinite(d.credits) ? d.credits : 0; d.cargo = d.cargo && typeof d.cargo === 'object' ? d.cargo : {};
+      d.visited = d.visited || {}; d.planetsVisited = d.planetsVisited || {}; d.stats = d.stats || {};
+      if (!['space', 'station', 'surface'].includes(d.where)) d.where = 'space';
+      return d;
+    } catch (e) { return null; }
+  },
   ship() { return this.d.hangar[this.d.active]; },
   assistPref: true,
   makePlayerShip() { const h = this.ship(), s = new Ship(h.type, 'jogador', { player: true, upg: h.upg, hullFrac: h.hull, missiles: h.missiles, name: h.name }); s.assist = this.assistPref; return s; },
@@ -6372,8 +6511,10 @@ const G = {
   },
   msg(text, cls = '') {
     const box = HUD.el.msgs; if (!box) return;
+    // não repete a mesma mensagem enquanto ela ainda está na tela
+    for (const c of box.children) if (c.textContent === text && c.style.opacity !== '0') return;
     const el = document.createElement('div'); el.className = 'msg ' + cls; el.textContent = text; box.appendChild(el);
-    while (box.children.length > 6) box.removeChild(box.firstChild);
+    while (box.children.length > (Touch.enabled ? 3 : 4)) box.removeChild(box.firstChild);
     const life = Touch.enabled ? 4500 : 6500;
     setTimeout(() => { el.style.opacity = '0'; }, life); setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, life + 900);
   },
@@ -6549,6 +6690,8 @@ const G = {
     HUD.init(); this.space = new SpaceMode(); this.surface = new SurfaceMode();
     const sv = this.loadSave(); this.hasSave = !!sv;
     this.d = sv || this.defaultSave((Math.random() * 4294967295) >>> 0); Universe.setSeed(this.d.seed);
+    { const d = this.d, n = Universe.galaxy(d.g).systems.length; if (d.s >= n) d.s = 0; if (d.lastStation && (d.lastStation.g >= Universe.GAL || d.lastStation.s >= Universe.galaxy(d.lastStation.g).systems.length)) d.lastStation = { g: 0, s: 0 };
+      if (d.route && (!(d.route.g >= 0 && d.route.g < Universe.GAL) || !(d.route.s >= 0 && d.route.s < Universe.galaxy(d.route.g).systems.length))) d.route = null; }
     if (!this.d.hangar[this.d.active]) this.d.active = 0;
     Bus.emit('save:ready', this.d);
     this.mode = this.space; this.setCam(false); this.invuln = 1e9; this.space.load(this.d.g, this.d.s, { type: 'title' });
@@ -6561,13 +6704,19 @@ const G = {
     this.enterSpace({ type: 'station' }); this.save(); requestLock(); this.invuln = 3;
     const sys = Universe.galaxy(0).systems[0];
     setTimeout(() => this.msg(`Capitão, a nave está inteira. Na maior parte. Estamos em ${sys.nome}, ao lado do Porto Livre.`, 'info'), 300);
-    setTimeout(() => this.msg('Mercantes (brancos no radar) carregam carga valiosa. Atacá-los aumenta sua notoriedade ★.', 'info'), Touch.enabled ? 5000 : 4000);
-    setTimeout(() => this.msg(Touch.enabled ? 'Dica: aponte para um planeta para ver o nome. Botões de pousar e atracar aparecem embaixo quando você chega perto.' : 'Dica: T seleciona alvos, M abre o mapa, L pousa perto de planetas, F atraca na estação.', 'info'), Touch.enabled ? 10000 : 8500);
+    setTimeout(() => { if (this.state === 'space') this.msg('Mercantes (brancos no radar) carregam carga valiosa. Atacá-los aumenta sua notoriedade ★.', 'info'); }, Touch.enabled ? 5000 : 4000);
+    setTimeout(() => this.state === 'space' && this.msg(Touch.enabled ? 'Dica: aponte para um planeta para ver o nome. Botões de pousar e atracar aparecem embaixo quando você chega perto.' : 'Dica: T seleciona alvos, M abre o mapa, L pousa perto de planetas, F atraca na estação.', 'info'), Touch.enabled ? 10000 : 8500);
   },
   continueGame() {
     Sfx.unlock(); Touch.fullscreen(); $('sTitle').classList.add('hidden'); Universe.setSeed(this.d.seed); this.invuln = 3; Bus.emit('save:ready', this.d);
     const w = this.d.where;
-    if (w === 'surface') this.enterSurface(this.d.pi || 0);
+    { const n = Universe.galaxy(this.d.g).systems.length; if (this.d.s >= n) this.d.s = 0; if (this.d.route && (this.d.route.g >= Universe.GAL || this.d.route.s >= Universe.galaxy(this.d.route.g).systems.length)) this.d.route = null; }
+    if (w === 'surface') {
+      const np = Universe.system(this.d.g, this.d.s).detail.planets.length; if (!(this.d.pi >= 0 && this.d.pi < np)) this.d.pi = 0;
+      this.enterSurface(this.d.pi || 0);
+      const fs = this.d.footSave, m = this.surface; // estava a pé: nave estacionada onde ficou, capitão ao lado
+      if (fs && m.ship && Number.isFinite(fs.sx) && Number.isFinite(fs.sz)) { try { const s = m.ship; s.pos.set(fs.sx, m.groundAt(fs.sx, fs.sz) + 12, fs.sz); s.vel.set(0, 0, 0); m.updateChunks && m.updateChunks(fs.sx, fs.sz, true); m.disembark(); } catch (e) { console.error(e); } }
+    }
     else if (w === 'station') { this.enterSpace({ type: 'station' }); this.dock(); return; }
     else this.enterSpace({ type: 'jump' });
     requestLock(); this.invuln = 3; this.msg('Bem-vindo de volta, capitão.', 'info');
