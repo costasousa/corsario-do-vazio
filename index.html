@@ -6259,7 +6259,7 @@ function surfGpuMerge(a, b) { for (const k of ['geo', 'tex', 'inst']) for (const
 // ---------- terreno: detalhe procedural no fragmento (sem textura, sem repetição) ----------
 function makeTerrainMat() {
   const m = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
-  const U = { uSea: { value: -1e4 }, uShore: { value: new THREE.Color(0xd8c89a) }, uDetail: { value: 1 }, uSeed: { value: 0 } };
+  const U = { uSea: { value: -1e4 }, uShore: { value: new THREE.Color(0xd8c89a) }, uDetail: { value: 1 }, uSeed: { value: 0 }, uDeep: { value: 1 } };
   m.userData.U = U;
   m.onBeforeCompile = sh => {
     Object.assign(sh.uniforms, U);
@@ -6267,7 +6267,7 @@ function makeTerrainMat() {
     sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vWP;')
       .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvWP = (modelMatrix * vec4(transformed, 1.0)).xyz;');
     sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
-varying vec3 vWP; uniform float uSea; uniform vec3 uShore; uniform float uDetail; uniform float uSeed;
+varying vec3 vWP; uniform float uSea; uniform vec3 uShore; uniform float uDetail; uniform float uSeed; uniform float uDeep;
 float tH(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
 float tN(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
   return mix(mix(tH(i), tH(i + vec2(1, 0)), f.x), mix(tH(i + vec2(0, 1)), tH(i + vec2(1, 1)), f.x), f.y); }
@@ -6282,7 +6282,8 @@ diffuseColor.rgb *= mix(vec3(1.0), vec3(1.05, 0.98, 0.92), smoothstep(0.45, 0.75
 float shoreK = 1.0 - smoothstep(uSea + 0.5 + mid * 0.9, uSea + 1.6 + mid * 1.2, vWP.y);
 diffuseColor.rgb = mix(diffuseColor.rgb, uShore * (0.9 + 0.2 * fine), shoreK);
 float wetK = 1.0 - smoothstep(uSea - 0.2, uSea + 0.6, vWP.y);
-diffuseColor.rgb *= 1.0 - 0.35 * wetK;`)
+diffuseColor.rgb *= 1.0 - 0.35 * wetK;
+diffuseColor.rgb *= 1.0 - uDeep * 0.72 * smoothstep(uSea - 1.5, uSea - 16.0, vWP.y);`)
       .replace('#include <normal_fragment_begin>', hq ? `#include <normal_fragment_begin>
 { float hb = (tF(tp * 0.35) * 0.6 + tN(tp * 1.7) * 0.4) * 0.55 * uDetail;
   vec3 sX = dFdx(-vViewPosition), sY = dFdy(-vViewPosition);
@@ -6291,7 +6292,7 @@ diffuseColor.rgb *= 1.0 - 0.35 * wetK;`)
   vec3 gr = sign(det) * (dH.x * R1 + dH.y * R2);
   normal = normalize(abs(det) * normal - gr); }` : '#include <normal_fragment_begin>');
   };
-  m.customProgramCacheKey = () => 'terreno-v2-' + (QUALITY === 'alta' ? 'hq' : 'lq');
+  m.customProgramCacheKey = () => 'terreno-v3-' + (QUALITY === 'alta' ? 'hq' : 'lq');
   return m;
 }
 // luas/planetas no céu da superfície: crateras (rochosa) ou faixas e tempestades (gasosa)
@@ -7961,23 +7962,34 @@ const ATM_NIGHT = {
 // ---------------------------------------------------------------------
 function atmFarMat(shared) {
   const m = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
-  // dentro do anel mais fino, este anel afunda (vira um "piso" escondido que tapa frestas) e só é descartado uma célula adiante
+  // dentro do anel mais fino, este anel afunda (vira um "piso" escondido que tapa frestas) e só é descartado uma célula adiante;
+  // sob os chunks, só os vértices de DENTRO afundam: os da borda ficam na altura certa e encostam no chunk (sem vala nem fresta de água)
   const u = Object.assign({ uHole: { value: new THREE.Vector4(1, 1, -1, -1) }, uCell: { value: 36 } }, shared);
   m.userData.u = u;
   m.onBeforeCompile = sh => {
     Object.assign(sh.uniforms, u);
-    sh.vertexShader = 'uniform float uCurv;uniform float uC0;uniform vec4 uHole;uniform float uCell;uniform vec4 uMaskR;uniform sampler2D uMask;varying vec2 vFW;\n' + sh.vertexShader.replace('#include <begin_vertex>',
-      '#include <begin_vertex>\nvec4 fw0=modelMatrix*vec4(transformed,1.0);vFW=fw0.xz;vec2 fdd=fw0.xz-cameraPosition.xz;float fdl=max(length(fdd)-uC0,0.0);transformed.y-=fdl*fdl*uCurv;\nif(fw0.x>uHole.x&&fw0.x<uHole.z&&fw0.z>uHole.y&&fw0.z<uHole.w)transformed.y-=3.0+uCell*0.3;\nvec2 vmu=(fw0.xz-uMaskR.xy)*uMaskR.zw;if(vmu.x>0.0&&vmu.x<1.0&&vmu.y>0.0&&vmu.y<1.0&&texture2D(uMask,vmu).r>0.5)transformed.y-=6.0+uCell*0.3;');
-    { const TU = G.surface.terrainMat.userData.U; sh.uniforms.uSeed = TU.uSeed; sh.uniforms.uDetail = TU.uDetail; } // mesmo sombreado de detalhe do chão dos chunks
+    const hq = QUALITY === 'alta', TU = G.surface.terrainMat.userData.U; // mesmo sombreado do chão dos chunks (makeTerrainMat, p5): detalhe, praia, chão molhado
+    for (const k of ['uSeed', 'uDetail', 'uSea', 'uShore']) sh.uniforms[k] = TU[k];
+    sh.uniforms.uDeep = TU.uDeep || { value: 0 };
+    sh.vertexShader = 'uniform float uCurv;uniform float uC0;uniform vec4 uHole;uniform float uCell;uniform vec4 uMaskR;uniform sampler2D uMask;attribute float aH;varying vec2 vFW;varying float vFH;\n' +
+      'bool atmMk(vec2 q){return q.x>0.0&&q.x<1.0&&q.y>0.0&&q.y<1.0&&texture2D(uMask,q).r>0.5;}\n' + sh.vertexShader.replace('#include <begin_vertex>',
+      '#include <begin_vertex>\nvec4 fw0=modelMatrix*vec4(transformed,1.0);vFW=fw0.xz;vFH=aH;vec2 fdd=fw0.xz-cameraPosition.xz;float fdl=max(length(fdd)-uC0,0.0);transformed.y-=fdl*fdl*uCurv;\n' +
+      'if(fw0.x>uHole.x&&fw0.x<uHole.z&&fw0.z>uHole.y&&fw0.z<uHole.w)transformed.y-=3.0+uCell*0.3;\n' +
+      'vec2 vmu=(fw0.xz-uMaskR.xy)*uMaskR.zw,vmd=vec2(uCell*0.5)*uMaskR.zw;if(atmMk(vmu+vmd)&&atmMk(vmu-vmd)&&atmMk(vmu+vec2(vmd.x,-vmd.y))&&atmMk(vmu+vec2(-vmd.x,vmd.y)))transformed.y-=6.0+uCell*0.3;');
     sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
-{ vec2 tp = vFW + uSeed; float macro = atF(tp * 0.018), mid = mix(0.5, atN(tp * 0.11), smoothstep(1400.0, 500.0, length(vFW - cameraPosition.xz)));
+{ vec2 tp = vFW + uSeed; float macro = atF(tp * 0.018), mid = mix(0.5, ${hq ? 'atF' : 'atN'}(tp * 0.11), smoothstep(1400.0, 500.0, length(vFW - cameraPosition.xz)));
   float tShade = (0.80 + 0.30 * macro) * (0.90 + 0.15 * mid) * 0.985; tShade = mix(1.0, tShade, uDetail);
-  diffuseColor.rgb *= tShade; diffuseColor.rgb *= mix(vec3(1.0), vec3(1.05, 0.98, 0.92), smoothstep(0.45, 0.75, macro) * 0.6 * uDetail); }`);
-    sh.fragmentShader = 'uniform float uSeed;uniform float uDetail;float atH(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }\nfloat atN(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(atH(i), atH(i + vec2(1, 0)), f.x), mix(atH(i + vec2(0, 1)), atH(i + vec2(1, 1)), f.x), f.y); }\nfloat atF(vec2 p){ float a = 0.5, s = 0.0; for (int i = 0; i < 3; i++) { s += a * atN(p); p = p * 2.03 + 17.1; a *= 0.5; } return s; }\n' + sh.fragmentShader;
+  diffuseColor.rgb *= tShade; diffuseColor.rgb *= mix(vec3(1.0), vec3(1.05, 0.98, 0.92), smoothstep(0.45, 0.75, macro) * 0.6 * uDetail);
+  float shoreK = 1.0 - smoothstep(uSea + 0.5 + mid * 0.9, uSea + 1.6 + mid * 1.2, vFH);
+  diffuseColor.rgb = mix(diffuseColor.rgb, uShore, shoreK);
+  float wetK = 1.0 - smoothstep(uSea - 0.2, uSea + 0.6, vFH);
+  diffuseColor.rgb *= 1.0 - 0.35 * wetK;
+  diffuseColor.rgb *= 1.0 - uDeep * 0.72 * smoothstep(uSea - 1.5, uSea - 16.0, vFH); }`);
+    sh.fragmentShader = 'uniform float uSeed;uniform float uDetail;uniform float uSea;uniform vec3 uShore;uniform float uDeep;varying float vFH;float atH(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }\nfloat atN(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(atH(i), atH(i + vec2(1, 0)), f.x), mix(atH(i + vec2(0, 1)), atH(i + vec2(1, 1)), f.x), f.y); }\nfloat atF(vec2 p){ float a = 0.5, s = 0.0; for (int i = 0; i < 3; i++) { s += a * atN(p); p = p * 2.03 + 17.1; a *= 0.5; } return s; }\n' + sh.fragmentShader;
     sh.fragmentShader = 'uniform vec4 uHole;uniform float uCell;uniform vec4 uMaskR;uniform sampler2D uMask;varying vec2 vFW;\n' + sh.fragmentShader.replace('void main() {',
       'void main() {\nif(vFW.x>uHole.x+uCell&&vFW.x<uHole.z-uCell&&vFW.y>uHole.y+uCell&&vFW.y<uHole.w-uCell)discard;\nvec2 fmu=(vFW-uMaskR.xy)*uMaskR.zw;vec2 fmd=vec2(uCell)*uMaskR.zw;if(fmu.x>0.0&&fmu.x<1.0&&fmu.y>0.0&&fmu.y<1.0&&texture2D(uMask,fmu+vec2(fmd.x,0.0)).r>0.5&&texture2D(uMask,fmu-vec2(fmd.x,0.0)).r>0.5&&texture2D(uMask,fmu+vec2(0.0,fmd.y)).r>0.5&&texture2D(uMask,fmu-vec2(0.0,fmd.y)).r>0.5)discard;');
   };
-  m.customProgramCacheKey = () => 'atmFar3';
+  m.customProgramCacheKey = () => 'atmFar4-' + (QUALITY === 'alta' ? 'hq' : 'lq');
   return m;
 }
 class AtmFar {
@@ -7995,12 +8007,12 @@ class AtmFar {
     this.levels = [];
     for (let i = 0; i < ATM.NL; i++) {
       const g = new THREE.BufferGeometry(); g.setIndex(index);
-      const NV = W * W + 4 * N, pos = new Float32Array(NV * 3), col = new Float32Array(NV * 3);
-      g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      const NV = W * W + 4 * N, pos = new Float32Array(NV * 3), col = new Float32Array(NV * 3), hh = new Float32Array(NV);
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3)); g.setAttribute('aH', new THREE.BufferAttribute(hh, 1));
       g.boundingSphere = new THREE.Sphere(new V3(), 1e6);
       const mesh = new THREE.Mesh(g, atmFarMat(this.shared)); mesh.frustumCulled = false; mesh.visible = false; mesh.material.userData.u.uCell.value = ATM.S0 * Math.pow(2, i);
       // alturas guardadas por ponto da grade do mundo (endereço toroidal): andar só calcula as fileiras novas
-      this.levels.push({ i, s: ATM.S0 * Math.pow(2, i), mesh, g, pos, col, H: new Float32Array(W * W), kx: new Int32Array(W * W), kz: new Int32Array(W * W), cx: NaN, cz: NaN, wx: NaN, wz: NaN, job: null });
+      this.levels.push({ i, s: ATM.S0 * Math.pow(2, i), mesh, g, pos, col, hh, H: new Float32Array(W * W), kx: new Int32Array(W * W), kz: new Int32Array(W * W), cx: NaN, cz: NaN, wx: NaN, wz: NaN, job: null });
     }
     this.mcx = null; this.mcz = null; this.maskDirty = true;
   }
@@ -8026,18 +8038,18 @@ class AtmFar {
     }
   }
   commit(S, L) {
-    const J = L.job, N = ATM.NG, W = N + 1, s = L.s, H = L.H, P = L.pos, Cc = L.col;
+    const J = L.job, N = ATM.NG, W = N + 1, s = L.s, H = L.H, P = L.pos, Cc = L.col, HH = L.hh;
     const sl = (a, b) => ((((J.ox + a) % W) + W) % W) + ((((J.oz + b) % W) + W) % W) * W;
     for (let iz = 0; iz < W; iz++) for (let ix = 0; ix < W; ix++) {
       const k = iz * W + ix, h = H[sl(ix, iz)], x = (J.ox + ix) * s, z = (J.oz + iz) * s;
       const hx = H[sl(Math.min(ix + 1, N), iz)] - H[sl(Math.max(ix - 1, 0), iz)], hz = H[sl(ix, Math.min(iz + 1, N))] - H[sl(ix, Math.max(iz - 1, 0))];
       S.colorAt(x, z, h, Math.sqrt(hx * hx + hz * hz) / (2 * s), _tcol);
-      P[k * 3] = (ix - N / 2) * s; P[k * 3 + 1] = h; P[k * 3 + 2] = (iz - N / 2) * s;
+      P[k * 3] = (ix - N / 2) * s; P[k * 3 + 1] = h; P[k * 3 + 2] = (iz - N / 2) * s; HH[k] = h;
       Cc[k * 3] = _tcol.r; Cc[k * 3 + 1] = _tcol.g; Cc[k * 3 + 2] = _tcol.b;
     }
     const dep = 2 + s * 0.45, R = this.rim;
-    for (let i = 0; i < R.length; i++) { const a = R[i] * 3, b = (W * W + i) * 3; P[b] = P[a]; P[b + 1] = P[a + 1] - dep; P[b + 2] = P[a + 2]; Cc[b] = Cc[a] * 0.9; Cc[b + 1] = Cc[a + 1] * 0.9; Cc[b + 2] = Cc[a + 2] * 0.9; }
-    L.g.attributes.position.needsUpdate = true; L.g.attributes.color.needsUpdate = true;
+    for (let i = 0; i < R.length; i++) { const a = R[i] * 3, b = (W * W + i) * 3; HH[W * W + i] = HH[R[i]]; P[b] = P[a]; P[b + 1] = P[a + 1] - dep; P[b + 2] = P[a + 2]; Cc[b] = Cc[a] * 0.9; Cc[b + 1] = Cc[a + 1] * 0.9; Cc[b + 2] = Cc[a + 2] * 0.9; }
+    L.g.attributes.position.needsUpdate = true; L.g.attributes.color.needsUpdate = true; L.g.attributes.aH.needsUpdate = true;
     L.mesh.position.set(J.x, 0, J.z); L.cx = J.x; L.cz = J.z; L.job = null;
     const nx = this.levels[L.i + 1];
     if (nx) { const hs = N / 2 * s - 0.5; nx.mesh.material.userData.u.uHole.value.set(J.x - hs, J.z - hs, J.x + hs, J.z + hs); }
@@ -8116,6 +8128,14 @@ function atmPlasma() {
 // =====================================================================
 //  ESTADO DA ATMOSFERA (preparação, transição, ponte visual)
 // =====================================================================
+// textura da lua pronta de antemão (ver Atm.moonPre); a função do p5 devolve a pronta quando os parâmetros batem
+const _atmMoonOrig = typeof skyMoonTex === 'function' ? skyMoonTex : null; let _atmMoonPre = null;
+if (_atmMoonOrig) skyMoonTex = function (seed, hue, gas) { // eslint-disable-line no-func-assign
+  const m = _atmMoonPre; _atmMoonPre = null;
+  if (m && m.k === seed + ':' + hue + ':' + gas) return m.tex;
+  if (m) m.tex.dispose();
+  return _atmMoonOrig(seed, hue, gas);
+};
 const Atm = {
   prep: null, x: null, keepTouch: 0, envs: { space: null, surface: null }, camB: new THREE.PerspectiveCamera(70, 1, 0.5, 60000),
   warmRT: null, warmPost: false, heat: 0, spaceLoadT: 0, floraRec: null,
@@ -8164,12 +8184,21 @@ const Atm = {
   prepStep(sp, S, p, P, covered) {
     switch (P.step) {
       case 0: atmCloudTex(); atmStarGeo(); this.ensureAtm(S); P.step = 1; return false;
-      case 1: if (this.reusable(S, p)) { P.step = 6; return false; } this.floraClear(); this.lazyLoad(S, p); P.i = 0; P.step = 2; return true;
+      case 1: { // a carga em 3 quadros: limpar a superfície antiga, pintar a textura da lua do céu, carregar o resto
+        if (this.reusable(S, p)) { P.step = 6; return false; }
+        if (!P.sub) { P.sub = 1; this.floraClear(); if (S.scene.children.length) { S._atmReuse = false; S.clear(); return true; } }
+        if (P.sub === 1) { P.sub = 2; if (this.moonPre(p)) return true; }
+        P.sub = 0; this.lazyLoad(S, p); P.i = 0; P.step = 2; return true;
+      }
       case 2: { const L = S.species || []; if (P.i < L.length) { S.creatureTemplate(L[P.i++]); return true; } P.step = 3; return false; } // um molde de criatura por quadro
       case 3: this.floraPlan(S); P.i = 0; P.step = 4; return true;
       case 4: { const L = this.floraList || []; if (P.i < L.length) { this.floraBuild(S, L[P.i++]); return true; } P.step = 5; P.i = 0; return false; } // uma peça de flora por quadro
       case 5: { const L = S._atmHandlers || []; if (P.i < L.length) { this.runHandler(S, L[P.i++]); return true; } S._atmHandlers = null; P.step = 6; return false; } // ouvintes de surface:load, um por quadro
-      case 6: { const A = S.atm, X = this.arrival(S); A.far.follow(X.x, X.z); A.far.tick(S, covered ? 1e9 : 600); if (A.far.done()) { A.far.updateMask(S, X.x, X.z); P.step = 7; } return true; }
+      case 6: { // terreno distante: em voo, fatias de ~5 ms
+        const A = S.atm, X = this.arrival(S), t0 = performance.now(); A.far.follow(X.x, X.z);
+        if (covered) A.far.tick(S, 1e9); else do A.far.tick(S, 120); while (!A.far.done() && performance.now() - t0 < 5);
+        if (A.far.done()) { A.far.updateMask(S, X.x, X.z); P.step = 7; } return true;
+      }
       case 7: { const X = this.arrival(S), cx = Math.floor(X.x / S.CH), cz = Math.floor(X.z / S.CH), k = cx + ',' + cz; P.ch = S.chunks.get(k) || null; if (!P.ch) { P.ch = S.buildChunk(cx, cz); S.chunks.set(k, P.ch); } P.step = 8; return true; }
       case 8: if (P.ch && !P.ch.flora && S.addFlora) S.addFlora(P.ch); this.ensureAtm(S).far.maskDirty = true; P.step = 9; return true;
       case 9: this.plasma(S, null, 0); this.plasma(sp, null, 0); this.flashLights(); this.warm = this.warmJobs(S.scene, sp.scene, 'down'); this.warmPost = true; P.step = 10; return true;
@@ -8199,6 +8228,15 @@ const Atm = {
     const k = S.planet.seed + '|' + it.t + '|' + it.lod; if (_atmFloraCache.has(k)) return;
     const lod0 = LIFE_LOD; LIFE_LOD = it.lod;
     try { _atmFloraCache.set(k, f(new RNG(hash(S.planet.seed, 'flora', it.t)), this.floraPal)); } finally { LIFE_LOD = lod0; }
+  },
+  // a textura da lua do céu (p5: skyMoonTex) é o pedaço mais caro da carga: sai num quadro próprio, com os mesmos sorteios do load
+  moonPre(p) {
+    if (!_atmMoonOrig || typeof RNG !== 'function') return false;
+    const r = new RNG(p.seed ^ 0x77); r.r(0, TAU); r.r(0.45, 0.85); if (!r.c(0.7)) return false;
+    r.r(60, 160); const hue = r.n(), gas = r.c(0.5), k = p.seed + ':' + hue + ':' + gas;
+    if (_atmMoonPre && _atmMoonPre.k === k) return false;
+    if (_atmMoonPre) _atmMoonPre.tex.dispose();
+    _atmMoonPre = { k, tex: _atmMoonOrig(p.seed, hue, gas) }; return true;
   },
   ready(p) { const P = this.prep; return !!(P && P.ready && P.key === p.seed + ':' + p.idx && G.surface.planet && G.surface.planet.seed === p.seed); },
   forceReady(sp, p) { let n = 0; while (!this.ready(p) && n++ < 600) this.prepTick(sp, true); },
@@ -8247,10 +8285,11 @@ const Atm = {
       const pr = o => (o.renderOrder < 0 || o.frustumCulled === false ? 0 : 1) + (o.isSprite ? 1 : 0); J.list.sort((a, b) => pr(a) - pr(b));
       if (this.parallel()) { this.compileAll(J.scene, J.rt); J.i = J.list.length; }
     }
-    let made = 0, draws = 0;
+    let made = 0, draws = 0; const t0 = performance.now();
     while (J.i < J.list.length && made < maxNew && draws < maxDraws) { // desenhar um material já compilado é barato: segue até compilar um novo
       const n0 = progs ? progs.length : 0; this.warmDraw(J.scene, J.rt, [J.list[J.i++]]); draws++;
       if (!progs || progs.length !== n0) made++;
+      if (maxNew <= 1 && performance.now() - t0 > 6) break; // em voo: no máximo ~6 ms (fora uma compilação que não dá para partir)
     }
     if (J.i >= J.list.length) { W.shift(); if (!W.length && this._wx) this._wx.removeFromParent(); }
     return !W.length;
@@ -8261,9 +8300,16 @@ const Atm = {
     finally { if (rt) renderer.setRenderTarget(null); }
   },
   warmTarget() { return this.warmRT || (this.warmRT = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType })); },
+  // desenha só o primeiro triângulo (ou ponto/instância) de cada objeto: compila o programa e sobe textura e buffers
+  // sem processar a malha inteira
   warmDraw(scene, rt, objs) {
-    const saved = [], on = new Set();
-    for (const o of objs) for (let a = o; a; a = a.parent) on.add(a);
+    const saved = [], on = new Set(), dr = [];
+    for (const o of objs) {
+      for (let a = o; a; a = a.parent) on.add(a);
+      const g = o.geometry;
+      if (g && g.drawRange && !o.isSprite) { dr.push(g, g.drawRange.start, g.drawRange.count); g.drawRange.count = Math.min(g.drawRange.count, o.isPoints ? 1 : o.isLine ? 2 : 3); }
+      if (o.isInstancedMesh) { dr.push(o, -1, o.count); o.count = Math.min(o.count, 1); }
+    }
     scene.traverse(o => { if (o === scene) return; saved.push(o, o.visible, o.frustumCulled); o.visible = on.has(o) || o.isLight; o.frustumCulled = false; });
     const cam = this.camB; cam.position.set(0, 0, 0); cam.near = 0.5; cam.far = 1e6; cam.updateProjectionMatrix(); cam.updateMatrixWorld();
     try {
@@ -8273,6 +8319,7 @@ const Atm = {
     finally {
       if (rt) renderer.setRenderTarget(null); else renderer.setScissorTest(false);
       for (let i = 0; i < saved.length; i += 3) { saved[i].visible = saved[i + 1]; saved[i].frustumCulled = saved[i + 2]; }
+      for (let i = 0; i < dr.length; i += 3) { if (dr[i + 1] < 0) dr[i].count = dr[i + 2]; else { dr[i].drawRange.start = dr[i + 1]; dr[i].drawRange.count = dr[i + 2]; } }
     }
   },
   arrival(S) { return _te.set(S.landing.x, 0, S.landing.z + ATM.ARR); },
@@ -8403,7 +8450,7 @@ const Atm = {
   // ---------- quadro a quadro ----------
   frame(dt, st) {
     if (this.keepTouch > 0) this.keepTouch--;
-    if ((st === 'title' || st === 'station' || st === 'map' || st === 'paused' || G.transitioning) && !this.x && G.space && G.space.player && G.space.planets && G.space.planets.length) this.prepTick(G.space, true);
+    if ((st === 'title' || st === 'station' || st === 'map' || st === 'paused' || G.transitioning) && !this.x && G.space && G.mode === G.space && G.space.player && G.space.planets && G.space.planets.length) this.prepTick(G.space, true);
     const x = this.x; if (!x) return;
     if (G.mode !== x.master || st === 'title') { this.end(); return; }
     if (st === 'space' || st === 'surface' || st === 'dead') x.t += dt / x.dur;
