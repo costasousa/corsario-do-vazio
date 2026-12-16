@@ -3729,7 +3729,7 @@ function makeCreatureMesh(tpl) {
 // Uniforms compartilhados (o Post atualiza VIS_TIME e VIS_PR a cada quadro)
 const VIS_TIME = { value: 0 };
 const VIS_PR = { value: 1 };
-const VIS_SUN = { pos: { value: new V3() }, col: { value: new THREE.Color(1, 1, 1) } };
+const VIS_SUN = { pos: { value: new V3() }, col: { value: new THREE.Color(1, 1, 1) }, near: { value: 0 } }; // near: 0 longe … 1 colado na estrela (o Post calcula)
 const VIS_GL2 = renderer.capabilities.isWebGL2;
 
 // ---------- GLSL comum ----------
@@ -3789,6 +3789,63 @@ const Bake = {
     this.init(); this.quad.material = mat;
     const prev = renderer.getRenderTarget(), ac = renderer.autoClear; renderer.autoClear = true;
     renderer.setRenderTarget(rt); renderer.render(this.scene, this.cam); renderer.setRenderTarget(prev); renderer.autoClear = ac;
+  },
+};
+// medição opcional por etapa (testes: G.post.stats.on = true; sync = true espera a GPU em cada etapa)
+const VIS_STATS = { on: false, sync: false, t: {} };
+const _visPx = new Uint8Array(4);
+function visMark(k, t0) {
+  if (!VIS_STATS.on) return;
+  if (VIS_STATS.sync) { const gl = renderer.getContext(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, _visPx); }
+  VIS_STATS.t[k] = (VIS_STATS.t[k] || 0) + performance.now() - t0;
+}
+// ---------- fila de trabalho da GPU: o forno em alta resolução é fatiado em faixas, alguns ms de GPU por quadro ----------
+// (custo medido em "pixels de passe de relevo"; a taxa da GPU é calibrada uma vez, na primeira carga)
+class VisBakeJob {
+  // passes: [{ rt, w, h, cost, mip, face?, run() }]; prio() menor = antes; done() ao terminar
+  constructor(passes, prio, onDone) { this.p = passes; this.i = 0; this.row = 0; this.done = false; this.prio = prio; this.onDone = onDone; }
+  step(budget) {
+    const P = this.p[this.i], rows = Math.min(P.h - this.row, Math.max(2, Math.floor(budget / (P.w * P.cost))));
+    const last = this.row + rows >= P.h;
+    if (P.mip) P.rt.texture.generateMipmaps = last; // mipmaps só depois da última faixa
+    P.rt.scissor.set(0, this.row, P.w, rows); P.rt.scissorTest = true;
+    P.run(); P.rt.scissorTest = false;
+    this.row += rows;
+    if (last) { this.i++; this.row = 0; if (this.i >= this.p.length) { this.done = true; this.onDone(); } }
+    return rows * P.w * P.cost;
+  }
+}
+const VisJobs = {
+  q: [], active: null, rate: 0, gen: 0,
+  add(j) { this.q.push(j); return j; },
+  cancel(j) { const i = this.q.indexOf(j); if (i >= 0) this.q.splice(i, 1); if (this.active === j) this.active = null; j.done = true; },
+  pick() {
+    let bi = -1, bp = Infinity;
+    for (let i = 0; i < this.q.length; i++) { const p = this.q[i].prio(); if (p < bp) { bp = p; bi = i; } }
+    return bi < 0 ? null : this.q.splice(bi, 1)[0];
+  },
+  // mede quantos pixels do passe mais caro a GPU faz por ms (uma espera única, na carga inicial)
+  calibrate() {
+    const M = plBakeMats(), H = PL_HRT_LO, u = M.h.uniforms;
+    u.uOff.value.set(3, 5, 7); u.uShape.value = 0; u.uSea.value = 0; u.tH.value = null; u.uRes.value.set(PL_LO[0], PL_LO[1]);
+    Bake.run(M.h, H); renderer.readRenderTargetPixels(H, 0, 0, 1, 1, _visPx);
+    const t0 = performance.now(); for (let i = 0; i < 6; i++) Bake.run(M.h, H);
+    renderer.readRenderTargetPixels(H, 0, 0, 1, 1, _visPx);
+    this.rate = clamp(PL_LO[0] * PL_LO[1] * 6 / Math.max(0.05, performance.now() - t0), 1500, 600000);
+  },
+  // termina tudo agora (testes/screenshots: CORSARIO.G.post.jobs.flush())
+  flush() { let n = 0; while ((this.active && !this.active.done) || this.q.length) { if (!this.active || this.active.done) this.active = this.pick(); if (this.active) this.active.step(1e12); if (++n > 4000) break; } },
+  // chamado pelo Post a cada quadro desenhado: ~4 ms de GPU por quadro; ~24 ms enquanto o fade do salto cobre a tela
+  tick() {
+    if (!VIS_GL2 || (!this.active && !this.q.length)) return;
+    if (!this.rate) this.calibrate();
+    const t0 = performance.now(), fade = typeof G !== 'undefined' && G.transitioning;
+    let budget = this.rate * (fade ? 24 : 4), n = 0;
+    while (budget > 0 && n++ < 64) {
+      if (!this.active || this.active.done) { this.active = this.pick(); if (!this.active) break; }
+      budget -= this.active.step(budget);
+    }
+    visMark('forno_fatias', t0);
   },
 };
 
@@ -3895,24 +3952,24 @@ void main(){
   d*=0.75+0.25*det2;d=pow(d,1.15)*eye;
   gl_FragColor=vec4(d,d,d,d);
 }`;
-function bakeMat(fs, uniforms, defines) { return new THREE.ShaderMaterial({ vertexShader: BAKE_VS, fragmentShader: fs, uniforms, defines: defines || {}, depthTest: false, depthWrite: false }); }
-const PL_RES = [1024, 512];
-let PL_MATS = null, PL_HRT = null;
+function bakeMat(fs, uniforms, name) { const m = new THREE.ShaderMaterial({ vertexShader: BAKE_VS, fragmentShader: fs, uniforms, depthTest: false, depthWrite: false }); m.name = name; return m; }
+const PL_RES = [1024, 512], PL_LO = [128, 64], PL_CACHE_MAX = 10;
+let PL_MATS = null, PL_HRT = null, PL_HRT_LO = null;
 function plBakeMats() {
   if (PL_MATS) return PL_MATS;
   const u = () => ({ uOff: { value: new V3() }, uShape: { value: 0 }, uSea: { value: 0 }, uRes: { value: new THREE.Vector2(PL_RES[0], PL_RES[1]) }, tH: { value: null } });
   const ua = u(); Object.assign(ua, { cWater: { value: new THREE.Color() }, cShore: { value: new THREE.Color() }, cLow: { value: new THREE.Color() }, cMid: { value: new THREE.Color() }, cHigh: { value: new THREE.Color() }, cPeak: { value: new THREE.Color() }, uLava: { value: 0 }, uPolar: { value: 0 } });
   const un = u(); Object.assign(un, { uBump: { value: 0.06 }, uEm: { value: 0 } });
   PL_MATS = {
-    h: bakeMat(PL_H_FS, u()), alb: bakeMat(PL_ALB_FS, ua), nrm: bakeMat(PL_NRM_FS, un),
-    cld: bakeMat(PL_CLD_FS, { uOff: { value: new V3() }, uCov: { value: 0.5 }, uCyc: { value: [0, 1, 2, 3].map(() => new THREE.Vector4()) } }),
+    h: bakeMat(PL_H_FS, u(), 'vis:forno_relevo'), alb: bakeMat(PL_ALB_FS, ua, 'vis:forno_cor'), nrm: bakeMat(PL_NRM_FS, un, 'vis:forno_normal'),
+    cld: bakeMat(PL_CLD_FS, { uOff: { value: new V3() }, uCov: { value: 0.5 }, uCyc: { value: [0, 1, 2, 3].map(() => new THREE.Vector4()) } }, 'vis:forno_nuvens'),
   };
-  PL_HRT = new THREE.WebGLRenderTarget(PL_RES[0], PL_RES[1], { depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false });
+  const ho = { depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false };
+  PL_HRT = new THREE.WebGLRenderTarget(PL_RES[0], PL_RES[1], ho); PL_HRT_LO = new THREE.WebGLRenderTarget(PL_LO[0], PL_LO[1], ho);
   return PL_MATS;
 }
-function plRT(w, h, srgb) {
-  const rt = new THREE.WebGLRenderTarget(w, h, { depthBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, wrapS: THREE.RepeatWrapping, wrapT: THREE.ClampToEdgeWrapping, anisotropy: 4, colorSpace: srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace });
-  return rt;
+function plRT(w, h, srgb, red) {
+  return new THREE.WebGLRenderTarget(w, h, { depthBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, wrapS: THREE.RepeatWrapping, wrapT: THREE.ClampToEdgeWrapping, anisotropy: 4, colorSpace: srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace, format: red ? THREE.RedFormat : THREE.RGBAFormat });
 }
 // parâmetros visuais por bioma (derivados do BIOMES, com ajustes por chave)
 const PL_SHAPES = { colinas: 0, dunas: 1, ilhas: 2, plato: 3, picos: 4, terracos: 5 };
@@ -3933,30 +3990,73 @@ function plParams(p) {
     atmoC: T.atmoC, set: T.set, off: new V3(r.r(-60, 60), r.r(-60, 60), r.r(-60, 60)), r,
   };
 }
+// Cache de texturas por planeta (LRU de 10: cobre ir e voltar entre dois sistemas sem refazer nada).
+// Cada entrada expõe uniforms compartilhados (u.alb/u.nrm/u.cld): começam com a versão 128×64 (feita na hora,
+// barata) e trocam sozinhos para 1024×512 quando a fila termina de assar as faixas.
 const PL_CACHE = new Map();
-function planetTextures(p, C, P) {
+function plEntry(p) {
   const key = p.seed + ':' + p.biome + ':' + p.hue.toFixed(4);
-  const hit = PL_CACHE.get(key);
-  if (hit) { PL_CACHE.delete(key); PL_CACHE.set(key, hit); return hit; }
-  const M = plBakeMats(), [W, H] = PL_RES;
-  for (const m of [M.h, M.alb, M.nrm]) { const u = m.uniforms; u.uOff.value.copy(P.off); u.uShape.value = P.shape; u.uSea.value = P.sea; u.tH.value = m === M.h ? null : PL_HRT.texture; }
-  Bake.run(M.h, PL_HRT);
-  const ua = M.alb.uniforms;
-  ua.cWater.value.copy(C.water); ua.cShore.value.copy(C.shore); ua.cLow.value.copy(C.low); ua.cMid.value.copy(C.mid); ua.cHigh.value.copy(C.high); ua.cPeak.value.copy(C.peak);
-  ua.uLava.value = P.lava ? 1 : 0; ua.uPolar.value = P.polar;
-  const alb = plRT(W, H, true); Bake.run(M.alb, alb);
-  M.nrm.uniforms.uEm.value = P.em; M.nrm.uniforms.uBump.value = P.shape === 4 ? 0.05 : 0.04;
-  const nrm = plRT(W, H, false); Bake.run(M.nrm, nrm);
-  let cld = null;
-  if (P.clouds) {
-    const uc = M.cld.uniforms, r = P.r; uc.uOff.value.copy(P.off); uc.uCov.value = P.cov;
-    uc.uCyc.value.forEach((v, i) => { if (i < P.cyc) { v.set(r.r(-1, 1), r.r(-0.6, 0.6), r.r(-1, 1), 0).normalize(); v.w = r.r(2.6, 4.2) * (v.y < 0 ? -1 : 1); } else v.set(0, 1, 0, 0); });
-    cld = plRT(W, H, false); Bake.run(M.cld, cld);
-  }
-  const e = { alb, nrm, cld };
+  let e = PL_CACHE.get(key);
+  if (e) { PL_CACHE.delete(key); PL_CACHE.set(key, e); return e; }
+  const P = plParams(p), C = planetColors(p), r = P.r;
+  const cyc = [0, 1, 2, 3].map(i => { const v = new THREE.Vector4(); if (P.clouds && i < P.cyc) { v.set(r.r(-1, 1), r.r(-0.6, 0.6), r.r(-1, 1), 0).normalize(); v.w = r.r(2.6, 4.2) * (v.y < 0 ? -1 : 1); } else v.set(0, 1, 0, 0); return v; });
+  e = { key, P, C, cyc, pos: p.pos.clone(), lo: null, full: null, job: null, ready: false, pref: false, gen: -1, u: { alb: { value: null }, nrm: { value: null }, cld: { value: null } } };
   PL_CACHE.set(key, e);
-  while (PL_CACHE.size > 6) { const [k, o] = PL_CACHE.entries().next().value; PL_CACHE.delete(k); o.alb.dispose(); o.nrm.dispose(); if (o.cld) o.cld.dispose(); }
+  while (PL_CACHE.size > PL_CACHE_MAX) { const [k, o] = PL_CACHE.entries().next().value; PL_CACHE.delete(k); plFree(o); }
   return e;
+}
+function plFree(e) {
+  if (e.job) VisJobs.cancel(e.job);
+  for (const s of [e.lo, e.full]) if (s) { s.alb.dispose(); s.nrm.dispose(); if (s.cld) s.cld.dispose(); }
+  e.lo = e.full = e.job = null; e.ready = false;
+}
+function plUse(e, s) { e.u.alb.value = s.alb.texture; e.u.nrm.value = s.nrm.texture; e.u.cld.value = s.cld ? s.cld.texture : s.nrm.texture; }
+// prepara os uniforms de um passe (os materiais do forno são compartilhados entre planetas)
+function plSetup(pass, e, lo) {
+  const M = plBakeMats(), P = e.P, C = e.C;
+  if (pass === 'cld') { const u = M.cld.uniforms; u.uOff.value.copy(P.off); u.uCov.value = P.cov; for (let i = 0; i < 4; i++) u.uCyc.value[i].copy(e.cyc[i]); return M.cld; }
+  const m = M[pass], u = m.uniforms, res = lo ? PL_LO : PL_RES;
+  u.uOff.value.copy(P.off); u.uShape.value = P.shape; u.uSea.value = P.sea; u.uRes.value.set(res[0], res[1]);
+  u.tH.value = pass === 'h' ? null : (lo ? PL_HRT_LO : PL_HRT).texture;
+  if (pass === 'alb') {
+    u.cWater.value.copy(C.water); u.cShore.value.copy(C.shore); u.cLow.value.copy(C.low); u.cMid.value.copy(C.mid); u.cHigh.value.copy(C.high); u.cPeak.value.copy(C.peak);
+    u.uLava.value = P.lava ? 1 : 0; u.uPolar.value = P.polar;
+  } else if (pass === 'nrm') { u.uEm.value = P.em; u.uBump.value = P.shape === 4 ? 0.05 : 0.04; }
+  return m;
+}
+// versão provisória em baixa resolução (alguns milhares de pixels: cabe dentro do fade)
+function plBakeLo(e) {
+  if (e.ready || e.lo) return;
+  const t0 = performance.now(), [w, h] = PL_LO;
+  e.lo = { alb: plRT(w, h, true), nrm: plRT(w, h, false), cld: e.P.clouds ? plRT(w, h, false, true) : null };
+  Bake.run(plSetup('h', e, true), PL_HRT_LO);
+  Bake.run(plSetup('alb', e, true), e.lo.alb); Bake.run(plSetup('nrm', e, true), e.lo.nrm);
+  if (e.lo.cld) Bake.run(plSetup('cld', e, true), e.lo.cld);
+  plUse(e, e.lo); visMark('planetas_baixa', t0);
+}
+// alta resolução em faixas pela fila (o mesmo resultado de antes, só que espalhado por vários quadros)
+function plQueue(e) {
+  if (e.ready || e.job) return;
+  const [W, H] = PL_RES, F = e.full = { alb: plRT(W, H, true), nrm: plRT(W, H, false), cld: e.P.clouds ? plRT(W, H, false, true) : null };
+  const pass = (rt, cost, mip, name) => ({ rt, w: W, h: H, cost, mip, run: () => Bake.run(plSetup(name, e, false), rt) });
+  const ps = [pass(PL_HRT, 1, false, 'h'), pass(F.alb, 0.3, true, 'alb'), pass(F.nrm, 0.35, true, 'nrm')];
+  if (F.cld) ps.push(pass(F.cld, 0.8, true, 'cld'));
+  e.job = VisJobs.add(new VisBakeJob(ps, () => (e.gen === VisJobs.gen ? 0 : e.pref ? 1e9 : 2e9) + e.pos.distanceTo(camera.position), () => {
+    e.ready = true; e.job = null; plUse(e, F);
+    if (e.lo) { e.lo.alb.dispose(); e.lo.nrm.dispose(); if (e.lo.cld) e.lo.cld.dispose(); e.lo = null; }
+  }));
+}
+// texturas de um planeta para exibição (usado ao montar o sistema)
+function planetTextures(p) {
+  const e = plEntry(p); e.gen = VisJobs.gen; e.pref = false; e.pos.copy(p.pos);
+  if (!e.ready) { plBakeLo(e); plQueue(e); }
+  return e;
+}
+// pré-busca (durante a carga do salto): só enfileira a alta resolução, sem tocar na cena atual
+function planetPrefetch(p) {
+  const e = plEntry(p); if (e.ready) return;
+  if (e.gen !== VisJobs.gen) e.pref = true;
+  e.pos.copy(p.pos); plQueue(e);
 }
 
 // ---------- planetas: shaders de exibição ----------
@@ -4057,7 +4157,13 @@ function ringTexture(p, C) {
 }
 function buildPlanet(p) {
   if (!VIS_GL2) return buildPlanetLegacy(p);
-  const C = planetColors(p), P = plParams(p), tex = planetTextures(p, C, P), g = new THREE.Group(), R = p.radius;
+  const t0 = performance.now(), e = planetTextures(p), g = plMakeGroup(p, e, QUALITY);
+  visMark('planetas', t0); return g;
+}
+// monta o grupo do planeta (corpo, nuvens, atmosfera, anéis) para a qualidade q
+const PL_STEPS = { alta: [6, 4, 8], media: [4, 3, 6] };
+function plMakeGroup(p, e, q) {
+  const C = e.C, P = e.P, g = new THREE.Group(), R = p.radius, st = PL_STEPS[q] || PL_STEPS.media;
   const sat = c => { const m = Math.max(c.r, c.g, c.b, 1e-3); return c.clone().multiplyScalar(1 / m); };
   const atmoC = P.atmoC ? new THREE.Color(P.atmoC) : sat(C.sky.clone().lerp(new THREE.Color(0.55, 0.7, 1.0), 0.2));
   const setC = P.set ? new THREE.Color(P.set) : new THREE.Color(1.0, 0.42, 0.16).lerp(sat(C.hor), 0.2);
@@ -4068,30 +4174,30 @@ function buildPlanet(p) {
   const ringN = new V3(0, -Math.cos(p.tilt), -Math.sin(p.tilt)), ringR = new THREE.Vector2(1.45, 2.3), rt = p.rings ? ringTexture(p, C) : null;
   const emC = P.em === 1 ? new THREE.Color(2.6, 0.62, 0.1) : P.em === 3 ? new THREE.Color(0.2, 1.0, 1.15) : new THREE.Color(1.5, 0.95, 0.45);
   const body = new THREE.Mesh(PL_GEO, new THREE.ShaderMaterial({
-    uniforms: Object.assign({
-      tAlb: { value: tex.alb.texture }, tNrm: { value: tex.nrm.texture }, tCld: { value: tex.cld ? tex.cld.texture : tex.nrm.texture }, tRing: { value: rt },
-      uSea: { value: P.sea * 0.5 + 0.5 }, uHasCld: { value: tex.cld ? 1 : 0 }, uCldRot: { value: 0 }, uIce: { value: P.ice }, uLava: { value: P.lava ? 1 : 0 },
+    name: 'vis:planeta', uniforms: Object.assign({
+      tAlb: e.u.alb, tNrm: e.u.nrm, tCld: P.clouds ? e.u.cld : e.u.nrm, tRing: { value: rt },
+      uSea: { value: P.sea * 0.5 + 0.5 }, uHasCld: { value: P.clouds ? 1 : 0 }, uCldRot: { value: 0 }, uIce: { value: P.ice }, uLava: { value: P.lava ? 1 : 0 },
       uEmC: { value: emC }, uRingN: { value: ringN }, uRingR: { value: ringR }, uHasRing: { value: rt ? 1 : 0 },
-    }, shared), defines: { ASTEPS: QUALITY === 'alta' ? 6 : 4 }, vertexShader: PL_VS, fragmentShader: PL_FS,
+    }, shared), defines: { ASTEPS: st[0] }, vertexShader: PL_VS, fragmentShader: PL_FS,
   }));
   body.scale.setScalar(R); body.rotation.z = p.tilt * 0.5; g.add(body);
-  if (tex.cld) {
+  if (P.clouds) {
     const cl = new THREE.Mesh(PL_GEO, new THREE.ShaderMaterial({
-      uniforms: Object.assign({ tCld: { value: tex.cld.texture }, uCldC: { value: p.biome === 'exotico' ? new THREE.Color(1, 0.86, 0.96) : new THREE.Color(1, 1, 1) } }, shared),
-      defines: { ASTEPS: QUALITY === 'alta' ? 4 : 3 }, vertexShader: PL_VS, fragmentShader: CLD_FS, transparent: true, depthWrite: false,
+      name: 'vis:nuvens', uniforms: Object.assign({ tCld: e.u.cld, uCldC: { value: p.biome === 'exotico' ? new THREE.Color(1, 0.86, 0.96) : new THREE.Color(1, 1, 1) } }, shared),
+      defines: { ASTEPS: st[1] }, vertexShader: PL_VS, fragmentShader: CLD_FS, transparent: true, depthWrite: false,
     }));
     cl.scale.setScalar(1.012); cl.renderOrder = -3; body.add(cl); g.userData.clouds = cl;
     // a sombra das nuvens acompanha a rotação relativa da camada
     body.onBeforeRender = () => { body.material.uniforms.uCldRot.value = cl.rotation.y; };
   }
   const atmo = new THREE.Mesh(PL_HALO_GEO, new THREE.ShaderMaterial({
-    uniforms: shared, defines: { ASTEPS: QUALITY === 'alta' ? 8 : 6 }, vertexShader: PL_VS, fragmentShader: HALO_FS,
+    name: 'vis:atmosfera', uniforms: shared, defines: { ASTEPS: st[2] }, vertexShader: PL_VS, fragmentShader: HALO_FS,
     side: THREE.BackSide, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
   }));
   atmo.scale.setScalar(R * 1.16); atmo.renderOrder = -2; g.add(atmo);
   if (rt) {
     const ring = new THREE.Mesh(new THREE.RingGeometry(R * 1.45, R * 2.3, 160, 1), new THREE.ShaderMaterial({
-      uniforms: { tRing: { value: rt }, uRingR: { value: ringR }, uSunPos: VIS_SUN.pos, uSunCol: VIS_SUN.col, uR: shared.uR },
+      name: 'vis:aneis', uniforms: { tRing: { value: rt }, uRingR: { value: ringR }, uSunPos: VIS_SUN.pos, uSunCol: VIS_SUN.col, uR: shared.uR },
       vertexShader: RING_VS, fragmentShader: RING_FS, transparent: true, depthWrite: false, side: THREE.DoubleSide,
     }));
     ring.rotation.x = Math.PI / 2 + p.tilt; ring.renderOrder = -1; g.add(ring);
@@ -4174,14 +4280,13 @@ gl_FragColor=vec4(vC*(core+sp*0.55)*(1.0-smoothstep(0.85,1.0,r2)),1.0);
 #include <tonemapping_fragment>
 #include <colorspace_fragment>
 }`;
-const SKY_CACHE = new Map();
 function skyGalaxyFrame(seedF) {
   const r = mulberry32(((seedF * 1000) | 0) ^ 0x5eed), u = r() * 2 - 1, t = r() * TAU, s = Math.sqrt(1 - u * u);
   const gN = new V3(s * Math.cos(t) * 0.8, u * 0.5 + Math.sign(u || 1) * 0.6, s * Math.sin(t) * 0.8).normalize();
   const gC = new V3(1, 0, 0).cross(gN).normalize().applyAxisAngle(gN, r() * TAU);
   return { r, gN, gC };
 }
-function bakeSky(seedF, c1, c2, size, F) {
+function skyBakeMat(seedF, c1, c2, F) {
   const r = F.r, norm = c => { const m = Math.max(c.r, c.g, c.b, 1e-3); return c.clone().multiplyScalar(1 / m); };
   const n1 = norm(c1), n2 = norm(c2), n3 = norm(n1.clone().lerp(n2, 0.5).offsetHSL(0.5, 0, 0));
   const gal = [], galP = [];
@@ -4191,17 +4296,52 @@ function bakeSky(seedF, c1, c2, size, F) {
     gal.push(new THREE.Vector4(d.x, d.y, d.z, sz));
     galP.push(new THREE.Vector4(0.2 + r() * 0.8, r() * TAU, r() < 0.3 ? 0 : 0.6 + r() * 0.8, (hero ? 0.32 : 0.1 + r() * 0.22) * (0.5 / Math.sqrt(sz / 0.01))));
   }
-  const rt = new THREE.WebGLCubeRenderTarget(size, { type: THREE.UnsignedByteType, colorSpace: THREE.SRGBColorSpace, generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
-  const sc = new THREE.Scene(), mat = new THREE.ShaderMaterial({
-    uniforms: { c1: { value: n1 }, c2: { value: n2 }, c3: { value: n3 }, seed: { value: seedF % 37 }, gN: { value: F.gN }, gC: { value: F.gC }, gal: { value: gal }, galP: { value: galP } },
+  return new THREE.ShaderMaterial({
+    name: 'vis:forno_ceu', uniforms: { c1: { value: n1 }, c2: { value: n2 }, c3: { value: n3 }, seed: { value: seedF % 37 }, gN: { value: F.gN }, gC: { value: F.gC }, gal: { value: gal }, galP: { value: galP } },
     vertexShader: SKY_VS, fragmentShader: SKY_BAKE_FS, side: THREE.BackSide, depthTest: false, depthWrite: false,
   });
-  const box = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), mat); sc.add(box);
-  const cc = new THREE.CubeCamera(0.1, 10, rt), ac = renderer.autoClear; renderer.autoClear = true;
-  cc.update(renderer, sc); renderer.autoClear = ac;
-  box.geometry.dispose(); mat.dispose();
-  return rt;
 }
+const SKY_RT_OPT = { type: THREE.UnsignedByteType, colorSpace: THREE.SRGBColorSpace, generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false };
+const SKY_BOX = new THREE.BoxGeometry(2, 2, 2), SKY_GEO = new THREE.SphereGeometry(45000, 32, 16), SKY_LO = 64;
+// Cache do céu por sistema (2: o atual e o anterior/destino). Cada entrada guarda o cubemap (64 px na hora,
+// depois o definitivo em faixas pela fila), o material de forno e as estrelas já geradas.
+const SKY_CACHE = new Map();
+function skyEntry(seedF, c1, c2) {
+  const size = QUALITY === 'alta' ? 1024 : 512, key = [seedF.toFixed(4), c1.getHexString(), c2.getHexString(), size].join(':');
+  let e = SKY_CACHE.get(key);
+  if (e) { SKY_CACHE.delete(key); SKY_CACHE.set(key, e); return e; }
+  const F = skyGalaxyFrame(seedF), sc = new THREE.Scene(), mat = skyBakeMat(seedF, c1, c2, F);
+  sc.add(new THREE.Mesh(SKY_BOX, mat));
+  const cc = new THREE.CubeCamera(0.1, 10, null); cc.coordinateSystem = renderer.coordinateSystem; cc.updateCoordinateSystem(); cc.updateMatrixWorld(true);
+  e = { key, size, seedF, F, sc, mat, cc, u: { value: null }, lo: null, full: null, job: null, ready: false, pref: false, gen: -1, stars: null };
+  SKY_CACHE.set(key, e);
+  while (SKY_CACHE.size > 2) { const [k, o] = SKY_CACHE.entries().next().value; SKY_CACHE.delete(k); skyFree(o); }
+  return e;
+}
+function skyFree(e) {
+  if (e.job) VisJobs.cancel(e.job);
+  if (e.lo) e.lo.dispose(); if (e.full) e.full.dispose(); if (e.mat) e.mat.dispose();
+  if (e.stars) for (const p of e.stars) { p.removeFromParent(); p.geometry.dispose(); p.material.dispose(); }
+  e.lo = e.full = e.job = e.mat = e.stars = null; e.ready = false;
+}
+function skyRenderFace(rt, i, e) { const prev = renderer.getRenderTarget(), ac = renderer.autoClear; renderer.autoClear = true; renderer.setRenderTarget(rt, i); renderer.render(e.sc, e.cc.children[i]); renderer.setRenderTarget(prev); renderer.autoClear = ac; }
+function skyBakeLo(e) {
+  if (e.ready || e.lo) return;
+  e.lo = new THREE.WebGLCubeRenderTarget(SKY_LO, SKY_RT_OPT);
+  for (let i = 0; i < 6; i++) skyRenderFace(e.lo, i, e);
+  e.u.value = e.lo.texture;
+}
+function skyQueue(e) {
+  if (e.ready || e.job) return;
+  const S = e.size, rt = e.full = new THREE.WebGLCubeRenderTarget(S, SKY_RT_OPT), ps = [];
+  for (let i = 0; i < 6; i++) ps.push({ rt, w: S, h: S, cost: 1.1, mip: false, run: () => skyRenderFace(rt, i, e) });
+  e.job = VisJobs.add(new VisBakeJob(ps, () => e.gen === VisJobs.gen ? -1 : e.pref ? 5e8 : 3e9, () => {
+    e.ready = true; e.job = null; e.u.value = rt.texture;
+    if (e.lo) { e.lo.dispose(); e.lo = null; }
+    e.mat.dispose(); e.mat = null; e.sc.clear(); // o material de forno não é mais necessário
+  }));
+}
+function skyPrefetch(seedF, c1, c2) { const e = skyEntry(seedF, c1, c2); if (e.ready) return; if (e.gen !== VisJobs.gen) e.pref = true; skyQueue(e); }
 function starLayer(n, F, rng, sizeA, sizeB, briA, briB, spikes) {
   const pos = new Float32Array(n * 3), col = new Float32Array(n * 3), sz = new Float32Array(n * 2);
   const temps = [[0.62, 0.74, 1.0], [0.8, 0.86, 1.0], [1.0, 0.98, 0.95], [1.0, 0.9, 0.72], [1.0, 0.74, 0.5], [1.0, 0.6, 0.42]];
@@ -4215,24 +4355,30 @@ function starLayer(n, F, rng, sizeA, sizeB, briA, briB, spikes) {
   }
   const gg = new THREE.BufferGeometry();
   gg.setAttribute('position', new THREE.BufferAttribute(pos, 3)); gg.setAttribute('aCol', new THREE.BufferAttribute(col, 3)); gg.setAttribute('aSz', new THREE.BufferAttribute(sz, 2));
-  const pts = new THREE.Points(gg, new THREE.ShaderMaterial({ uniforms: { uT: VIS_TIME, uPR: VIS_PR }, vertexShader: STAR_VS, fragmentShader: spikes ? STAR_SPIKE_FS : STAR_FS, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+  const pts = new THREE.Points(gg, starMat(spikes));
   pts.renderOrder = -9; pts.frustumCulled = false; return pts;
 }
+function starMat(spikes) { return new THREE.ShaderMaterial({ name: spikes ? 'vis:estrelas_raios' : 'vis:estrelas', uniforms: { uT: VIS_TIME, uPR: VIS_PR }, vertexShader: STAR_VS, fragmentShader: spikes ? STAR_SPIKE_FS : STAR_FS, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }); }
+function skyMat(u) { return new THREE.ShaderMaterial({ name: 'vis:ceu', uniforms: { tSky: u }, vertexShader: SKY_VS, fragmentShader: SKY_FS, side: THREE.BackSide, depthWrite: false }); }
 function buildSpaceSky(seedF, c1, c2) {
-  const g = new THREE.Group(), F = skyGalaxyFrame(seedF), size = QUALITY === 'alta' ? 1024 : 512;
-  const key = [seedF.toFixed(4), c1.getHexString(), c2.getHexString(), size].join(':');
-  let rt = SKY_CACHE.get(key);
-  if (!rt) {
-    rt = bakeSky(seedF, c1, c2, size, F); SKY_CACHE.set(key, rt);
-    while (SKY_CACHE.size > 2) { const [k, o] = SKY_CACHE.entries().next().value; SKY_CACHE.delete(k); o.dispose(); }
-  } else { SKY_CACHE.delete(key); SKY_CACHE.set(key, rt); }
-  const sky = new THREE.Mesh(new THREE.SphereGeometry(45000, 32, 16), new THREE.ShaderMaterial({ uniforms: { tSky: { value: rt.texture } }, vertexShader: SKY_VS, fragmentShader: SKY_FS, side: THREE.BackSide, depthWrite: false }));
+  const t0 = performance.now(); VisJobs.gen++;
+  const g = new THREE.Group(), e = skyEntry(seedF, c1, c2); e.gen = VisJobs.gen; e.pref = false;
+  if (!e.ready) { skyBakeLo(e); skyQueue(e); }
+  const sky = new THREE.Mesh(SKY_GEO, skyMat(e.u));
   sky.renderOrder = -10; sky.frustumCulled = false; g.add(sky);
-  const rng = mulberry32(((seedF * 1000) | 0) + 77), many = QUALITY === 'alta';
-  g.add(starLayer(many ? 7000 : 4500, F, rng, 1.6, 2.3, 0.12, 0.7, false));
-  g.add(starLayer(many ? 1100 : 800, F, rng, 2.4, 3.6, 0.7, 2.6, false));
-  g.add(starLayer(45, F, rng, 18, 30, 1.6, 4.5, true));
-  return g;
+  if (!e.stars) {
+    const rng = mulberry32(((seedF * 1000) | 0) + 77), many = e.size > 512;
+    e.stars = [starLayer(many ? 7000 : 4500, e.F, rng, 1.6, 2.3, 0.12, 0.7, false), starLayer(many ? 1100 : 800, e.F, rng, 2.4, 3.6, 0.7, 2.6, false), starLayer(45, e.F, rng, 18, 30, 1.6, 4.5, true)];
+  }
+  for (const p of e.stars) g.add(p);
+  visMark('ceu', t0); return g;
+}
+// pré-busca do sistema de destino de um salto (mesmos parâmetros que o SpaceMode usa ao carregar)
+function visPrefetch(gi, si) {
+  if (!VIS_GL2) return;
+  const sys = Universe.system(gi, si), gal = Universe.galaxy(gi), starCol = new THREE.Color(sys.star.cor);
+  skyPrefetch((hash(Universe.seed, gi, si) % 1000) / 37, gal.tint.clone().lerp(starCol, 0.25).multiplyScalar(0.6), gal.tint2.clone().multiplyScalar(0.5));
+  for (const p of sys.detail.planets) planetPrefetch(p);
 }
 
 // Poeira que passa pela câmera (sensação de velocidade)
@@ -4278,10 +4424,10 @@ function shieldMesh(color) {
 //  (o clarão de lente quando se olha para ela fica no Post)
 // =====================================================================
 const SUN_VS = `varying vec3 vO;varying vec3 vW;varying vec3 vN;void main(){vO=position;vec4 w=modelMatrix*vec4(position,1.0);vW=w.xyz;vN=normalize(mat3(modelMatrix)*normal);gl_Position=projectionMatrix*viewMatrix*w;}`;
-const SUN_FS = `uniform vec3 uCol;uniform float uT;varying vec3 vO;varying vec3 vW;varying vec3 vN;
+const SUN_FS = `uniform vec3 uCol;uniform float uT;uniform float uNear;varying vec3 vO;varying vec3 vW;varying vec3 vN;
 ${GLSL_NOISE}
 void main(){
-  vec3 d=normalize(vO);float mu=max(dot(normalize(vN),normalize(cameraPosition-vW)),0.0);
+  vec3 d=normalize(vO);float mu=abs(dot(normalize(vN),normalize(cameraPosition-vW)));
   vec3 q=d*14.0+vec3(0.0,uT*0.05,uT*0.03);
   float w=vnoise(d*4.0+uT*0.02);
   float g1=vnoise(q+w*2.0),g2=vnoise(d*36.0-vec3(uT*0.1,0.0,uT*0.07));
@@ -4289,12 +4435,14 @@ void main(){
   float fac=smoothstep(0.66,0.82,vnoise(d*5.0+vec3(uT*0.015)));
   vec3 hot=mix(uCol,vec3(1.0),0.3);
   vec3 c=mix(uCol*0.8,hot*1.3,cells)*(0.32+0.68*pow(mu,0.45))+hot*fac*0.5*(1.0-mu*0.6);
-  gl_FragColor=vec4(c*1.6,1.0);
+  // de perto (ou por dentro): laranja-avermelhado com a granulação bem marcada, nunca branco chapado
+  vec3 nc=vec3(1.0,0.42,0.13)*(0.35+0.85*cells)*(0.55+0.45*pow(mu,0.45))+vec3(1.0,0.62,0.22)*fac*0.22;
+  gl_FragColor=vec4(mix(c*1.6,nc*0.85,uNear),1.0);
 #include <tonemapping_fragment>
 #include <colorspace_fragment>
 }`;
 const CORONA_VS = `uniform float uSize;uniform float uR;varying vec2 vP;void main(){vP=position.xy*uSize;vec4 c=modelViewMatrix*vec4(0.0,0.0,0.0,1.0);gl_Position=projectionMatrix*(c+vec4(position.xy*uSize*uR,0.0,0.0));}`;
-const CORONA_FS = `uniform vec3 uCol;uniform float uT;uniform float uSize;varying vec2 vP;
+const CORONA_FS = `uniform vec3 uCol;uniform float uT;uniform float uSize;uniform float uNear;varying vec2 vP;
 ${GLSL_NOISE}
 void main(){
   float r=length(vP);if(r<0.97)discard;
@@ -4303,11 +4451,18 @@ void main(){
   float streak=pow(st,2.2)*exp(-x*1.6)*1.5;
   float glow=exp(-x*8.0)*1.0+exp(-x*1.7)*0.24+0.05/(1.0+x*x*1.5);
   float fade=1.0-smoothstep(uSize*0.6,uSize,r);
-  gl_FragColor=vec4(mix(uCol,vec3(1.0),0.3)*(glow+streak)*fade,1.0);
+  gl_FragColor=vec4(mix(mix(uCol,vec3(1.0),0.3),vec3(1.0,0.45,0.15),uNear)*(glow+streak)*fade*(1.0-0.88*uNear),1.0);
 #include <tonemapping_fragment>
 #include <colorspace_fragment>
 }`;
-const SUN_GEO = new THREE.SphereGeometry(1, 64, 32);
+const SUN_GEO = new THREE.SphereGeometry(1, 64, 32), CORONA_GEO = new THREE.PlaneGeometry(2, 2);
+function sunCoreMat(col) { return new THREE.ShaderMaterial({ name: 'vis:estrela', uniforms: { uCol: { value: col }, uT: VIS_TIME, uNear: VIS_SUN.near }, vertexShader: SUN_VS, fragmentShader: SUN_FS, side: THREE.DoubleSide }); }
+function coronaMat(col, sunR) {
+  return new THREE.ShaderMaterial({
+    name: 'vis:coroa', uniforms: { uCol: { value: col }, uT: VIS_TIME, uSize: { value: 7 }, uR: { value: sunR }, uNear: VIS_SUN.near },
+    vertexShader: CORONA_VS, fragmentShader: CORONA_FS, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  });
+}
 function buildSun(starCol, sunR) {
   const g = new THREE.Group(), col = starCol.clone();
   VIS_SUN.pos.value.set(0, 0, 0);
@@ -4317,16 +4472,38 @@ function buildSun(starCol, sunR) {
     const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: starCol, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true })); s.scale.setScalar(sunR * 7); g.add(s);
     return g;
   }
-  const core = new THREE.Mesh(SUN_GEO, new THREE.ShaderMaterial({ uniforms: { uCol: { value: col }, uT: VIS_TIME }, vertexShader: SUN_VS, fragmentShader: SUN_FS }));
+  const core = new THREE.Mesh(SUN_GEO, sunCoreMat(col));
   core.scale.setScalar(sunR); g.add(core);
-  const corona = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
-    uniforms: { uCol: { value: col }, uT: VIS_TIME, uSize: { value: 7 }, uR: { value: sunR } },
-    vertexShader: CORONA_VS, fragmentShader: CORONA_FS,
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-  }));
+  const corona = new THREE.Mesh(CORONA_GEO, coronaMat(col, sunR));
   corona.frustumCulled = false; corona.renderOrder = -4; g.add(corona);
   g.userData.core = core; g.userData.corona = corona;
   return g;
+}
+
+// =====================================================================
+//  PRÉ-COMPILAÇÃO dos programas (uma vez, na tela de título): cada variante de material é desenhada
+//  num alvo 4×4 dentro da própria cena do espaço (mesmas luzes = mesma chave de programa do three.js),
+//  para que nenhum salto ou combate compile shader no meio do jogo. Os materiais ficam vivos de propósito
+//  (descartá-los liberaria os programas).
+// =====================================================================
+const VIS_WARM = { done: false, keep: [], extra: [] };
+function visWarmup(scene, cam) {
+  if (!VIS_GL2 || VIS_WARM.done) return; VIS_WARM.done = true;
+  const t0 = performance.now(), g = new THREE.Group(), keep = VIS_WARM.keep, put = o => { o.frustumCulled = false; o.visible = true; o.traverse(c => { c.frustumCulled = false; if (c.material) keep.push(c.material); }); g.add(o); };
+  const se = SKY_CACHE.size ? [...SKY_CACHE.values()].pop() : null, pe = PL_CACHE.size ? [...PL_CACHE.values()].pop() : null;
+  if (pe) for (const q of ['alta', 'media']) put(plMakeGroup({ radius: 1, tilt: 0.2, rings: true, seed: 7, biome: 'oceano', pos: new V3() }, Object.assign({}, pe, { P: Object.assign({}, pe.P, { clouds: true }), u: { alb: pe.u.alb, nrm: pe.u.nrm, cld: pe.u.nrm } }), q));
+  if (se) put(new THREE.Mesh(SKY_GEO, skyMat(se.u)));
+  const sp = new THREE.Points(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute([0, 0, -5], 3)), starMat(false));
+  sp.geometry.setAttribute('aCol', new THREE.Float32BufferAttribute([0, 0, 0], 3)); sp.geometry.setAttribute('aSz', new THREE.Float32BufferAttribute([1, 0], 2));
+  put(sp); put(new THREE.Points(sp.geometry, starMat(true)));
+  put(new THREE.Mesh(SUN_GEO, sunCoreMat(new THREE.Color(1, 1, 1)))); put(new THREE.Mesh(CORONA_GEO, coronaMat(new THREE.Color(1, 1, 1), 1)));
+  put(shieldMesh(0xffffff)); put(buildDust(4, 10, 0xffffff, 1, 0));
+  for (const o of VIS_WARM.extra) put(o);
+  g.position.copy(cam.position); scene.add(g);
+  const rt = new THREE.WebGLRenderTarget(4, 4, { depthBuffer: true }), prev = renderer.getRenderTarget();
+  renderer.setRenderTarget(rt); renderer.render(scene, cam); renderer.setRenderTarget(prev);
+  scene.remove(g); rt.dispose();
+  VIS_STATS.warmMs = +(performance.now() - t0).toFixed(1);
 }
 
 // =====================================================================
@@ -7080,8 +7257,6 @@ const G = {
     this.enterSpace({ type: 'station' }); this.save(); requestLock(); this.invuln = 3;
     const sys = Universe.galaxy(0).systems[0];
     setTimeout(() => this.msg(`Capitão, a nave está inteira. Na maior parte. Estamos em ${sys.nome}, ao lado do Porto Livre.`, 'info'), 300);
-    setTimeout(() => { if (this.state === 'space') this.msg('Mercantes (brancos no radar) carregam carga valiosa. Atacá-los aumenta sua notoriedade ★.', 'info'); }, Touch.enabled ? 5000 : 4000);
-    setTimeout(() => this.state === 'space' && this.msg(Touch.enabled ? 'Dica: aponte para um planeta para ver o nome. Botões de pousar e atracar aparecem embaixo quando você chega perto.' : 'Dica: T seleciona alvos, M abre o mapa, L pousa perto de planetas, F atraca na estação.', 'info'), Touch.enabled ? 10000 : 8500);
   },
   continueGame() {
     Sfx.unlock(); Touch.fullscreen(); $('sTitle').classList.add('hidden'); Universe.setSeed(this.d.seed); this.invuln = 3; Bus.emit('save:ready', this.d);
@@ -7286,7 +7461,7 @@ const Post = {
     if (this.m) return;
     this.qScene = new THREE.Scene(); this.qCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
     this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2)); this.quad.frustumCulled = false; this.qScene.add(this.quad);
-    const mk = (fs, u, extra) => new THREE.ShaderMaterial(Object.assign({ vertexShader: POST_VS, fragmentShader: fs, uniforms: u, depthTest: false, depthWrite: false }, extra || {}));
+    const mk = (fs, u, extra) => new THREE.ShaderMaterial(Object.assign({ name: 'vis:pos', vertexShader: POST_VS, fragmentShader: fs, uniforms: u, depthTest: false, depthWrite: false }, extra || {}));
     const sc = () => ({ tA: { value: null }, tB: { value: null }, uMix: { value: 0 } });
     this.m = {
       pre: mk(POST_PRE_FS, Object.assign(sc(), { uTex: { value: new THREE.Vector2() }, uThr: { value: 1 }, uKnee: { value: 0.5 } }), { toneMapped: false }),
@@ -7320,6 +7495,8 @@ const Post = {
       this.bl.push({ w, h, rt: new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, depthBuffer: false, stencilBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false }) });
     }
     const c = this.m.comp; c.defines = q === 'alta' ? { CA: 1 } : {}; c.needsUpdate = true;
+    if (!this.m.alt) { this.m.alt = c.clone(); this.m.alt.uniforms = c.uniforms; this.m.alt.name = 'vis:pos_alt'; }
+    this.m.alt.defines = q === 'alta' ? {} : { CA: 1 }; this.m.alt.needsUpdate = true;
     c.uniforms.uGrain.value = q === 'alta' ? 0.007 : 0;
     return true;
   },
@@ -7343,6 +7520,7 @@ const Post = {
   draw(sA, cA, sB, cB, t) {
     const now = performance.now(), dt = Math.min(0.1, (now - (this.last || now)) / 1000); this.last = now;
     VIS_TIME.value = (now / 1000) % 4000;
+    VisJobs.tick(); // fatias do forno de texturas (planetas/céu) antes da cena
     const R = renderer;
     if (this.off || !this.supported() || !this.ensure()) {
       R.setRenderTarget(null);
@@ -7356,6 +7534,9 @@ const Post = {
       R.setRenderTarget(this.rtB); R.render(sB, cB); this.rtBUsed = now;
     } else if (this.rtB && now - this.rtBUsed > 20000) { this.rtB.dispose(); this.rtB = null; }
     const L = this.mixLook(sA, sB, t), M = this.m, bl = this.bl, tB = sB ? this.rtB.texture : this.rtA.texture, mix = sB ? t : 0;
+    // perto da estrela: menos bloom, limiar mais alto, sem clarão e exposição contida (a tela nunca estoura em branco)
+    const nr = this.sunNear(t >= 0.5 && sB ? sB : sA, t >= 0.5 && cB ? cB : cA); VIS_SUN.near.value = nr;
+    if (nr > 0) { L.str *= 1 - 0.85 * nr; L.thr += 1.2 * nr; L.flare *= 1 - nr; for (let i = 0; i < 3; i++) L.gain[i] *= 1 - 0.22 * nr; }
     // bloom: limiar suave + cadeia de redução/ampliação
     const pu = M.pre.uniforms; pu.tA.value = this.rtA.texture; pu.tB.value = tB; pu.uMix.value = mix;
     pu.uTex.value.set(1 / this.W, 1 / this.H); pu.uThr.value = L.thr; pu.uKnee.value = L.knee;
@@ -7369,9 +7550,14 @@ const Post = {
     const cu = M.comp.uniforms; cu.tA.value = this.rtA.texture; cu.tB.value = tB; cu.uMix.value = mix; cu.tBloom.value = bl[0].rt.texture;
     cu.uStr.value = L.str * 0.3; cu.uSat.value = L.sat; cu.uVig.value = L.vig; cu.uAsp.value = this.W / this.H;
     cu.uGain.value.set(L.gain[0], L.gain[1], L.gain[2]); cu.uLift.value.set(L.lift[0], L.lift[1], L.lift[2]);
+    if (!this.altDone) { // compila a outra variante da composição (troca automática de qualidade) num pixel só
+      this.altDone = true; R.setScissorTest(true); R.setScissor(0, 0, 1, 1); this.pass(M.alt, null); R.setScissorTest(false);
+    }
     this.pass(M.comp, null);
     R.autoClear = ac;
   },
+  // 0 longe da estrela … 1 a menos de 2 raios do centro (só no espaço, onde a estrela é um objeto)
+  sunNear(scene, cam) { const s = scene.userData.sun; if (!s || s.dir || !s.size) return 0; return 1 - smooth(2.0, 7.0, cam.position.distanceTo(s.pos) / s.size); },
   // clarão de lente: posição da estrela na tela + oclusão (planetas no espaço, relevo na superfície)
   updateFlare(scene, cam, dt, L) {
     const s = scene.userData.sun, cu = this.m.comp.uniforms; let target = 0, rad = 0.01;
@@ -7444,20 +7630,33 @@ if (typeof Projectiles === 'function' && Projectiles.prototype.mesh) {
 }
 // Onda de choque das explosões: troca o anel chapado do FX por um disco com borda luminosa e miolo esmaecido
 // (mantém .color e .opacity, que o FX continua animando)
+function postShockMat() {
+  const m = new THREE.ShaderMaterial({
+    name: 'vis:onda', uniforms: { uC: { value: new THREE.Color(0xffc080) }, uO: { value: 0 } },
+    vertexShader: 'varying vec2 vP;void main(){vP=position.xy;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}',
+    fragmentShader: 'uniform vec3 uC;uniform float uO;varying vec2 vP;void main(){float r=length(vP);if(r>1.0)discard;float e=exp(-pow((r-0.84)/0.075,2.0));float i=smoothstep(0.15,0.84,r)*(1.0-smoothstep(0.84,1.0,r));gl_FragColor=vec4(uC*(e*1.7+i*0.3)*uO*1.6,1.0);\n#include <tonemapping_fragment>\n#include <colorspace_fragment>\n}',
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+  });
+  m.color = m.uniforms.uC.value; return m;
+}
 if (typeof FX === 'object' && FX.rings && FX.rings.length && VIS_GL2) {
   const geo = new THREE.PlaneGeometry(2, 2);
   for (const r of FX.rings) {
-    const m = new THREE.ShaderMaterial({
-      uniforms: { uC: { value: new THREE.Color(0xffc080) }, uO: { value: 0 } },
-      vertexShader: 'varying vec2 vP;void main(){vP=position.xy;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}',
-      fragmentShader: 'uniform vec3 uC;uniform float uO;varying vec2 vP;void main(){float r=length(vP);if(r>1.0)discard;float e=exp(-pow((r-0.84)/0.075,2.0));float i=smoothstep(0.15,0.84,r)*(1.0-smoothstep(0.84,1.0,r));gl_FragColor=vec4(uC*(e*1.7+i*0.3)*uO*1.6,1.0);\n#include <tonemapping_fragment>\n#include <colorspace_fragment>\n}',
-      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
-    });
-    m.color = m.uniforms.uC.value;
-    r.geometry = geo; r.material = m;
+    const m = postShockMat(); r.geometry = geo; r.material = m;
     r.onBeforeRender = () => { m.uniforms.uO.value = m.opacity; };
   }
+  // pré-aquecimento: a onda e o material de tiro de energia também compilam na tela de título
+  VIS_WARM.extra.push(new THREE.Mesh(geo, postShockMat()), new THREE.Mesh(G_BOX, new THREE.MeshBasicMaterial({ color: 0xff4040, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false })));
 }
+// pré-compila os shaders na primeira carga do espaço (título) e pré-busca o destino quando o salto começa a carregar
+Bus.on('space:load', m => { Post.prefKey = ''; if (!VIS_WARM.done) visWarmup(m.scene, camera); });
+Bus.on('space:update', m => {
+  const r = G.d && G.d.route;
+  if (!m.jump || !r) return;
+  const k = r.g + ':' + r.s;
+  if (k !== Post.prefKey) { Post.prefKey = k; try { visPrefetch(r.g, r.s); } catch (e) { console.warn('[Visual] pré-busca do salto falhou', e); } }
+});
+Post.stats = VIS_STATS; Post.jobs = VisJobs; Post.caches = { planetas: PL_CACHE, ceu: SKY_CACHE };
 G.post = Post; // atalho de depuração (CORSARIO.G.post)
 
 // =====================================================================
@@ -12149,7 +12348,7 @@ body.touch #misTrk .tx,body.touch #misTrk .mini,body.touch #misTrk .th b{display
 #misDebt .db i{display:block;height:100%;background:linear-gradient(90deg,#ffcf5a,#8dff7a)}
 #misDebt .late{color:#ff5a4a;animation:misBlink 1s steps(2) infinite}
 #misDebt .ok{color:#8dff7a}
-body.touch #misDebt{right:10px;top:111px;bottom:auto;width:auto;font-size:9px;opacity:.9;line-height:1.25}
+body.touch #misDebt{right:10px;top:109px;bottom:auto;width:auto;font-size:9px;opacity:.9;line-height:1.25;white-space:nowrap}
 body.touch #misDebt b{font-size:9.5px}
 body.touch #misDebt .db{display:none}
 #misComms{position:absolute;left:16px;bottom:172px;width:440px;display:flex;gap:10px;align-items:flex-start;background:linear-gradient(90deg,rgba(6,10,18,.88),rgba(6,10,18,.55));border:1px solid var(--cc,#ffb454);border-left-width:3px;border-radius:6px;padding:7px 10px;opacity:0;transform:translateX(-14px);transition:opacity .25s,transform .25s;pointer-events:none}
@@ -12159,13 +12358,14 @@ body.touch #misDebt .db{display:none}
 #misComms .cn small{font-weight:normal;opacity:.6;letter-spacing:.5px;margin-left:6px}
 #misComms .ct{font-size:13px;line-height:1.38;color:#f4ecdc;margin-top:3px;font-family:"Segoe UI",Roboto,Arial,sans-serif}
 #misComms .ct span{opacity:0}
-body.touch #misComms{left:50%;bottom:auto;top:66px;width:330px;margin-left:-165px;padding:4px 7px;gap:7px}
-body.touch #misComms canvas{width:34px;height:42px}
-body.touch #misComms .cn{font-size:9px}
-body.touch #misComms .ct{font-size:10.5px;line-height:1.3;margin-top:1px}
+body.touch #misComms{left:58px;bottom:auto;top:var(--ctop,152px);width:226px;padding:3px 6px;gap:5px;align-items:center;background:linear-gradient(90deg,rgba(6,10,18,.78),rgba(6,10,18,.4))}
+body.touch #misComms canvas{width:24px;height:30px;border-radius:3px}
+body.touch #misComms .cn{font-size:8.5px;letter-spacing:1px}
+body.touch #misComms .cn small{display:none}
+body.touch #misComms .ct{font-size:10px;line-height:1.25;margin-top:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 #misBanner{position:absolute;left:50%;top:20%;transform:translate(-50%,-12px) scale(.96);text-align:center;opacity:0;transition:opacity .35s,transform .35s;pointer-events:none;white-space:nowrap}
 #misBanner.on{opacity:1;transform:translate(-50%,0) scale(1)}
-#misBanner .bt{font:700 30px "Trebuchet MisStage","Segoe UI",sans-serif;letter-spacing:7px;color:var(--bc,#ffd36a);text-shadow:0 0 18px var(--bc),0 0 3px #000}
+#misBanner .bt{font:700 30px "Trebuchet MS","Segoe UI",sans-serif;letter-spacing:7px;color:var(--bc,#ffd36a);text-shadow:0 0 18px var(--bc),0 0 3px #000}
 #misBanner .bs{font-size:14px;color:#f4ecdc;margin-top:4px;letter-spacing:1px}
 #misBanner .br{font-size:18px;color:#8dff7a;margin-top:4px;text-shadow:0 0 8px rgba(0,0,0,.8)}
 body.touch #misBanner{top:37%}
@@ -12189,7 +12389,7 @@ body.touch .mk.mis i{width:13px;height:13px;left:-6px;top:-6px}
 #misDlg.tcard .box{opacity:0;pointer-events:none}
 #misDlg canvas.pt{width:152px;height:190px;border-radius:6px;border:1px solid var(--dc);flex:none;background:#000}
 #misDlg .tx{flex:1;display:flex;flex-direction:column;min-width:0}
-#misDlg .nm{font:700 16px "Trebuchet MisStage","Segoe UI",sans-serif;letter-spacing:2px;color:var(--dc)}
+#misDlg .nm{font:700 16px "Trebuchet MS","Segoe UI",sans-serif;letter-spacing:2px;color:var(--dc)}
 #misDlg .pp{font-size:11.5px;opacity:.6;letter-spacing:1px;margin-top:1px}
 #misDlg .say{font-size:19px;line-height:1.45;margin-top:8px;color:#f4ecdc;flex:1}
 #misDlg .say span{opacity:0}
@@ -12197,15 +12397,15 @@ body.touch .mk.mis i{width:13px;height:13px;left:-6px;top:-6px}
 #misDlg .opt{display:inline-flex;align-items:center;gap:8px;background:linear-gradient(#2c2117,#1a140e);border:1px solid var(--amber);color:#ffd9a0;padding:9px 14px;border-radius:6px;font-size:15px;min-height:44px;cursor:pointer;max-width:100%}
 #misDlg .opt:hover{background:#3e2c18;color:#fff}
 #misDlg .opt b{color:var(--amber);font-family:Consolas,monospace}
-#misDlg .nx{align-self:flex-end;color:var(--dc);font-size:13px;opacity:0;animation:misBlink 1s steps(2) infinite;letter-spacing:1px}
-#misDlg .nx.on{opacity:1}
-#misDlg .skip{position:absolute;top:calc(10vh + 12px);right:18px;font-size:12px;letter-spacing:2px;color:rgba(255,220,180,.75);border:1px solid rgba(255,180,84,.4);background:rgba(8,12,20,.6);padding:8px 14px;border-radius:5px;opacity:0;transition:opacity .4s}
+#misDlg .nx{align-self:flex-end;color:var(--dc);font-size:13px;visibility:hidden;letter-spacing:1px}
+#misDlg .nx.on{visibility:visible;animation:misBlink 1s steps(2) infinite}
+#misDlg .skip{position:absolute;top:calc(10vh + 12px);right:18px;font-size:12px;letter-spacing:2px;color:rgba(255,220,180,.75);border:1px solid rgba(255,180,84,.4);background:rgba(8,12,20,.6);padding:0 16px;min-height:44px;min-width:96px;display:flex;align-items:center;justify-content:center;border-radius:5px;opacity:0;transition:opacity .4s}
 #misDlg.show .skip{opacity:1}
 #misDlg .tag{position:absolute;top:calc(10vh + 14px);left:18px;font:12px Consolas,monospace;letter-spacing:3px;color:var(--dc);opacity:0;transition:opacity .4s;background:rgba(0,0,0,.6);padding:4px 9px;border-radius:4px;border-left:2px solid var(--dc)}
 #misDlg.show .tag{opacity:.85}
 #misDlg .cardx{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;pointer-events:none;opacity:0;transition:opacity .6s;background:radial-gradient(ellipse at center,rgba(0,0,0,.62) 0%,rgba(0,0,0,.35) 45%,rgba(0,0,0,0) 75%)}
 #misDlg.tcard .cardx{opacity:1}
-#misDlg .cardx .ct{font:700 46px "Trebuchet MisStage","Segoe UI",sans-serif;letter-spacing:12px;color:#ffd36a;text-shadow:0 0 30px rgba(255,170,60,.7),0 0 4px #000;text-align:center;padding:0 20px}
+#misDlg .cardx .ct{font:700 46px "Trebuchet MS","Segoe UI",sans-serif;letter-spacing:12px;color:#ffd36a;text-shadow:0 0 30px rgba(255,170,60,.7),0 0 4px #000;text-align:center;padding:0 20px}
 #misDlg .cardx .cl{width:min(520px,70vw);height:2px;margin:14px 0;background:linear-gradient(90deg,transparent,#ffd36a,transparent)}
 #misDlg .cardx .cs{font-size:18px;letter-spacing:4px;color:#f4ecdc;text-align:center;padding:0 30px;text-shadow:0 0 6px #000}
 @media (max-height:520px){
@@ -12216,8 +12416,8 @@ body.touch .mk.mis i{width:13px;height:13px;left:-6px;top:-6px}
  #misDlg .pp{font-size:10px}
  #misDlg .say{font-size:14px;line-height:1.38;margin-top:4px}
  #misDlg .opts{gap:6px;margin-top:5px}
- #misDlg .opt{font-size:13px;padding:6px 11px;min-height:40px}
- #misDlg .skip{top:calc(6vh + 6px);right:10px;padding:7px 12px}
+ #misDlg .opt{font-size:13px;padding:6px 11px;min-height:44px}
+ #misDlg .skip{top:calc(6vh + 6px);right:10px;padding:0 14px;min-height:44px}
  #misDlg .tag{top:calc(6vh + 10px);left:12px;font-size:10px}
  #misDlg .cardx .ct{font-size:28px;letter-spacing:7px}
  #misDlg .cardx .cs{font-size:13px;letter-spacing:2px}
@@ -12244,7 +12444,7 @@ body.touch .mk.mis i{width:13px;height:13px;left:-6px;top:-6px}
 .mstory .so{font-size:12.5px;opacity:.88}
 .dvbox{display:flex;gap:16px;align-items:flex-start}
 .dvbox img{width:110px;height:138px;border-radius:6px;border:1px solid rgba(255,207,90,.6);flex:none}
-.dvbig{font:600 30px "Trebuchet MisStage",sans-serif;color:#ffcf5a;letter-spacing:1px}
+.dvbig{font:600 30px "Trebuchet MS",sans-serif;color:#ffcf5a;letter-spacing:1px}
 .dvbar{height:12px;background:rgba(255,255,255,.08);border-radius:6px;overflow:hidden;margin:6px 0}
 .dvbar i{display:block;height:100%;background:linear-gradient(90deg,#ff8a3a,#ffcf5a,#8dff7a)}
 .mlog .row{display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid rgba(255,255,255,.06);padding:4px 0;font-size:13px}
@@ -12300,6 +12500,12 @@ const MisUI = {
     b.style.borderColor = '#ff5ad8'; b.style.color = '#ffb0ec';
     $('tTop').appendChild(b); this.el.tMisRoute = b; try { Touch.bindBtn(b); } catch (e) { console.warn(e); }
   },
+  placeComms() {
+    const c = this.el.misComms, t = this.el.misTrk; if (!c || !t) return;
+    if (!document.body.classList.contains('touch')) { c.style.removeProperty('--ctop'); return; }
+    const r = t.getBoundingClientRect(), top = r.height > 4 ? Math.round(r.bottom + 6) : 100;
+    if (this._ctop !== top) { this._ctop = top; c.style.setProperty('--ctop', top + 'px'); }
+  },
   place() {
     const t = this.el.misTrk, m = $('msgs'); if (!t || !m) return;
     if (document.body.classList.contains('touch')) { t.style.top = ''; return; }
@@ -12333,9 +12539,10 @@ const MisComms = {
   q: [], cur: null, g: null, ptT: 0, t: 0,
   say(who, text, o = {}) {
     if (!text) return;
-    this.q.push({ who, text: MIS.fill(text, o.vars || Missions.liveVars()), nome: o.nome, dur: o.dur, t0: G.time, keep: !!o.keep });
+    this.q.push({ who, text: MIS.fill(text, o.vars || Missions.liveVars()), nome: o.nome, dur: o.dur, t0: G.time, keep: !!o.keep, ctx: this.ctx() });
     if (this.q.length > 5) this.q.splice(0, this.q.length - 5);
   },
+  ctx() { const d = G.d; return d ? `${d.g}-${d.s}-${G.mode && G.mode.isSurface ? 'p' + G.surface.pi : 'e'}` : ''; },
   drop() { this.q = this.q.filter(c => c.keep); if (this.cur && !this.cur.keep) { this.cur = null; const e = MisUI.el.misComms; if (e) e.classList.remove('on'); } }, // troca de cena: falas pendentes perdem o contexto
   clear() { this.q.length = 0; this.cur = null; const e = MisUI.el.misComms; if (e) e.classList.remove('on'); },
   tick(dt) {
@@ -12343,7 +12550,8 @@ const MisComms = {
     if (G.state !== 'space' && G.state !== 'surface') return;
     this.t += dt;
     if (!this.cur) {
-      while (this.q.length && !this.q[0].keep && G.time - this.q[0].t0 > 25) this.q.shift(); // fala velha perde o sentido
+      const cx = this.ctx();
+      while (this.q.length && !this.q[0].keep && (G.time - this.q[0].t0 > 25 || this.q[0].ctx !== cx)) this.q.shift(); // fala velha ou de outro lugar perde o sentido
       if (!this.q.length) return;
       const c = this.cur = this.q.shift(), C = MIS_CAST[c.who] || MIS_CAST.capanga; c.typed = 0; c.hold = 0;
       this.g = this.g || E.querySelector('canvas').getContext('2d');
@@ -12353,6 +12561,7 @@ const MisComms = {
       MIS.sfx(() => Sfx.tone('sine', 1500, 1500, 0.05, 0.03));
     }
     const c = this.cur, n = c.text.length; c.typed = Math.min(n, c.typed + dt * 52);
+    if (!c.keep && c.ctx !== this.ctx()) { this.cur = null; E.classList.remove('on'); return; }
     const k = Math.floor(c.typed);
     if (k !== this.shown) { this.shown = k; E.querySelector('.ct').innerHTML = MIS.esc(c.text.slice(0, k)) + '<span>' + MIS.esc(c.text.slice(k)) + '</span>'; }
     this.ptT -= dt;
@@ -12360,7 +12569,7 @@ const MisComms = {
       this.ptT = 1 / 15; const talk = k < n ? 0.35 + 0.65 * Math.abs(Math.sin(this.t * 17 + Math.sin(this.t * 6))) : 0;
       this.g.save(); this.g.scale(0.5, 0.5); MisPortraits.draw(this.g, c.who, { t: this.t, talk, blink: (this.t % 3.7) < 0.12 }); this.g.restore();
     }
-    if (k >= n) { c.hold += dt; if (c.hold > (c.dur || 2.4 + n * 0.035)) { this.cur = null; E.classList.remove('on'); } }
+    if (k >= n) { c.hold += dt; const hold = Touch.enabled ? Math.max(1.4, 4 - n / 52) : (c.dur || 2.4 + n * 0.035); if (c.hold > hold) { this.cur = null; E.classList.remove('on'); } }
   },
 };
 
@@ -12378,7 +12587,8 @@ const MisDlg = {
     });
     addEventListener('keydown', e => {
       if (!this.cur) return;
-      Input.pressed.delete(e.code); // com o diálogo aberto nenhuma tecla vaza para o jogo (esquiva, F, Esc...)
+      Input.pressed.delete(e.code); Input.keys.delete(e.code); // com o diálogo aberto nenhuma tecla vaza para o jogo (esquiva, F, Esc, jetpack)
+      if (e.repeat) return; // segurar a tecla não atropela as falas
       if (e.code === 'Space' || e.code === 'Enter' || e.code === 'NumpadEnter' || e.code === 'KeyF') { e.preventDefault(); this.advance(); }
       else if (/^(Digit|Numpad)[1-4]$/.test(e.code)) this.choose(+e.code.slice(-1) - 1);
       else if (e.code === 'Escape') this.skip();
@@ -12387,13 +12597,23 @@ const MisDlg = {
   // lines: lista de falas; o: { vars, onEnd, force, focus, wait, replay, tag }
   play(lines, o = {}) { this.q.push({ lines: lines.slice(), vars: o.vars || Missions.liveVars(), onEnd: o.onEnd, force: !!o.force, focus: o.focus || null, wait: o.wait || 0, replay: !!o.replay, tag: o.tag || 'TRANSMISSÃO' }); },
   busy() { return !!this.cur || this.q.length > 0; },
+  toRadio(it) {
+    for (const L of it.lines) { if (L.if && !L.if(it.vars)) continue; if (L.fn) L.fn(it.vars); if (L.t && L.w) MisComms.say(L.w, MIS.fill(L.t, it.vars), { vars: it.vars }); }
+    if (it.onEnd) { try { it.onEnd(it.vars); } catch (e) { console.error(e); } }
+  },
+  worldBusy() { // momentos em que nada pode pausar o jogo
+    const A = G.atmosfera, m = G.space;
+    return !!((A && A.x) || G.transitioning || (m && (m.boarding || m.reboot || m.entry || m.jump)));
+  },
   calm() {
-    const m = G.space; if (!m || !m.player || !m.player.alive || m.jump || m.entry) return false;
-    for (const o of m.ships) if (o !== m.player && o.alive && !o.disabled && o.target === m.player && o.pos.distanceTo(m.player.pos) < 1800) return false;
+    const m = G.space; if (!m || !m.player || !m.player.alive || this.worldBusy()) return false;
+    if (G.missileWarn && G.missileWarn.life > 0) return false;
+    // hostil com o jogador na mira: perto (2,6 km) ou cobrador encenado vindo de longe (4,5 km)
+    for (const o of m.ships) if (o !== m.player && o.alive && !o.disabled && o.target === m.player && o.pos.distanceTo(m.player.pos) < (o.misStaged || o.misAmbush ? 4500 : 2600)) return false;
     return true;
   },
   canStart(it) {
-    if (G.transitioning || it.wait > 0) return false;
+    if (it.wait > 0 || this.worldBusy()) return false;
     const st = G.state;
     if (it.replay) return st === 'paused' || st === 'space' || st === 'station';
     if (it.force) return st === 'space' || st === 'station' || st === 'surface';
@@ -12402,7 +12622,10 @@ const MisDlg = {
   tick(dt) {
     if (!this.cur && this.q.length) {
       const it = this.q[0]; it.wait -= dt;
-      if (G.state === 'space' && it.wait <= 0) { it.waited = (it.waited || 0) + dt; if (it.waited > 20) it.force = true; } // não trava a história se os hostis não somem
+      if (G.state === 'space' && it.wait <= 0 && !it.force && !it.replay) {
+        it.waited = (it.waited || 0) + dt; // sem calmaria por muito tempo: conversa sem escolhas vira rádio (não pausa o combate)
+        if (it.waited > 12 && !it.lines.some(L => L.o)) { this.q.shift(); this.toRadio(it); return; }
+      }
       if (this.canStart(it)) this.start(this.q.shift());
     }
     if (!this.cur) return;
@@ -12439,7 +12662,7 @@ const MisDlg = {
     this.cur = it; it.i = -1; it.prev = G.state; it.ctx = null;
     if (G.state === 'station') { $('sStation').classList.add('hidden'); it.ctx = 'station'; }
     else if (G.state === 'paused') { $('sPause').classList.add('hidden'); MisUI.el.sMis.classList.add('hidden'); it.ctx = 'paused'; }
-    G.state = 'dialog'; G.releaseLock(); HUD.show(false); MIS.sfx(() => Sfx.engine(0, false, false));
+    G.state = 'dialog'; G.releaseLock(); HUD.show(false); Input.keys.clear(); Input.pressed.clear(); Input.l = Input.r = false; MIS.sfx(() => Sfx.engine(0, false, false));
     this.el.classList.add('on'); this.el.querySelector('.tag').textContent = it.replay ? 'REPRISE' : it.tag;
     void this.el.offsetWidth; this.el.classList.add('show');
     const m = G.space;
@@ -12640,8 +12863,13 @@ const MisDebt = {
     const pct = (1 - D.bal / D.total) * 100, touch = Touch.enabled;
     const val = touch && D.bal >= 10000 ? (D.bal / 1000).toFixed(1).replace('.', ',') + ' mil' : fmt(D.bal);
     let h = `DÍVIDA <b>₡ ${val}</b>`;
+    if (touch) { // celular: uma linha só
+      if (D.frozen) return h + ' · renegociada';
+      if (D.late > 0) return h + ` · <span class="late">ATRASADA</span>`;
+      return h + ` · ${this.need() > 0 ? 'parcela' : '<span class="ok">paga</span>'} ${MIS.clock(this.left())}`;
+    }
     if (D.frozen) h += '<br><span class="dim">renegociada · sem parcelas</span>';
-    else if (D.late > 0) h += `<br><span class="late">ATRASADA ₡ ${fmt(D.late)}${touch ? '' : ' · cobradores!'}</span>`;
+    else if (D.late > 0) h += `<br><span class="late">ATRASADA ₡ ${fmt(D.late)} · cobradores!</span>`;
     else { const need = this.need(); h += need > 0 ? `<br>parcela ₡ ${fmt(need)} · ${MIS.clock(this.left())}` : `<br><span class="ok">parcela paga</span> · ${MIS.clock(this.left())}`; }
     if (!touch) h += `<div class="db"><i style="width:${pct.toFixed(1)}%"></i></div>`;
     return h;
@@ -12669,8 +12897,9 @@ const MisDebt = {
       }
       h += '</div></div><div style="margin-top:8px">';
       const can = gd.credits, btn = (a, txt, ok) => `<span class="btn ${ok ? '' : 'dis'}" data-a="dPay:${a}">${txt}</span>`;
-      if (D.late > 0) h += btn('late', `PAGAR ATRASADO ₡ ${fmt(D.late)}`, can > 0);
-      if (!D.frozen && MisDebt.need() > 0) h += btn('inst', `PAGAR PARCELA ₡ ${fmt(MisDebt.need())}`, can > 0);
+      const part = (key, nome, v) => can >= v ? btn(key, `PAGAR ${nome} ₡ ${fmt(v)}`, true) : can > 0 ? btn(key, `PAGAR ₡ ${fmt(can)} DO ${nome} (faltam ₡ ${fmt(v - can)})`, true) : btn(key, `${nome} ₡ ${fmt(v)} · sem créditos`, false);
+      if (D.late > 0) h += part('late', 'ATRASADO', D.late);
+      if (!D.frozen && MisDebt.need() > 0) h += part('inst', 'PARCELA', MisDebt.need());
       h += btn('1000', '₡ 1.000', can >= 1000 && D.bal >= 1000) + btn('5000', '₡ 5.000', can >= 5000 && D.bal >= 5000) + btn('25000', '₡ 25.000', can >= 25000 && D.bal >= 25000);
       h += btn('all', `TUDO O QUE TENHO (₡ ${fmt(Math.min(can, D.bal))})`, can > 0);
       if (can >= D.bal) h += `<span class="btn" data-a="dPay:quit" style="border-color:#8dff7a;color:#8dff7a">QUITAR TUDO (₡ ${fmt(D.bal)})</span>`;
@@ -12719,6 +12948,16 @@ function misGuard(s, o) {
     prev.call(this, amt, src, pt);
   };
 }
+// soma o dano do jogador (e aliados) e de terceiros; usado para dar o abate só a quem merece
+function misTrack(s) {
+  const prev = s.damage; s._mp = 0; s._mo = 0;
+  s.damage = function (amt, src, pt) {
+    const h0 = this.hull + Math.max(0, this.shield); prev.call(this, amt, src, pt);
+    const dd = Math.max(0, h0 - this.hull - Math.max(0, this.shield)) || 0;
+    if (src && (src.isPlayer || src.misAlly)) this._mp += dd; else if (src) this._mo += dd;
+  };
+}
+function misPlayerKill(s, src) { return !!(src && (src.isPlayer || src.misAlly)) || (s._mp || 0) >= (s._mo || 0) && (s._mp || 0) > 0; }
 // derruba o reator a 18% do casco (para poder abordar com F)
 function misCaptureGuard(s, story, pre) {
   s.canDisable = true;
@@ -12833,6 +13072,8 @@ const Missions = {
     if (f.noFlee && s.ai) s.ai.fled = true;
     if (f.capture && !f.capital) misCaptureGuard(s, m.story);
     if (f.prot && MIS_PROT[f.prot]) MIS_PROT[f.prot](s, m, st);
+    else s.misStaged = true; // alvo encenado: só briga com o jogador, e as outras naves o ignoram
+    misTrack(s);
     return s;
   },
   // nasce um grupo: o primeiro alvo lidera, as escoltas o seguem em formação
@@ -12850,6 +13091,16 @@ const Missions = {
     if (warp && out.length) MIS.sfx(() => Sfx.jumpBoom());
     return out;
   },
+  ambushSpot(mode, dist) {
+    const P = mode.player.pos, pat = mode.ships.filter(o => o.alive && o.faction === 'patrulha'), out = new V3(), best = new V3(); let bs = -1;
+    for (let k = 0; k < 18; k++) {
+      MIS.spot(mode, dist, P, out); let sc = 1e5;
+      for (const o of pat) sc = Math.min(sc, o.pos.distanceTo(out));
+      if (mode.station) sc = Math.min(sc, mode.station.pos.distanceTo(out) + 600);
+      if (sc > bs) { bs = sc; best.copy(out); }
+    }
+    return best;
+  },
   nearest(list, P) { let b = null, bd = 1e12; for (const s of list) if (s && s.alive) { const d = s.pos.distanceToSquared(P); if (d < bd) { bd = d; b = s; } } return b; },
   ensureSpawn(mode) {
     for (const m of this.all()) {
@@ -12863,6 +13114,10 @@ const Missions = {
   objText(m) {
     const st = this.stage(m); if (!st) return { o: '' };
     const H = MisStage[st.k], L = this.locOf(m);
+    if (G.state === 'surface' && !H.surf && !H.anywhere && st.k !== 'orbit') {
+      const base = L && !MIS.here(L) ? (H.far ? H.far(m, st) : `Vá para ${MIS.sysN(L.g, L.s)}`) : (H.far ? H.far(m, st) : H.text(m, st).o);
+      return { o: `Volte à órbita: ${base.charAt(0).toLowerCase() + base.slice(1)}`, h: Touch.enabled ? '' : '[L] subida automática' };
+    }
     if (L && !MIS.here(L) && !(H.anywhere)) {
       const far = H.far ? H.far(m, st) : `Vá para ${MIS.sysN(L.g, L.s)}`;
       return { o: far, h: this.hopHint(L) };
@@ -13075,18 +13330,38 @@ MisStage.kill = {
   far(m, st) { return `${st.label ? 'Encontre ' + st.label : 'Vá caçar'} em ${MIS.sysN(st.g, st.s)}`; },
   spawn(m, st, mode, R) {
     const p = mode.player, c = new V3();
-    if (st.at === 'station' && mode.station) MIS.spot(mode, 1700, mode.station.pos, c);
+    if (st.ambush) c.copy(Missions.ambushSpot(mode, rand(3200, 3900)));
+    else if (st.at === 'station' && mode.station) MIS.spot(mode, 1700, mode.station.pos, c);
     else if (st.near) { p.fwd(c).multiplyScalar(st.near).add(p.pos); c.x += rand(-150, 150); c.y += rand(-60, 60); }
     else MIS.spot(mode, rand(2300, 3100), null, c);
     R.center = c;
-    const ships = Missions.spawnFoes(mode, m, st, c, f => !(f.w > 0), false);
+    const ships = Missions.spawnFoes(mode, m, st, c, f => !(f.w > 0), !!st.ambush);
+    if (st.ambush) for (const s of ships) { s.misAmbush = true; if (s.ai) s.ai.aggroR = Math.max(s.ai.aggroR || 0, 6000); }
     if (st.foes.some((f, i) => !st.dead[i] && f.w > 0)) R.waveT = st.delay || 6;
     const alvo = ships.find(s => s.misRole === 'alvo') || ships[0];
+    R.resp = [];
+    if (st.ambush) { R.barkWait = true; return; } // a provocação sai quando eles chegam perto
     if (alvo && st.bark) { if (st.bark === 'pedagio') MisComms.say('capanga', STORY_LN.pedagio, { nome: 'Cobrador "Pança"' }); else if (MIS_BARKS[st.bark]) MisComms.say('capanga', pickR(MIS_BARKS[st.bark]), { nome: alvo.name }); }
     if (st.zarko) MisComms.say('zarko', STORY_LN.z2);
   },
   tick(m, st, mode, dt) {
-    const R = Missions.rt(m);
+    const R = Missions.rt(m), p = mode.player;
+    if (st.ambush && R.ships && p && p.alive) { // a emboscada vem até o jogador (encenada: nem a zona do porto segura)
+      for (const s of R.ships) {
+        if (!s.alive || s.disabled || !s.ai) continue;
+        s.target = p; if (s.ai.state === 'patrol') s.ai.state = 'attack';
+        const d = s.pos.distanceTo(p.pos);
+        if (R.barkWait && d < 2300) { R.barkWait = false; MisComms.say('capanga', STORY_LN.pedagio, { nome: 'Cobrador "Pança"' }); }
+        if (!R.zoneMsg && d < 1300 && mode.station_safe()) { R.zoneMsg = true; G.msg('Os cobradores não respeitam a zona do porto: defenda-se!', 'warn'); }
+      }
+    }
+    if (R.resp && R.resp.length) for (let k = R.resp.length - 1; k >= 0; k--) { // alvo morto por terceiros volta para o jogador
+      const q = R.resp[k]; q.t -= dt; if (q.t > 0) continue; R.resp.splice(k, 1);
+      if (st.dead[q.i] || !p) continue;
+      p.fwd(MIS.v1); const c = MIS.v2.copy(p.pos).addScaledVector(MIS.v1, rand(1400, 1900)).add(randDir(MIS.v3).multiplyScalar(300)).clone();
+      const sh = Missions.spawnFoes(mode, m, st, c, (f, i) => i === q.i, true);
+      if (sh[0]) { sh[0].target = p; sh[0].misAmbush = !!st.ambush; if (sh[0].ai) { sh[0].ai.state = 'attack'; sh[0].ai.aggroR = Math.max(sh[0].ai.aggroR || 0, 6000); } MisComms.say('capanga', pickR(MIS_BARKS.volta), { nome: sh[0].name }); }
+    }
     if (R.waveT != null) {
       R.waveT -= dt;
       if (R.waveT <= 0) {
@@ -13099,8 +13374,16 @@ MisStage.kill = {
     }
   },
   count(m, st) { let n = 0; st.foes.forEach((f, i) => { if (st.dead[i] && f.count !== false && f.role !== 'escolta') n++; }); st.prog = n; if (n >= st.need) Missions.advance(m); },
-  'ship:destroyed'(m, st, s) { if (!Missions.mine(m, s) || s.misIdx == null) return; st.dead[s.misIdx] = 1; MisStage.kill.count(m, st); },
-  'ship:captured'(m, st, s) { MisStage.kill['ship:destroyed'](m, st, s); },
+  'ship:destroyed'(m, st, s, src) {
+    if (!Missions.mine(m, s) || s.misIdx == null) return;
+    const f = st.foes[s.misIdx], counts = f.count !== false && f.role !== 'escolta';
+    if (counts && !misPlayerKill(s, src)) { // abate de terceiros não paga: o alvo volta
+      const R = Missions.rt(m); (R.resp = R.resp || []).push({ i: s.misIdx, t: 7 });
+      G.msg(`${s.name} caiu, mas não pelas suas mãos. Ele ejetou e vai voltar: o serviço é seu.`, 'warn'); return;
+    }
+    st.dead[s.misIdx] = 1; MisStage.kill.count(m, st);
+  },
+  'ship:captured'(m, st, s) { if (!Missions.mine(m, s) || s.misIdx == null) return; st.dead[s.misIdx] = 1; MisStage.kill.count(m, st); },
   'ship:despawned'(m, st, s) {
     if (!Missions.mine(m, s) || s.disabled || s._misTaking || s.misIdx == null || st.dead[s.misIdx]) return;
     const f = st.foes[s.misIdx];
@@ -13155,21 +13438,36 @@ MisStage.convoy = {
     const c = MIS.spot(mode, rand(2200, 2800), null, new V3()); R.cargo = [];
     const left = st.n - st.kills - st.gone; let lead = null;
     for (let i = 0; i < left; i++) {
-      const s = mode.makeNPC('mula', 'mercante', MIS.v3.copy(c).add(randDir(MIS.v2).multiplyScalar(i ? 70 + i * 40 : 0)), `Cargueiro ${st.kills + st.gone + i + 1}/${st.n} · ${st.trader}`);
-      s.misKey = Missions.key(m); s.misRole = 'comboio'; s.ai.wp.copy(mode.lanePoint()); if (lead) { s.ai.wp.copy(lead.ai.wp); } else lead = s; R.cargo.push(s);
+      const s = MisStage.convoy.cargoShip(m, st, mode, MIS.v3.copy(c).add(randDir(MIS.v2).multiplyScalar(i ? 70 + i * 40 : 0)), st.kills + st.gone + i + 1);
+      if (lead) { s.ai.wp.copy(lead.ai.wp); } else lead = s; R.cargo.push(s);
     }
     const esc = mode.spawnGroup('patrulha', st.esc, c.clone().add(MIS.v1.set(0, 60, 0)), false);
-    for (const s of esc) { s.name = 'Escolta do comboio'; if (s.ai && lead) { s.ai.leader = lead; s.ai.offset.set(rand(-90, 90), rand(20, 60), rand(-90, 90)); } }
+    for (const s of esc) { s.name = 'Escolta do comboio'; s.misStaged = true; if (s.ai && lead) { s.ai.leader = lead; s.ai.offset.set(rand(-90, 90), rand(20, 60), rand(-90, 90)); } }
+    R.repl = [];
     MisComms.say('oficial', pickR(MIS_BARKS.comboio));
+  },
+  cargoShip(m, st, mode, pos, n) {
+    const s = mode.makeNPC('mula', 'mercante', pos, `Cargueiro ${Math.min(n, st.n)}/${st.n} · ${st.trader}`);
+    s.misKey = Missions.key(m); s.misRole = 'comboio'; s.misStaged = true; s.ai.wp.copy(mode.lanePoint()); misTrack(s); return s;
   },
   tick(m, st, mode, dt) {
     const R = Missions.rt(m); if (!R.cargo) return;
+    if (R.repl && R.repl.length && st.left > 20) for (let k = R.repl.length - 1; k >= 0; k--) {
+      R.repl[k] -= dt; if (R.repl[k] > 0) continue; R.repl.splice(k, 1);
+      const ref = R.cargo.find(x => x.alive) || mode.player, c = MIS.v1.copy(ref.pos).add(randDir(MIS.v2).multiplyScalar(220)).clone();
+      const s = MisStage.convoy.cargoShip(m, st, mode, c, st.kills + st.gone + 1); R.cargo.push(s); FX.ring(s.pos, 90, 0x9ad8ff, 1); FX.flash(s.pos, 20000, 0x9ad8ff);
+      G.msg('Um cargueiro reserva do comboio saltou para o lugar do que foi destruído.', 'info');
+    }
     st.left -= dt;
     if (st.left <= 0) { for (const s of R.cargo) if (s.alive && !s.disabled) { FX.ring(s.pos, 90, 0x9ad8ff, 1); FX.flash(s.pos, 20000, 0x9ad8ff); mode.despawn(s, `${s.name} saltou para fora do sistema.`); } st.left = 0; }
   },
   judge(m, st) { if (st.kills >= st.need) Missions.advance(m); else if (st.n - st.gone < st.need) Missions.fail(m, 'O comboio escapou com a carga. Alguém vai lucrar com isso, e não foi você.'); },
-  'ship:destroyed'(m, st, s) { if (!Missions.mine(m, s) || s.misRole !== 'comboio' || s._misCounted) return; s._misCounted = 1; st.kills++; MisStage.convoy.judge(m, st); },
-  'ship:captured'(m, st, s) { MisStage.convoy['ship:destroyed'](m, st, s); },
+  'ship:destroyed'(m, st, s, src) {
+    if (!Missions.mine(m, s) || s.misRole !== 'comboio' || s._misCounted) return; s._misCounted = 1;
+    if (!misPlayerKill(s, src)) { const R = Missions.rt(m); (R.repl = R.repl || []).push(6); G.msg(`${s.name} foi destruído por outra nave: não conta para o seu contrato.`, 'warn'); return; }
+    st.kills++; MisStage.convoy.judge(m, st);
+  },
+  'ship:captured'(m, st, s) { if (!Missions.mine(m, s) || s.misRole !== 'comboio' || s._misCounted) return; s._misCounted = 1; st.kills++; MisStage.convoy.judge(m, st); },
   'ship:despawned'(m, st, s) { if (!Missions.mine(m, s) || s.misRole !== 'comboio' || s.disabled || s._misTaking || s._misCounted) return; s._misCounted = 1; st.gone++; MisStage.convoy.judge(m, st); },
   text(m, st) {
     const R = Missions.rt(m), M = G.space, near = R.cargo && M && G.mode === M ? Missions.nearest(R.cargo, M.player.pos) : null;
@@ -13300,6 +13598,7 @@ const MisSurf = {
   fresh(R, mode) { if (R.poi && !mode.pois.includes(R.poi)) { R.poi = null; R.relic = null; R.guards = false; R.beam = null; R.tot = 0; R.dead = 0; } },
 };
 MisStage.post = {
+  surf: true,
   far(m, st) { return `Ataque o posto da milícia em ${MIS.planet(st.g, st.s, st.pi).nome} (${MIS.sysN(st.g, st.s)})`; },
   'surface:load'(m, st, mode) { if (MisSurf.onPlanet(st)) { const R = Missions.rt(m); R.poi = MisSurf.poi(mode, 'posto'); } },
   surfTick(m, st, mode) {
@@ -13328,6 +13627,7 @@ MisStage.post = {
   },
 };
 MisStage.relic = {
+  surf: true,
   far(m, st) { return `Recupere ${st.nome} em ${MIS.planet(st.g, st.s, st.pi).nome} (${MIS.sysN(st.g, st.s)})`; },
   enter(m) { delete G.d.looted[`mis-${m.id}-${m.st}`]; },
   'surface:load'(m, st, mode) { if (MisSurf.onPlanet(st)) { const R = Missions.rt(m); R.poi = MisSurf.poi(mode, 'ruina'); R.relic = null; } },
@@ -13451,6 +13751,7 @@ const MIS_BARKS = {
   capital: ['Aqui é o comando do cruzador. Nave pirata, afaste-se ou será vaporizada.', 'Um caça contra um cruzador? Que coragem. Que burrice.'],
   abutre: ['Essa sucata tem dono: o primeiro que chegar. E chegamos.', 'Saia de perto da carga e ninguém se machuca. Muito.', 'Destroço achado é destroço repartido. Repartido para nós.'],
   comboio: ['Comboio sob escolta da Patrulha Colonial. Mantenha distância.', 'Atenção, comboio: nave suspeita se aproximando. Fechar formação.'],
+  volta: ['Achou que tinha acabado? Ejetei, peguei outra nave e voltei. Por você.', 'Quem me derrubou não foi você. Então a conta continua aberta.', 'Nave nova, rancor velho. Vamos lá.'],
 };
 const MisBoard = {
   tierOf(g, s) { return clamp(MIS.sys(g, s).danger + g, 1, 6); },
@@ -13651,7 +13952,7 @@ const STORY_LN = {
         { t: 'E o que você quer comigo?', r: [{ w: 'brasa', t: 'Alguém desesperado o bastante para aceitar trabalho sujo. Dá para ouvir a sua dívida daqui.' }] },
         { t: 'Quem garante que você não é pior que o agiota?', r: [{ w: 'brasa', t: 'Ninguém. Mas eu pago adiantado em conselhos e em dia em créditos. É mais do que ele pode dizer.' }] }],
     },
-    { w: 'brasa', t: 'Primeiro, um teste. Dois cobradores de pedágio dos Cães do Vácuo estão achacando quem sai deste porto. Eles acham que a rota é deles.' },
+    { w: 'brasa', t: 'Primeiro, um teste. Dois cobradores de pedágio dos Cães do Vácuo estão vindo achacar quem sai deste porto. Eles acham que a rota é deles.' },
     { w: 'brasa', t: 'Mostre que a rota é de quem atira melhor. Depois atraque e venha tomar um café. O café é horrível. Mas é de graça.', fn: () => MisUI.tip() },
   ],
   pedagio: 'Pedágio, amigo! Cinquenta por cento de tudo. Ou cem por cento de você.',
@@ -13829,7 +14130,7 @@ const STORY_CH = [
         stages: [
           { k: 'talk', id: 'intro', wait: 1.2 },
           {
-            k: 'kill', g: B.g, s: B.s, at: 'station', need: 2, prog: 0, dead: [], label: 'os cobradores de pedágio', bark: 'pedagio', foes: [
+            k: 'kill', g: B.g, s: B.s, ambush: true, need: 2, prog: 0, dead: [], label: 'os cobradores de pedágio', bark: 'pedagio', foes: [
               { type: 'vespa', fac: 'pirata', name: 'Cobrador "Pança" · Cães do Vácuo', role: 'alvo', noFlee: true, hp: 0.7 },
               { type: 'vespa', fac: 'pirata', name: 'Cobrador "Fiapo" · Cães do Vácuo', role: 'alvo', noFlee: true, hp: 0.7 }],
           },
@@ -14077,7 +14378,7 @@ Object.assign(MisUI, {
   },
   updateHud() {
     const st = G.state; if (st !== 'space' && st !== 'surface') return;
-    const E = this.el, h = this.trackerHTML(); if (h !== this.trkHTML) { this.trkHTML = h; E.misTrk.innerHTML = h; }
+    const E = this.el, h = this.trackerHTML(); if (h !== this.trkHTML) { this.trkHTML = h; E.misTrk.innerHTML = h; this.placeComms(); }
     const dh = MisDebt.hud(); if (dh !== this.debtHTML) { this.debtHTML = dh; E.misDebt.innerHTML = dh; }
     const b = E.tMisRoute;
     if (b) {
@@ -14104,15 +14405,29 @@ MapUI.decorators.push((g, view, pts) => {
       }
     }
   }
-  const seen = {};
+  // rótulos sem atropelar os nomes dos sistemas: testa posições candidatas contra as caixas dos nomes
+  const gal = Universe.galaxy(view), boxes = [], seen = {};
+  g.font = '12px Consolas,monospace';
+  gal.systems.forEach((sy, i) => {
+    const q = pts[i], rad = 4 + sy.star.size * 4, off = sy.station ? 8 : 0;
+    boxes.push([q.x + rad + 3, q.y - 10 + off, g.measureText(sy.nome).width + 8, 30], [q.x - rad - 4, q.y - rad - 8, rad * 2 + 16, rad * 2 + 12]);
+  });
+  boxes.push([20, 56, 360, 30]);
+  const hitB = (x, y, w, h) => boxes.some(b => x < b[0] + b[2] && x + w > b[0] && y < b[1] + b[3] && y + h > b[1]);
   for (const m of ms) {
     const L = Missions.locOf(m); if (!L || L.g !== view) continue;
     const q = pts[L.s], K = Missions.kindOf(m), n = seen[L.s] = (seen[L.s] || 0) + 1, r = 15 + n * 6;
     g.save(); g.strokeStyle = K.cor; g.lineWidth = m === tr ? 2.5 : 1.5; g.shadowColor = K.cor; g.shadowBlur = m === tr ? 14 : 6;
     g.beginPath(); g.moveTo(q.x, q.y - r); g.lineTo(q.x + r, q.y); g.lineTo(q.x, q.y + r); g.lineTo(q.x - r, q.y); g.closePath(); g.stroke(); g.restore();
     const lbl = `${K.ico} ${m.story ? 'HISTÓRIA' : K.nome}`; g.font = 'bold 11px Consolas,monospace';
-    const w = g.measureText(lbl).width; g.fillStyle = 'rgba(0,0,0,.6)'; g.fillRect(q.x - w / 2 - 4, q.y - r - 22 - (n - 1) * 15, w + 8, 15);
-    g.fillStyle = K.cor; g.fillText(lbl, q.x - w / 2, q.y - r - 11 - (n - 1) * 15);
+    const w = g.measureText(lbl).width + 8, h = 15;
+    const cand = [[q.x - w / 2, q.y - r - h - 4], [q.x - w / 2, q.y + r + 4], [q.x - r - w - 4, q.y - h / 2], [q.x - r - w - 4, q.y - r - h], [q.x + r + 4, q.y - r - h - 2], [q.x - r - w - 4, q.y + r]];
+    let at = cand.find(([x, y]) => x > 4 && y > 4 && x + w < innerWidth - 4 && !hitB(x, y, w, h));
+    if (!at && (m === tr || L.s === MapUI.sel)) at = cand[0];
+    if (!at) continue;
+    boxes.push([at[0], at[1], w, h]);
+    g.fillStyle = 'rgba(0,0,0,.65)'; g.fillRect(at[0], at[1], w, h);
+    g.fillStyle = K.cor; g.fillText(lbl, at[0] + 4, at[1] + 11);
   }
 });
 MapUI.infoExtra.push((view, sel) => {
@@ -14147,11 +14462,31 @@ $('mapInfo').addEventListener('click', e => {
     const take = G.takeShip;
     G.takeShip = function (o, opts) { if (o) o._misTaking = true; const r = take.call(this, o, opts); if (r === false && o) o._misTaking = false; return r; };
   }
+  // alvos encenados das missões só brigam com o jogador (e aliados); as outras naves os ignoram
+  const ft = SpaceMode.prototype.findTarget;
+  SpaceMode.prototype.findTarget = function (s, range, role) {
+    if (s && s.misStaged) {
+      const p = this.player; if (!p || !p.alive || !hostile(s.faction, 'jogador') || s.jammedT > 0) return null;
+      if (!s.misAmbush && this.station && p.pos.distanceTo(this.station.pos) < 700) return null;
+      return p.pos.distanceTo(s.pos) < range ? p : null;
+    }
+    const t = ft.call(this, s, range, role);
+    if (!t || !t.misStaged || (s && s.faction === 'jogador')) return t;
+    const hid = []; for (const o of this.ships) if (o.misStaged && o.alive && !o.disabled) { o.disabled = true; hid.push(o); }
+    try { return ft.call(this, s, range, role); } finally { for (const o of hid) o.disabled = false; }
+  };
+  // a emboscada encenada da abertura não respeita a zona segura do porto (a IA comum respeita)
+  const au = AI.prototype.update;
+  AI.prototype.update = function (dt, mode) {
+    if (this.s && this.s.misAmbush && mode && mode.station) { const stn = mode.station; mode.station = null; try { return au.call(this, dt, mode); } finally { mode.station = stn; } }
+    return au.call(this, dt, mode);
+  };
   const res = G.resume; // a tela do diário fecha junto com a pausa
   G.resume = function () { MisUI.el.sMis.classList.add('hidden'); return res.apply(this, arguments); };
 })();
 Station.extra.push(MisBoard.tab, MisDebt.tab);
 MisUI.init(); MisDlg.init();
+addEventListener('resize', () => { MisUI._ctop = null; MisUI.placeComms(); });
 
 Bus.on('save:ready', d => { Missions.init(d); MisDebt.init(d); MisUI.lateInit(); MisComms.clear(); MisDlg.q.length = 0; MisUI.bq.length = 0; MisUI.trkHTML = ''; MisUI.debtHTML = ''; });
 Bus.on('space:load', (mode, arr) => { MRT.clear(); if (!arr || arr.type === 'title') return; MisComms.drop(); MisDebt.colT = Math.min(MisDebt.colT, rand(45, 75)); });
@@ -14164,14 +14499,14 @@ Bus.on('space:hud', mode => {
 // a cena do espaço sobrevive ao pouso (a Atmosfera prepara a superfície durante a aproximação e retoma o espaço na subida
 // com 'space:resume'): o estado das missões no espaço só é zerado quando o espaço é recarregado de verdade ('space:load')
 Bus.on('surface:load', mode => { if (Missions.d) Missions.dispatch('surface:load', mode); });
-Bus.on('land', () => { if (Missions.d && G.surface) for (const m of Missions.all()) { const R = MRT.get(m.id); if (R) MisSurf.fresh(R, G.surface); } });
+Bus.on('land', () => { MisComms.drop(); if (Missions.d && G.surface) for (const m of Missions.all()) { const R = MRT.get(m.id); if (R) MisSurf.fresh(R, G.surface); } });
 Bus.on('space:resume', () => { if (Missions.d) Missions.trkT = 0; });
 Bus.on('surface:update', (mode, dt) => { if (!Missions.d) return; for (const m of Missions.all()) { const st = Missions.stage(m), H = st && MisStage[st.k]; if (H && H.surfTick) H.surfTick(m, st, mode, dt); } });
 Bus.on('surface:hud', mode => {
   if (!Missions.d) return; const tr = Missions.trackedM();
   for (const m of Missions.all()) { const st = Missions.stage(m), H = st && MisStage[st.k]; if (H && H.smark) H.smark(m, st, mode, m.story ? '#ffd36a' : m === tr ? '#ff5ad8' : 'rgba(255,90,216,.6)'); }
 });
-Bus.on('ship:destroyed', s => { if (Missions.d) Missions.dispatch('ship:destroyed', s); });
+Bus.on('ship:destroyed', (s, src) => { if (Missions.d) Missions.dispatch('ship:destroyed', s, src); });
 Bus.on('ship:despawned', s => { if (Missions.d) Missions.dispatch('ship:despawned', s); });
 Bus.on('ship:captured', (type, s) => { if (Missions.d) Missions.dispatch('ship:captured', s); });
 Bus.on('ship:stolen', (type, s) => { if (Missions.d) Missions.dispatch('ship:stolen', s); });
@@ -14207,6 +14542,1324 @@ Missions.frame = function (dt, st) {
 Bus.on('frame', (dt, st) => Missions.frame(dt, st));
 Object.defineProperty(G, 'dialogOpen', { get: () => !!MisDlg.cur, configurable: true }); // o Combate (e quem mais quiser) pode respeitar
 Object.assign(G, { portraits: MisPortraits, missions: Missions, debt: MisDebt, story: MisStory, dialog: MisDlg, board: MisBoard, comms: MisComms });
+}
+// =====================================================================
+//  NAVEGAÇÃO — "onde devo ir" e "como vou" (dono: agente Navegação)
+//  · Próximo destino único: waypoint do jogador > objetivo da missão rastreada > sugestão de contexto.
+//  · Cartão de destino (logo abaixo do rastreador das Missões), indicador em voo com seta na borda.
+//  · Mapa do sistema (visão de cima, toque/mouse, zoom), integrado ao mapa da galáxia (abas SISTEMA ⇄ GALÁXIA).
+//  · Piloto automático de viagem: alinha, cruzeiro, desvia de planetas/estrela/cinturão, freia e para;
+//    POUSAR entrega para o piloto de pouso da Atmosfera; ATRACAR atraca sozinho; destinos fora do sistema
+//    traçam a rota, saem do poço gravitacional e saltam.
+//  Teclas novas: Tab = mapa do sistema · I = ir até o destino (liga/desliga o piloto automático).
+//  Toque: MAPA abre o mapa na última aba usada (SISTEMA por padrão); botão IR no cartão de destino.
+//  API: G.nav — dest (destino atual), go(T, tipo), stop(motivo), setWp(wp), clearWp(), openMap().
+//  Eventos novos: 'nav:autopilot' (ligado, ap, motivo), 'nav:arrive' (alvo).
+//  Save: G.d.nav = { v, wp, goal, tips, view }.
+// =====================================================================
+{
+const NV_CSS = `
+#navCard{position:absolute;left:16px;top:200px;width:340px;display:none;gap:6px;align-items:stretch;pointer-events:none;font-family:Consolas,"Courier New",monospace;text-shadow:0 0 4px #000;--nc:#6fe3ff}
+#navCard.on{display:flex}
+#navCard .nb{flex:1;min-width:0;position:relative;overflow:hidden;background:linear-gradient(90deg,rgba(8,12,20,.84),rgba(8,12,20,.3));border-left:3px solid var(--nc);border-radius:0 6px 6px 0;padding:5px 10px 7px}
+#navCard .nh{display:flex;align-items:baseline;gap:6px;font-size:10.5px;letter-spacing:1.5px;color:var(--nc);font-weight:bold;white-space:nowrap;overflow:hidden}
+#navCard .nh em{margin-left:auto;font-style:normal;font-weight:normal;color:#ffe2b8;letter-spacing:.3px;padding-left:6px}
+#navCard .nn{font-size:14px;color:#fff;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#navCard .nn i{font-style:normal;color:var(--nc);margin-right:6px}
+#navCard .nd{font-size:11px;color:#bfe9ff;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#navCard .nd b{color:#fff;font-weight:normal}
+#navCard .nk{font-size:10.5px;color:rgba(255,220,180,.62);margin-top:3px;white-space:nowrap}
+#navCard .nk u{text-decoration:none;color:#ffb454}
+#navCard .npb{position:absolute;left:0;bottom:0;height:2px;width:0;background:var(--nc);box-shadow:0 0 6px var(--nc);transition:width .25s linear}
+#navCard.ap .nb{animation:navAp 1.8s ease-in-out infinite}
+@keyframes navAp{50%{background:linear-gradient(90deg,rgba(14,46,64,.9),rgba(8,12,20,.3))}}
+#navCard .tb{position:static;display:none;flex:none;pointer-events:auto;align-self:center;width:58px;height:44px;border-radius:9px;font-size:12px;letter-spacing:1px;
+ background:rgba(8,30,44,.78);border:2px solid var(--nc);color:#e8fbff;box-shadow:0 0 10px rgba(111,227,255,.25)}
+#navCard .tb.show{display:flex}
+#navCard .tb.stop{background:rgba(60,14,8,.78);border-color:#ff7a5a;color:#ffd8cc;box-shadow:none}
+#navCard .tb.on{background:rgba(111,227,255,.5)}
+body.touch #navCard{left:58px;top:142px;width:auto;gap:4px}
+body.touch #navCard .nb{width:172px;flex:none;padding:3px 7px 5px;background:linear-gradient(90deg,rgba(8,12,20,.7),rgba(8,12,20,.22))}
+body.touch #navCard .nh{font-size:8.5px;letter-spacing:1px}
+body.touch #navCard .nn{font-size:11px;margin-top:1px}
+body.touch #navCard .nd{font-size:9.5px}
+body.touch #navCard .nk{display:none}
+@media (orientation:portrait){ body.touch #navCard{left:8px} }
+#navMk{position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;display:none;--nc:#6fe3ff;color:var(--nc);font-family:Consolas,"Courier New",monospace;will-change:transform}
+#navMk .rt{position:absolute;left:-19px;top:-19px;width:38px;height:38px;animation:navRt 1.6s ease-in-out infinite;--c:var(--nc);background:
+ linear-gradient(var(--c),var(--c)) top left/10px 2px no-repeat,linear-gradient(var(--c),var(--c)) top left/2px 10px no-repeat,
+ linear-gradient(var(--c),var(--c)) top right/10px 2px no-repeat,linear-gradient(var(--c),var(--c)) top right/2px 10px no-repeat,
+ linear-gradient(var(--c),var(--c)) bottom left/10px 2px no-repeat,linear-gradient(var(--c),var(--c)) bottom left/2px 10px no-repeat,
+ linear-gradient(var(--c),var(--c)) bottom right/10px 2px no-repeat,linear-gradient(var(--c),var(--c)) bottom right/2px 10px no-repeat;filter:drop-shadow(0 0 4px var(--nc))}
+@keyframes navRt{50%{transform:scale(.82)}}
+#navMk .lb{position:absolute;left:0;top:24px;transform:translateX(-50%);white-space:nowrap;font-size:11px;color:#fff;background:rgba(0,0,0,.5);padding:1px 6px;border-radius:3px;border-bottom:2px solid var(--nc)}
+#navMk .ar{position:absolute;left:0;top:0;width:0;height:0;display:none}
+#navMk .ar i{position:absolute;left:-12px;top:-14px;width:0;height:0;border-left:12px solid transparent;border-right:12px solid transparent;border-bottom:22px solid var(--nc);filter:drop-shadow(0 0 6px var(--nc))}
+#navMk .ar i::after{content:"";position:absolute;left:-5px;top:9px;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:9px solid rgba(0,0,0,.55)}
+#navMk.off .rt{display:none}
+#navMk.off .ar{display:block;animation:navAr 1s ease-in-out infinite}
+@keyframes navAr{50%{opacity:.55}}
+#navMk.off .lb{top:0;transform:translate(-50%,-50%)}
+body.touch #navMk .lb{font-size:9.5px;top:22px}
+body.touch #navMk.off .lb{top:0}
+#navChip{position:static;font:bold 12px Consolas,"Courier New",monospace;letter-spacing:2px;color:#6fe3ff;background:rgba(6,14,24,.78);border:1px solid rgba(111,227,255,.55);border-radius:4px;padding:4px 10px;opacity:0;transition:opacity .3s;white-space:nowrap;display:none}
+#navChip.on{opacity:1;display:block}
+#navChip.warn{color:#ff8a6a;border-color:rgba(255,106,74,.7)}
+#navChip.good{color:#8dff7a;border-color:rgba(141,255,122,.6)}
+body.touch #navChip{font-size:10px;letter-spacing:1.5px;padding:3px 8px}
+#navTip{position:absolute;left:0;top:0;max-width:280px;display:none;pointer-events:none;font:13px/1.38 "Segoe UI",Roboto,Arial,sans-serif;color:#f4ecdc;background:rgba(8,22,32,.94);border:1px solid #6fe3ff;border-radius:7px;padding:7px 10px;box-shadow:0 0 18px rgba(111,227,255,.3);animation:navTipIn .35s ease-out}
+#navTip.on{display:block}
+#navTip b{color:#6fe3ff}
+#navTip::before{content:"";position:absolute;left:-8px;top:14px;border-top:7px solid transparent;border-bottom:7px solid transparent;border-right:8px solid #6fe3ff}
+#navTip.up::before{left:18px;top:-8px;border-left:7px solid transparent;border-right:7px solid transparent;border-bottom:8px solid #6fe3ff;border-top:0}
+#navTip.dn::before{left:14px;top:auto;bottom:-8px;border-left:7px solid transparent;border-right:7px solid transparent;border-top:8px solid #6fe3ff;border-bottom:0}
+@keyframes navTipIn{from{opacity:0;transform:translateX(-6px)}}
+body.touch #navTip{font-size:11px;max-width:220px;padding:5px 8px}
+/* ---------- mapa do sistema ---------- */
+#navMap.screen{display:block;background:#02040a;padding:0;touch-action:none;font-family:"Segoe UI",Roboto,Arial,sans-serif}
+#navMapC{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+#navMapC.drag{cursor:grabbing}
+#navMapTop{position:absolute;left:calc(16px + var(--sl));top:calc(12px + var(--st));pointer-events:none;max-width:52vw}
+#navMapTop h2{margin:0;font-size:20px;letter-spacing:3px;color:var(--amber);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 0 12px rgba(255,140,40,.45)}
+#navMapTop div{font-size:12px;color:#bba;letter-spacing:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#navMapX{position:absolute;top:calc(10px + var(--st));margin:0}
+#navMapInfo{position:absolute;right:calc(14px + var(--sr));top:calc(14px + var(--st));width:330px;max-height:calc(100vh - 28px - var(--st) - var(--sb));overflow:auto;font-size:13px;-webkit-overflow-scrolling:touch;touch-action:pan-y}
+#navMapInfo h3{margin:10px 0 4px}
+#navMapInfo .row{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid rgba(255,255,255,.06);padding:3px 0}
+#navMapInfo .row span:last-child{text-align:right}
+#navMapInfo .nvt{display:flex;align-items:center;gap:8px}
+#navMapInfo .nvt i{font-style:normal;font-size:18px;width:22px;text-align:center}
+#navMapInfo .nvt h2{margin:0;font-size:18px;letter-spacing:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#navMapInfo .nvk{font-size:11px;letter-spacing:1.5px;opacity:.7;margin:1px 0 6px}
+#navMapInfo .nvd{border:1px solid var(--nc,#6fe3ff);border-left-width:3px;border-radius:6px;padding:6px 8px;margin:4px 0 6px;background:rgba(111,227,255,.06)}
+#navMapInfo .nvd b{color:var(--nc,#6fe3ff);font-size:11px;letter-spacing:1.5px}
+#navMapInfo .nvd div{font-size:14px;color:#fff;margin-top:2px}
+#navMapInfo .nvd small{display:block;font-size:12px;opacity:.75;margin-top:1px}
+#navMapInfo .nvl{display:flex;align-items:center;gap:8px;padding:5px 4px;border-bottom:1px solid rgba(255,255,255,.06);cursor:pointer;min-height:34px;border-radius:4px}
+#navMapInfo .nvl:hover{background:rgba(255,180,84,.08)}
+#navMapInfo .nvl i{font-style:normal;width:18px;text-align:center;flex:none}
+#navMapInfo .nvl span{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#navMapInfo .nvl em{font-style:normal;font-size:11.5px;opacity:.65;white-space:nowrap}
+#navMapInfo .nvb{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+#navMapInfo .nvb .btn{margin:0}
+#navMapInfo .btn.go{background:linear-gradient(#123344,#0a1c26);border-color:#6fe3ff;color:#cff6ff}
+#navMapInfo .btn.go:hover{background:#1a4a60;color:#fff}
+#navMapInfo .nvh{font-size:11.5px;opacity:.62;margin-top:8px;line-height:1.4}
+#navMapInfo .why{color:#ffd9a0;font-size:12.5px;margin:4px 0}
+#navZoom{position:absolute;display:flex;gap:6px}
+#navZoom .btn{margin:0;width:40px;padding:6px 0;text-align:center;font-size:16px;line-height:1}
+#navMapHint{position:absolute;left:calc(16px + var(--sl));bottom:calc(12px + var(--sb));font-size:12px;opacity:.6;pointer-events:none}
+#navTabs{position:fixed;left:calc(16px + var(--sl));bottom:calc(36px + var(--sb));z-index:11;display:none;border:1px solid var(--amber);border-radius:6px;overflow:hidden;font-family:Consolas,"Courier New",monospace;box-shadow:0 0 14px rgba(0,0,0,.6)}
+#navTabs.on{display:flex}
+#navTabs b{padding:9px 16px;font-size:13px;letter-spacing:1.5px;color:var(--amber);background:rgba(20,15,10,.9);cursor:pointer;font-weight:600;touch-action:manipulation}
+#navTabs b+b{border-left:1px solid rgba(255,180,84,.5)}
+#navTabs b.on{background:var(--amber);color:#1a1008}
+body.touch #navMapTop{left:calc(12px + var(--sl));top:calc(8px + var(--st))}
+body.touch #navMapTop h2{font-size:15px;letter-spacing:2px}
+body.touch #navMapTop div{font-size:10px}
+body.touch #navMapInfo{width:262px;font-size:12px;padding:6px 8px;top:calc(8px + var(--st));right:calc(8px + var(--sr));max-height:calc(100vh - 16px - var(--st) - var(--sb))}
+body.touch #navMapInfo .nvl{min-height:44px}
+body.touch #navMapInfo .btn{min-height:44px;display:inline-flex;align-items:center;justify-content:center;padding:0 11px;font-size:12.5px}
+body.touch #navMapInfo .nvt h2{font-size:15px}
+body.touch #navMapHint{display:none}
+body.touch #navZoom .btn{width:44px;height:44px;display:inline-flex;align-items:center;justify-content:center;padding:0}
+body.touch #navMapX{min-height:44px;display:inline-flex;align-items:center;padding:0 14px}
+body.touch #navTabs{left:calc(10px + var(--sl));bottom:calc(8px + var(--sb))}
+body.touch #navTabs b{padding:0 14px;min-height:44px;display:flex;align-items:center;font-size:12px}
+@media (orientation:portrait){
+ body.touch #navMapInfo{top:auto;bottom:calc(60px + var(--sb));left:calc(10px + var(--sl));right:calc(10px + var(--sr));width:auto;max-height:44vh}
+ body.touch #navMapTop{max-width:60vw}
+}
+`;
+
+// ---------- utilitários ----------
+const NV = { a: new V3(), b: new V3(), c: new V3(), d: new V3(), e: new V3(), f: new V3(), g: new V3(), h: new V3(), o: new V3(), q: new Q4() };
+const nvSys = (g, s) => Universe.galaxy(g).systems[s];
+const nvSysN = (g, s) => nvSys(g, s).nome;
+const nvJR = () => { const h = G.d && G.ship(); return h ? shipStats(h.type, h.upg).jump : 30; };
+const nvEsc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const nvClock = s => { s = Math.max(0, Math.round(s)); return s < 60 ? s + ' s' : Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+const nvHere = o => !!o && G.d && o.g === G.d.g && o.s === G.d.s;
+const nvLbl = s => { s = String(s || '').replace(/^◆\s*/, ''); const i = s.lastIndexOf(' · '); if (i > 0 && /\d\s*k?m$/.test(s.slice(i + 3))) s = s.slice(0, i); return s; };
+const nvKeyOf = T => !T ? '' : T.k === 'planet' ? 'pl:' + T.ref.idx : T.k === 'station' ? 'st' : T.k === 'belt' ? 'belt' : T.k === 'cem' ? 'cem' : T.k === 'wreck' ? 'wr:' + T.ref.key : T.k === 'derelict' ? 'dr:' + (T.ref.key || T.ref.name) : T.k === 'ship' ? 'sh:' + T.ref.name : T.k === 'point' ? 'pt' : T.k;
+const NV_MOVE_KEYS = ['KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyR', 'KeyV', 'KeyQ', 'KeyE', 'ShiftLeft', 'ShiftRight'];
+const NV_TAP_KEYS = ['KeyX', 'KeyZ', 'KeyC', 'KeyL'];
+const NV_ORIGIN = new V3();
+
+// ---------- rotas na galáxia (BFS pelos sistemas ao alcance do salto) ----------
+const NavRoute = {
+  path(g, from, to, jr) {
+    if (from === to) return [from];
+    const sys = Universe.galaxy(g).systems, n = sys.length, prev = new Array(n).fill(-1), seen = new Array(n).fill(false), q = [from]; seen[from] = true;
+    while (q.length) { const a = q.shift(); if (a === to) break; for (let b = 0; b < n; b++) if (!seen[b] && Universe.dist(sys[a], sys[b]) <= jr) { seen[b] = true; prev[b] = a; q.push(b); } }
+    if (!seen[to]) return null;
+    const p = [to]; while (p[0] !== from) p.unshift(prev[p[0]]); return p;
+  },
+  // próximo salto rumo a {g,s}: null se já está lá, {err} se impossível
+  next(t) {
+    const d = G.d, jr = nvJR();
+    if (t.g === d.g && t.s === d.s) return null;
+    if (t.g !== d.g) {
+      if (!d.warpCore) return { err: 'Fica em outra galáxia: precisa do Núcleo de Dobra (Estaleiro).' };
+      const gal = Universe.galaxy(d.g);
+      if (gal.systems[d.s].gate) return { g: t.g, s: 0 };
+      const gi = gal.systems.findIndex(x => x.gate), p = this.path(d.g, d.s, gi, jr);
+      return p ? { g: d.g, s: p[1] } : { err: 'Portal fora do alcance do motor de salto.' };
+    }
+    const p = this.path(d.g, d.s, t.s, jr);
+    return p ? { g: d.g, s: p[1] } : { err: 'Fora do alcance do motor de salto. Use uma nave com mais alcance.' };
+  },
+  hops(t) { const d = G.d; if (t.g !== d.g) return -2; const p = this.path(d.g, d.s, t.s, nvJR()); return p ? p.length - 1 : -1; },
+  nearestStation() { // sistema com Porto Livre mais perto em saltos (BFS)
+    const d = G.d, sys = Universe.galaxy(d.g).systems, jr = nvJR(), seen = new Array(sys.length).fill(false), q = [d.s]; seen[d.s] = true;
+    while (q.length) { const a = q.shift(); if (a !== d.s && sys[a].station) return a; for (let b = 0; b < sys.length; b++) if (!seen[b] && Universe.dist(sys[a], sys[b]) <= jr) { seen[b] = true; q.push(b); } }
+    return -1;
+  },
+};
+
+// ---------- civilização (agente Civilização, opcional: detectado em tempo de execução) ----------
+const NavCiv = {
+  api() { return G.civ || window.CIV || null; },
+  // agente Civilização: G.civ.of(g, s, pi) → { level, inhabited, lvNome, cidade, cultura, spNome, alNome, alCurto, alCor, popTxt, alLema };
+  // outras formas (planetInfo/planet/...) são aceitas por segurança. Sem API: null (o mapa funciona sem).
+  planet(g, s, pi) {
+    const C = this.api(); if (!C) return null;
+    for (const fn of ['of', 'planetInfo', 'planet', 'forPlanet', 'info']) {
+      if (typeof C[fn] !== 'function') continue;
+      try { const r = C[fn](g, s, pi); if (r) return this.norm(r); } catch (e) { /* API diferente: tenta a próxima */ }
+      break;
+    }
+    return null;
+  },
+  norm(r) {
+    if (typeof r === 'string') return { name: r };
+    if (r.inhabited === false || r.habitado === false || r.level === 0) return null;
+    const lvl = Number.isFinite(r.level) ? r.level : null;
+    const o = { city: r.cidade || r.city || null, name: r.cultura || r.culture || r.nome || r.name || null, species: r.spNome || r.especie || null, kind: r.lvNome || null,
+      level: lvl, pop: r.popTxt || (Number.isFinite(r.pop) ? fmt(r.pop) : null), gov: r.alNome || null, govShort: r.alCurto || null, col: r.alCor || '#ffd9a0', motto: r.alLema || r.desc || null };
+    return o.city || o.name || o.kind ? o : null;
+  },
+  dots(c) { if (!c || c.level == null) return ''; const n = clamp(c.level, 0, 4); return '●'.repeat(n) + '○'.repeat(4 - n); },
+  line(c) { return c ? '☗ ' + [c.city, c.kind].filter(Boolean).join(' · ') : null; },
+};
+
+// ---------- marcadores de missão: capturados por quadro (posição do alvo da missão rastreada) ----------
+const NV_MIS = []; let nvMisN = 0;
+{
+  const _b = Markers.begin, _a = Markers.add, _ex = Markers.exclusions;
+  Markers.begin = function () { nvMisN = 0; return _b.apply(this, arguments); };
+  Markers.add = function (world, label, color, always, cls, prio) {
+    if (cls === 'mis' && world && world.isVector3) { let r = NV_MIS[nvMisN]; if (!r) NV_MIS.push(r = { p: new V3(), ref: null, lb: '', col: '' }); r.p.copy(world); r.ref = world; r.lb = label || ''; r.col = color || ''; nvMisN++; }
+    return _a.apply(this, arguments);
+  };
+  // os rótulos dos marcadores evitam o cartão de destino e o botão IR
+  Markers.exclusions = function () {
+    const out = _ex.apply(this, arguments);
+    if (out !== this._nvLast) { this._nvLast = out; const c = Nav.el.card; if (c && c.classList.contains('on')) { const r = c.getBoundingClientRect(); if (r.width > 2) out.push([r.left - 4, r.top - 4, r.right + 4, r.bottom + 4]); } }
+    return out;
+  };
+}
+
+// =====================================================================
+//  NAV: destino, cartão, indicador, piloto automático
+// =====================================================================
+const Nav = {
+  d: null, dest: null, ap: null, el: {}, resT: 0, sugT: 0, sug: null, uiT: 0, hudOn: false, tipT: 0, tip: null, chipT: 0, mouseAcc: 0, lastDestKey: '',
+  init() {
+    const st = document.createElement('style'); st.textContent = NV_CSS; document.head.appendChild(st);
+    const card = document.createElement('div'); card.id = 'navCard';
+    card.innerHTML = '<div class="nb"><div class="nh"><span></span><em></em></div><div class="nn"><i></i><span></span></div><div class="nd"></div><div class="nk"></div><div class="npb"></div></div><b class="tb" id="navGo" data-k="KeyI">IR ▸</b>';
+    $('hud').appendChild(card);
+    const E = this.el; E.card = card; E.h = card.querySelector('.nh span'); E.eta = card.querySelector('.nh em'); E.ico = card.querySelector('.nn i'); E.nm = card.querySelector('.nn span');
+    E.ln = card.querySelector('.nd'); E.k = card.querySelector('.nk'); E.pb = card.querySelector('.npb'); E.go = card.querySelector('#navGo');
+    const mk = document.createElement('div'); mk.id = 'navMk'; mk.innerHTML = '<div class="rt"></div><div class="ar"><i></i></div><div class="lb"></div>'; $('hud').appendChild(mk);
+    E.mk = mk; E.mkRt = mk.querySelector('.rt'); E.mkAr = mk.querySelector('.ar'); E.mkLb = mk.querySelector('.lb');
+    const chip = document.createElement('div'); chip.id = 'navChip'; ($('alertStack') || $('hud')).appendChild(chip); E.chip = chip;
+    const tip = document.createElement('div'); tip.id = 'navTip'; $('hud').appendChild(tip); E.tip = tip;
+    this.c = {}; // cache de DOM
+  },
+  set(k, el, prop, v) { if (this.c[k] === v) return; this.c[k] = v; if (prop === 'text') el.textContent = v; else if (prop === 'html') el.innerHTML = v; else if (prop === 'cls') el.className = v; else if (prop === '--nc') el.style.setProperty('--nc', v); else el.style[prop] = v; },
+  // o cartão vive no #touch no celular (para o botão IR receber toques) e no #hud no desktop
+  parent() {
+    const want = Touch.enabled ? $('touch') : $('hud'), c = this.el.card;
+    if (want && c.parentNode !== want) { want.appendChild(c); if (Touch.enabled && !this.el.go._bound) { this.el.go._bound = true; try { Touch.bindBtn(this.el.go); } catch (e) { console.warn(e); } } }
+  },
+  // ---------------- alvos ----------------
+  // T = { k: 'planet'|'station'|'belt'|'wreck'|'derelict'|'cem'|'ship'|'point'|'mis'|'jumppt', ref, pos, name }
+  tPos(T) { return T.ref && T.ref.pos ? T.ref.pos : T.pos; },
+  planetT(p) { return { k: 'planet', ref: p, name: p.nome }; },
+  stationT(mode) { return { k: 'station', ref: mode.station, name: mode.station.nome }; },
+  beltT(mode) { return { k: 'belt', ref: null, pos: this.beltPoint(mode, new V3()), name: 'Cinturão de asteroides' }; },
+  beltPoint(mode, out) { const b = mode.belt, P = mode.player.pos, rr = Math.hypot(P.x, P.z) || 1; return out.set(P.x / rr * b.r, (P.y >= 0 ? 1 : -1) * (b.w * 0.3 + 140), P.z / rr * b.r); },
+  derT(o) { return { k: 'derelict', ref: o, name: o.label || (o.sig === 'desconhecido' ? 'Sinal desconhecido' : 'Sinal de socorro') }; },
+  // waypoint salvo → alvo no sistema atual (null se não existe mais)
+  wpTarget(wp, mode) {
+    if (!wp || !mode || !nvHere(wp)) return null;
+    switch (wp.k) {
+      case 'planet': { const p = mode.planets[wp.i]; return p ? this.planetT(p) : null; }
+      case 'station': return mode.station ? this.stationT(mode) : null;
+      case 'belt': return mode.belt ? this.beltT(mode) : null;
+      case 'cem': return mode.cemetery ? { k: 'cem', ref: mode.cemetery, name: 'Cemitério de naves' } : null;
+      case 'wreck': { const w = mode.wrecks.find(x => x.key === wp.key && !x.looted); return w ? { k: 'wreck', ref: w, name: 'Destroço' } : null; }
+      case 'derelict': { const o = (mode.derelicts || []).find(x => x.alive && (x.key || x.name) === wp.key); return o ? this.derT(o) : null; }
+      case 'point': return { k: 'point', ref: null, pos: new V3(wp.p[0], wp.p[1], wp.p[2]), name: wp.n || 'Ponto marcado' };
+    }
+    return null;
+  },
+  wpFromT(T, mode) {
+    const base = { g: G.d.g, s: G.d.s, n: T.name };
+    switch (T.k) {
+      case 'planet': return Object.assign(base, { k: 'planet', i: T.ref.idx });
+      case 'station': return Object.assign(base, { k: 'station' });
+      case 'belt': return Object.assign(base, { k: 'belt' });
+      case 'cem': return Object.assign(base, { k: 'cem' });
+      case 'wreck': return Object.assign(base, { k: 'wreck', key: T.ref.key });
+      case 'derelict': return Object.assign(base, { k: 'derelict', key: T.ref.key || T.ref.name });
+      case 'point': case 'mis': { const p = this.tPos(T); return Object.assign(base, { k: 'point', p: [+p.x.toFixed(1), +p.y.toFixed(1), +p.z.toFixed(1)], n: 'Ponto marcado' }); }
+    }
+    return null;
+  },
+  sameWp(T) { const w = this.d && this.d.wp; if (!w || !T || !nvHere(w)) return false; const k = nvKeyOf(T); return (w.k === 'planet' && k === 'pl:' + w.i) || (w.k === 'station' && k === 'st') || (w.k === 'belt' && k === 'belt') || (w.k === 'cem' && k === 'cem') || (w.k === 'wreck' && k === 'wr:' + w.key) || (w.k === 'derelict' && k === 'dr:' + w.key) || (w.k === 'point' && T.k === 'point' && T.name === w.n); },
+  setWp(wp, quiet) {
+    if (!this.d || !wp) return; this.d.wp = wp; this.d.goal = null; this.resT = 0;
+    if (!quiet) { G.msg(`Destino marcado: ${wp.n}${nvHere(wp) ? '' : ' (' + nvSysN(wp.g, wp.s) + ')'}.`, 'info'); Sfx.ui(); }
+    G.save();
+  },
+  clearWp(msg) { if (!this.d || !this.d.wp) return; const n = this.d.wp.n; this.d.wp = null; this.d.goal = null; this.resT = 0; if (msg) G.msg(msg === true ? `Destino desmarcado: ${n}.` : msg, 'info'); G.save(); },
+  // ---------------- destino atual ----------------
+  // D = { src, head, col, ico, name, why, T (no sistema) | sys {g,s} (fora), here, next, hops }
+  resolve(mode) {
+    const wp = this.d && this.d.wp;
+    if (wp) {
+      if (nvHere(wp) && wp.k !== 'system') {
+        const T = this.wpTarget(wp, mode);
+        if (T) return { src: 'wp', head: '⌖ MARCADO', col: '#6fe3ff', ico: '⌖', name: T.name, why: '', T, here: true };
+        this.d.wp = null; // sumiu (destroço saqueado, sinal resolvido…)
+      } else if (!nvHere(wp)) return this.far('wp', '⌖ MARCADO', '#6fe3ff', '⌖', wp, wp.k === 'system' ? nvSysN(wp.g, wp.s) : `${wp.n} · ${nvSysN(wp.g, wp.s)}`, '');
+      else if (wp.k === 'system') this.d.wp = null; // chegou ao sistema marcado
+    }
+    const md = this.misDest(mode); if (md) return md;
+    if (this.sugT <= 0 || !this.sug) { this.sugT = 1.5; this.sug = this.suggest(mode); }
+    return this.sug;
+  },
+  far(src, head, col, ico, sys, name, why) {
+    const next = NavRoute.next(sys), hops = NavRoute.hops(sys);
+    return { src, head, col, ico, name, why, T: null, here: false, sys: { g: sys.g, s: sys.s }, next, hops };
+  },
+  misDest(mode) {
+    const M = G.missions; if (!M || !M.d || typeof M.trackedM !== 'function') return null;
+    let m, L, K;
+    try { m = M.trackedM(); if (!m) return null; L = M.locOf(m); K = M.kindOf(m); } catch (e) { return null; }
+    const col = m.story ? '#ffd36a' : '#ff5ad8', head = `${K.ico} ${m.story ? 'HISTÓRIA' : K.nome}`;
+    if (L && !nvHere(L)) { let ob = ''; try { ob = M.objText(m).o; } catch (e) { /* texto opcional */ } return this.far('mis', head, col, '◆', L, nvSysN(L.g, L.s), ob); }
+    // no sistema: o marcador ◆ da missão rastreada mais perto
+    const P = mode.player.pos; let best = null, bd = 1e18;
+    for (let i = 0; i < nvMisN; i++) { const r = NV_MIS[i]; if (r.col !== col) continue; const d = r.p.distanceToSquared(P); if (d < bd) { bd = d; best = r; } }
+    if (!best) return null;
+    const T = this.tFromMark(mode, best); let why = '';
+    try { why = M.objText(m).o; } catch (e) { /* texto opcional */ }
+    return { src: 'mis', head, col, ico: '◆', name: T.name, why, T, here: true, mis: m };
+  },
+  tFromMark(mode, r) {
+    const p = r.p, nm = nvLbl(r.lb);
+    for (const pl of mode.planets) if (pl.pos.distanceToSquared(p) < 4) return this.planetT(pl);
+    if (mode.station && mode.station.pos.distanceToSquared(p) < 4) return this.stationT(mode);
+    for (const o of mode.ships) if (o.alive && o.pos === r.ref) return { k: 'ship', ref: o, name: nm || o.name };
+    for (const o of mode.derelicts || []) if (o.alive && o.pos === r.ref) return this.derT(o);
+    return { k: 'mis', ref: null, pos: p.clone(), name: nm || 'Objetivo' };
+  },
+  stationSug(mode, why, col, ico) {
+    if (mode.station) return { src: 'sug', head: 'SUGESTÃO', col, ico, name: mode.station.nome, why, T: this.stationT(mode), here: true };
+    const si = NavRoute.nearestStation(); if (si < 0) return null;
+    const d = this.far('sug', 'SUGESTÃO', col, ico, { g: G.d.g, s: si }, `Porto Livre · ${nvSysN(G.d.g, si)}`, why); return d;
+  },
+  suggest(mode) {
+    const s = mode.player, P = s.pos, gd = G.d;
+    try {
+      const D = G.debt;
+      if (D && D.d && !D.d.done && !D.d.frozen && typeof D.need === 'function') {
+        const late = D.d.late > 0, left = D.left(), need = D.need();
+        if (late) return this.stationSug(mode, `Dívida atrasada (₡ ${fmt(D.d.late)}): pague e os cobradores somem.`, '#ffcf5a', '₡');
+        if (need > 0 && left < 150) return this.stationSug(mode, `Parcela de ₡ ${fmt(need)} vence em ${nvClock(left)}.`, '#ffcf5a', '₡');
+      }
+    } catch (e) { /* dívida é opcional */ }
+    if (G.cargoFree() <= 0) return this.stationSug(mode, 'Porão cheio: venda a carga no Porto Livre.', '#ffb454', '▣');
+    if (s.hull < s.maxHull * 0.4) return this.stationSug(mode, `Casco em ${Math.round(s.hull / s.maxHull * 100)}%: conserte no estaleiro.`, '#ff8a5a', '✚');
+    let best = null, bd = 14000;
+    for (const o of mode.derelicts || []) { if (!o.alive || o.state !== 'idle') continue; const d = o.pos.distanceTo(P); if (d < bd) { bd = d; best = o; } }
+    if (best) { const al = best.sig === 'desconhecido'; return { src: 'sug', head: 'SUGESTÃO', col: al ? '#c89aff' : '#ffcf5a', ico: al ? '?' : '✚', name: this.derT(best).name, why: al ? 'Sinal desconhecido. Pode ser tesouro. Pode ser problema.' : 'Nave abandonada: religue os sistemas e ela é sua.', T: this.derT(best), here: true }; }
+    if (!s.capital) {
+      let pl = null; bd = 1e12;
+      for (const p of mode.planets) { if (gd.planetsVisited[`${mode.gi}-${mode.si}-${p.idx}`]) continue; const d = p.pos.distanceTo(P); if (d < bd) { bd = d; pl = p; } }
+      if (pl) return { src: 'sug', head: 'SUGESTÃO', col: '#8dff7a', ico: '●', name: pl.nome, why: `Mundo ${BIOMES[pl.biome].nome.toLowerCase()} inexplorado: pouse e saqueie.`, T: this.planetT(pl), here: true };
+    }
+    let w = null; bd = 9000;
+    for (const x of mode.wrecks) { if (x.looted) continue; const d = x.pos.distanceTo(P); if (d < bd) { bd = d; w = x; } }
+    if (w) return { src: 'sug', head: 'SUGESTÃO', col: '#d0a0ff', ico: '✕', name: 'Destroço', why: 'Os mortos não reclamam do saque.', T: { k: 'wreck', ref: w, name: 'Destroço' }, here: true };
+    const gal = Universe.galaxy(gd.g), cur = gal.systems[gd.s], jr = nvJR(); let si = -1; bd = 1e9;
+    gal.systems.forEach((x, i) => { if (i === gd.s || gd.visited[`${gd.g}-${i}`]) return; const d = Universe.dist(cur, x); if (d <= jr && d < bd) { bd = d; si = i; } });
+    if (si >= 0) return this.far('sug', 'SUGESTÃO', '#9fd8ff', '✦', { g: gd.g, s: si }, nvSysN(gd.g, si), 'Sistema inexplorado ao alcance do salto.');
+    return null;
+  },
+  // ---------------- distâncias e tempos ----------------
+  stopDist(T, s) {
+    switch (T.k) {
+      case 'planet': return T.ref.radius * 2.15; case 'station': return 300; case 'wreck': return 45; case 'cem': return 950; case 'mis': return 90;
+      case 'derelict': return T.ref.radius + s.radius + 30; case 'ship': return T.ref.capital ? T.ref.radius * 2.2 + 250 : 450; default: return 0;
+    }
+  },
+  // distância mostrada ao jogador (igual aos marcadores do núcleo: planeta = até a superfície, estação = até o centro)
+  showDist(T, mode) { const P = mode.player.pos; if (T.k === 'planet') return Math.max(0, P.distanceTo(T.ref.pos) - T.ref.radius); if (T.k === 'station' || T.k === 'cem' || T.k === 'ship' || T.k === 'derelict' || T.k === 'wreck') return P.distanceTo(this.tPos(T)); return this.distTo(T, mode); },
+  distTo(T, mode) { const s = mode.player; if (T.k === 'belt') { this.beltPoint(mode, NV.h); return s.pos.distanceTo(NV.h); } return Math.max(0, s.pos.distanceTo(this.tPos(T)) - this.stopDist(T, s)); },
+  eta(dist, s) {
+    const v = s.st.speed * Math.max(0.2, s.engMul == null ? 1 : s.engMul);
+    if (dist < 50) return 0;
+    if (dist > 1500) return 3 + 900 / (v * 0.8) + (dist - 900) / (v * 4.5);
+    return 2 + dist / (v * 0.75);
+  },
+  // já está no alcance da ação (o prompt mostra POUSAR/ATRACAR/etc.)
+  atTarget(T, mode) {
+    const s = mode.player, P = s.pos;
+    switch (T.k) {
+      case 'planet': return P.distanceTo(T.ref.pos) < T.ref.radius * 2.4;
+      case 'station': return P.distanceTo(T.ref.pos) < mode.dockRange();
+      case 'wreck': return P.distanceTo(T.ref.pos) < 80;
+      case 'derelict': return P.distanceTo(T.ref.pos) - T.ref.radius - s.radius < 55;
+      case 'belt': return mode.inBelt(P, 350);
+      case 'cem': return P.distanceTo(T.ref.pos) < 1300;
+      default: return this.distTo(T, mode) < 60;
+    }
+  },
+  // ---------------- piloto automático ----------------
+  go(T, kind = 'go', quiet) {
+    const mode = G.space; if (!mode || G.mode !== mode || !mode.player || !mode.player.alive || !T) return false;
+    const s = mode.player;
+    if (kind === 'land' && s.capital) { G.msg('Naves capitais não pousam. Troque de nave no hangar de um Porto Livre.', 'warn'); Sfx.deny(); return false; }
+    if (mode.jump) { G.msg('Salto em andamento.', 'warn'); Sfx.deny(); return false; }
+    mode.autoLand = null;
+    const was = this.ap; this.ap = { kind, T, phase: 'align', t: 0, d0: 0, dRem: 0, hitT: s.lastHit, dropT: -9, aim: new V3(), stopP: new V3() };
+    s.assist = true; if (this.d && this.d.tips) this.d.tips.card = 1; // já sabe usar o IR
+    if (!quiet) {
+      const verb = kind === 'land' ? 'pousar em' : kind === 'dock' ? 'atracar no' : kind === 'jump' ? 'sair do poço gravitacional e saltar para' : 'seguir para';
+      const nm = kind === 'jump' && G.d.route ? nvSysN(G.d.route.g, G.d.route.s) : T.name;
+      G.msg(`Piloto automático: ${verb} ${nm}. ${Touch.enabled ? 'Mexa no manche para assumir.' : 'Qualquer comando assume o controle.'}`, 'info');
+      Sfx.ui(); this.chip(kind === 'jump' ? 'PREPARANDO SALTO' : 'PILOTO AUTOMÁTICO', '');
+      this.tipOnce('ap');
+    }
+    if (!was) Bus.emit('nav:autopilot', true, this.ap);
+    this.resT = 0; return true;
+  },
+  stop(why, extra) {
+    const ap = this.ap; if (!ap) return; this.ap = null;
+    const M = G.space, s = M && M.player;
+    if (s && s.alive) { s.assist = G.assistPref; if (why === 'attack' || why === 'impact' || why === 'missile' || why === 'lost' || why === 'fail') { if (M.cruise) { M.cruise = false; } } }
+    if (why === 'manual') { G.msg('Piloto automático desligado: o manche é seu.', 'info'); this.chip('PILOTO AUTOMÁTICO DESLIGADO', ''); Sfx.ui(); }
+    else if (why === 'attack') { G.warn('PILOTO AUTOMÁTICO INTERROMPIDO'); G.msg('Sob ataque! Piloto automático desligado: assuma o manche.', 'warn'); Sfx.alarm(); this.chip('SOB ATAQUE', 'warn'); }
+    else if (why === 'missile') { G.warn('PILOTO AUTOMÁTICO INTERROMPIDO'); G.msg('Míssil travado em você! Piloto automático desligado.', 'warn'); this.chip('MÍSSIL TRAVADO', 'warn'); }
+    else if (why === 'impact') { G.msg('Impacto! Piloto automático desligado.', 'warn'); this.chip('IMPACTO', 'warn'); }
+    else if (why === 'lost') { G.msg(`Piloto automático: ${ap.T.name} saiu do alcance.`, 'warn'); this.chip('ALVO PERDIDO', 'warn'); }
+    else if (why === 'fail') { G.msg(extra || 'Piloto automático desligado.', 'warn'); Sfx.deny(); }
+    Bus.emit('nav:autopilot', false, ap, why);
+  },
+  // ação contextual (tecla I / botão IR)
+  act(mode) {
+    if (this.ap) { this.stop('manual'); return; }
+    if (mode.autoLand) { mode.autoLand = null; G.msg('Pouso automático desligado.', 'info'); Sfx.ui(); return; }
+    if (mode.jump) return;
+    const D = this.dest;
+    if (!D) { G.msg(`Sem destino no momento. ${Touch.enabled ? 'Toque em MAPA' : 'Aperte Tab'} e escolha um lugar no mapa do sistema.`, 'info'); Sfx.deny(); return; }
+    if (!D.here) { this.goSystem(mode, D); return; }
+    if (this.atTarget(D.T, mode)) { G.msg(`Você já está em ${D.T.name}.`, 'info'); return; }
+    this.go(D.T, 'go');
+  },
+  // destino em outro sistema: traça a rota (vários saltos), sai do poço gravitacional e salta
+  goSystem(mode, D) {
+    const n = D.next || NavRoute.next(D.sys);
+    if (!n) return;
+    if (n.err) { G.msg(n.err, 'warn'); Sfx.deny(); return; }
+    G.d.route = { g: n.g, s: n.s }; this.d.goal = { g: D.sys.g, s: D.sys.s };
+    if (!G.canJump(mode)) { this.startJump(mode); return; }
+    if (this.jumpEscape(mode, NV.a)) { this.go({ k: 'jumppt', ref: null, pos: null, name: nvSysN(n.g, n.s) }, 'jump'); this.tipOnce('jump'); return; }
+    G.msg(G.canJump(mode), 'warn'); Sfx.deny();
+  },
+  startJump(mode) {
+    const r = G.d.route; if (!r || mode.jump) return;
+    const tt = r.g !== G.d.g ? 4 : 2.6; mode.jump = { t: tt, total: tt }; Sfx.jumpCharge(tt); mode.cruise = false;
+    G.msg(`Saltando para ${nvSysN(r.g, r.s)}…`, 'info');
+  },
+  jumpEscape(mode, out) {
+    const P = mode.player.pos; let worst = 0, found = false;
+    for (const pl of mode.planets) { const d = pl.pos.distanceTo(P), need = pl.radius * 2.3 + 60; if (d < need && need - d > worst) { worst = need - d; out.subVectors(P, pl.pos).normalize().multiplyScalar(need + 260).add(pl.pos); found = true; } }
+    const ds = P.length(), ns = mode.sunR * 3 + 60; if (ds < ns && ns - ds > worst) { out.copy(P).normalize().multiplyScalar(ns + 300); found = true; }
+    return found ? out : null;
+  },
+  // entrada do jogador desde o último quadro (lida ANTES do controle de voo do núcleo)
+  playerInput() {
+    if (Touch.enabled) { const T = Touch; if (T.stick.active || T.thrActive || T.thrSet != null || (T.drag.active && Math.hypot(T.drag.dx, T.drag.dy) > 4)) return true; }
+    for (const k of NV_MOVE_KEYS) if (key(k)) return true;
+    for (const k of NV_TAP_KEYS) if (hit(k)) return true;
+    if (Input.l || Input.lPressed || Input.r || Input.rPressed || Input.wheel) return true;
+    if (Input.locked) { this.mouseAcc = this.mouseAcc * 0.8 + Math.hypot(Input.dx, Input.dy); if (this.mouseAcc > 45) { this.mouseAcc = 0; return true; } } else this.mouseAcc = 0;
+    return false;
+  },
+  // chamado dentro do SpaceMode.update, logo depois do controle do jogador e antes da física
+  control(mode, dt, input) {
+    const s = mode.player;
+    if (hit('KeyI')) { Input.pressed.delete('KeyI'); this.act(mode); if (this.d && this.d.tips) this.d.tips.usedI = 1; }
+    const ap = this.ap; if (!ap) return;
+    if (!s.alive) { this.stop('quiet'); return; }
+    if (input) { this.stop('manual'); return; }
+    if (s.lastHit > ap.hitT && G.time - s.lastHit < 0.6) { const h = s.hitBy; this.stop(h && h.faction && h.faction !== 'jogador' ? 'attack' : 'impact'); return; }
+    if (G.missileWarn && G.missileWarn.target === s && G.missileWarn.life > 0) { this.stop('missile'); return; }
+    if (mode.entry || mode.jump || mode.boarding || mode.reboot || (mode.autoLand && ap.kind !== 'land')) { this.stop('quiet'); return; }
+    ap.t += dt;
+    this.fly(mode, s, ap, dt);
+  },
+  stopPoint(mode, ap, out) {
+    const T = ap.T, s = mode.player, P = s.pos;
+    switch (T.k) {
+      case 'jumppt': return this.jumpEscape(mode, out);
+      case 'planet': { const C = T.ref.pos, R = T.ref.radius; return out.subVectors(P, C).normalize().multiplyScalar(R * (ap.kind === 'land' ? 2.75 : 2.15)).add(C); }
+      case 'station': return out.copy(T.ref.out).multiplyScalar(ap.kind === 'dock' ? 230 : 300).add(T.ref.pos);
+      case 'belt': return this.beltPoint(mode, out);
+      case 'point': return out.copy(T.pos);
+      default: { const C = this.tPos(T), sd = this.stopDist(T, s); out.subVectors(P, C); const l = out.length(); if (l < 1e-3) out.set(0, 1, 0); else out.divideScalar(l); return out.multiplyScalar(sd).add(C); }
+    }
+  },
+  fly(mode, s, ap, dt) {
+    const T = ap.T, P = s.pos, c = s.ctrl;
+    if (T.ref && T.ref.alive === false) { this.stop('lost'); return; }
+    if (T.k === 'wreck' && T.ref.looted) { this.arrive(mode, ap); return; }
+    if (ap.kind === 'jump') { if (!G.d.route) { this.stop('quiet'); return; } if (!G.canJump(mode)) { s.throttle = 0; this.startJump(mode); this.stop('quiet'); return; } }
+    const S = this.stopPoint(mode, ap, ap.stopP);
+    if (!S) { this.stop('fail', ap.kind === 'jump' ? G.canJump(mode) : null); return; }
+    const em = Math.max(0, s.engMul == null ? 1 : s.engMul);
+    if (em < 0.05) { this.stop('fail', 'Motores avariados: o piloto automático não tem com o que voar.'); return; }
+    const dRem = P.distanceTo(S); ap.dRem = dRem; if (!ap.d0 || dRem > ap.d0) ap.d0 = Math.max(1, dRem);
+    // chegadas especiais
+    if (ap.kind === 'land' && P.distanceTo(T.ref.pos) < T.ref.radius * 3.05) {
+      if (mode.cruise && s.vel.length() > s.st.speed * 1.3) { s.throttle = 0.12; } else {
+        mode.cruise = false; this.ap = null; s.assist = G.assistPref; mode.autoLand = T.ref;
+        G.msg(`Pouso automático: mergulhando em ${T.ref.nome}. ${Touch.enabled ? 'Mexa no manche para assumir.' : '[L] cancela.'}`, 'info');
+        Bus.emit('nav:autopilot', false, ap, 'handoff'); return;
+      }
+    }
+    if (ap.kind === 'dock' && mode.station && P.distanceTo(mode.station.pos) < mode.dockRange() - 15 && s.vel.length() < 85) {
+      mode.cruise = false; s.throttle = 0; s.vel.multiplyScalar(0.5); this.ap = null; s.assist = G.assistPref;
+      Bus.emit('nav:autopilot', false, ap, 'dock'); if (this.sameWp(T)) this.d.wp = null; G.dock(); return;
+    }
+    const v = s.vel.length(), tol = Math.max(30, s.radius * 2.5);
+    if (dRem < tol) {
+      c.yaw = c.pitch = c.roll = c.sx = c.sy = 0; c.boost = false; mode.cruise = false; s.throttle = 0;
+      if (v < 24) this.arrive(mode, ap);
+      return;
+    }
+    // rumo (com desvio de obstáculos)
+    const A = this.aim(mode, P, S, T, ap.aim), dir = NV.c.subVectors(A, P); const dl = dir.length(); if (dl > 1e-3) dir.divideScalar(dl); else s.fwd(dir);
+    const sh = this._sh || (this._sh = { s: null }); sh.s = s; const ang = AI.prototype.steer.call(sh, dir, 2.2);
+    c.sx = c.sy = 0; c.boost = false; c.fire1 = c.fire2 = false;
+    // velocidade: freia a tempo de parar; cruzeiro nos trechos longos, desligado antes das zonas que o bloqueiam
+    const st = s.st, vmax = st.speed * Math.max(0.2, em), ac = st.accel * Math.max(0.25, em);
+    const zone = this.zoneDist(mode, P, s.vel, T);
+    let vDes = Math.sqrt(2 * ac * (mode.cruise ? 2.3 : 0.55) * Math.max(0, dRem - 8));
+    if (ang > 0.65) vDes = Math.min(vDes, vmax * 0.3); else if (ang > 0.22) vDes = Math.min(vDes, vmax * 0.95);
+    if (mode.cruise) vDes = Math.min(vDes, vmax + Math.sqrt(2 * ac * 2.3 * Math.max(0, zone - 140)));
+    // dentro do cinturão (destino lá ou chegando perto dele): devagar, sem cruzeiro
+    const inBelt = mode.belt && mode.inBelt(P, 120 + v * 0.6); if (inBelt) vDes = Math.min(vDes, vmax * 0.5);
+    if (mode.cruise) { if (vDes <= vmax * 1.08 && v <= vmax * 1.3) { mode.cruise = false; ap.dropT = ap.t; } }
+    else if (dRem > 1500 && ang < 0.12 && zone > 900 && !inBelt && ap.t - ap.dropT > 1.5 && !mode.cruiseBlock()) mode.cruise = true;
+    s.throttle = mode.cruise ? clamp(vDes / (vmax * 6), 0.12, 1) : clamp(vDes / vmax, 0, 1);
+    ap.phase = mode.cruise ? 'cruise' : ang > 0.65 ? 'align' : dRem < 1600 ? 'approach' : 'travel';
+  },
+  // distância (ao longo do rumo) até a primeira zona que bloqueia o cruzeiro: planetas, estação, hostis
+  zoneDist(mode, P, vel, T) {
+    const vd = NV.d.copy(vel); const vl = vd.length(); if (vl > 1) vd.divideScalar(vl); else mode.player.fwd(vd);
+    let best = 1e9;
+    const z = (C, Rz) => {
+      const e = NV.e.subVectors(C, P), d = e.length(); if (d <= Rz) { best = 0; return; }
+      const t = e.dot(vd); if (t <= 0) return; const h2 = d * d - t * t; if (h2 > Rz * Rz) return;
+      best = Math.min(best, t - Math.sqrt(Rz * Rz - h2));
+    };
+    for (const p of mode.planets) z(p.pos, p.radius * 1.5 + 150 + 230);
+    if (mode.station) z(mode.station.pos, 600 + 230);
+    for (const o of mode.ships) if (o !== mode.player && o.alive && !o.disabled && hostile(o.faction, 'jogador') && o.pos.distanceToSquared(P) < 9e6) z(o.pos, 1300 + 200);
+    return best;
+  },
+  // ponto de mira: o destino ou um desvio em volta do primeiro obstáculo no caminho (planetas, estrela, estação, capitais, cinturão)
+  aim(mode, P, S, T, out) {
+    const D = NV.e.subVectors(S, P), L = D.length(); if (L < 1) return out.copy(S);
+    let bestT = Infinity, bc = null, br = 0; const bq = NV.f;
+    const test = (C, Rs) => {
+      const dPC = P.distanceTo(C); let R = Rs;
+      if (dPC < R) R = Math.max(1, dPC * 0.92);
+      const dSC = S.distanceTo(C); if (dSC < R) R = dSC * 0.92;
+      const t = NV.g.subVectors(C, P).dot(D) / (L * L); if (t <= 0 || t >= 1) return;
+      const qx = P.x + D.x * t, qy = P.y + D.y * t, qz = P.z + D.z * t, h = Math.hypot(C.x - qx, C.y - qy, C.z - qz);
+      if (h < R && t * L < bestT) { bestT = t * L; bc = C; br = R; bq.set(qx, qy, qz); }
+    };
+    for (const p of mode.planets) test(p.pos, T.ref === p ? p.radius * 1.35 : p.radius * 1.5 + 450);
+    test(NV_ORIGIN, mode.sunR * 2.6 + 300);
+    if (mode.station) test(mode.station.pos, T.ref === mode.station ? 200 : 900);
+    for (const o of mode.ships) if (o.capital && o.alive && o !== mode.player && T.ref !== o) test(o.pos, o.radius * 1.7 + 150);
+    if (bc) {
+      const n = NV.g.subVectors(bq, bc); let nl = n.length();
+      if (nl < 1e-3) { n.crossVectors(D, AX_Y); nl = n.length(); if (nl < 1e-3) { n.set(1, 0, 0); nl = 1; } }
+      return out.copy(bc).addScaledVector(n, br * 1.22 / nl);
+    }
+    const b = mode.belt;
+    if (b && T.k !== 'belt') {
+      const n = Math.min(90, Math.ceil(L / 220));
+      for (let i = 1; i < n; i++) {
+        const f = i / n, x = P.x + D.x * f, y = P.y + D.y * f, z = P.z + D.z * f, rr = Math.hypot(x, z);
+        if (Math.abs(rr - b.r) < b.w + 140 && Math.abs(y) < b.w * 0.3 + 160) {
+          if (L * (1 - f) < 420) break; // o destino fica no cinturão: segue reto e devagar
+          return out.set(x, (P.y >= 0 ? 1 : -1) * (b.w * 0.3 + 330), z);
+        }
+      }
+    }
+    return out.copy(S);
+  },
+  arrive(mode, ap) {
+    const T = ap.T, s = mode.player; this.ap = null; s.throttle = 0; s.assist = G.assistPref;
+    const t = Touch.enabled;
+    const hint = T.k === 'planet' ? (s.capital ? 'Capitais não pousam.' : t ? 'Toque em POUSAR embaixo para descer.' : '[L] pousa.')
+      : T.k === 'station' ? (t ? 'Toque em ATRACAR.' : '[F] atraca.') : T.k === 'wreck' ? (t ? 'Toque em SAQUEAR.' : '[F] saqueia.')
+      : T.k === 'derelict' ? (t ? 'Toque em RELIGAR.' : '[F] religa os sistemas.') : T.k === 'belt' ? 'Atire nas rochas para minerar.' : '';
+    G.msg(`Chegamos: ${T.name}. ${hint}`, 'good'); this.chip('DESTINO ALCANÇADO', 'good'); Sfx.ui();
+    if (this.sameWp(T) && (T.k === 'point' || T.k === 'belt' || T.k === 'cem' || T.k === 'wreck' || T.k === 'derelict')) this.d.wp = null;
+    if (T.k === 'planet' && !s.capital) this.tipOnce('arrive');
+    this.resT = 0; Bus.emit('nav:arrive', T); Bus.emit('nav:autopilot', false, ap, 'arrive');
+  },
+  // ---------------- HUD ----------------
+  chip(text, cls) { const e = this.el.chip; if (!e) return; e.textContent = text; e.className = 'on ' + (cls || ''); this.chipT = 2.2; },
+  hud(mode, dt) {
+    this.resT -= dt; this.sugT -= dt;
+    if (this.resT <= 0) { this.resT = 0.25; this.dest = this.resolve(mode); }
+    this.parent();
+    this.card(mode, dt);
+    this.marker(mode);
+  },
+  cardTop() {
+    const E = this.el, t = $('misTrk'), par = E.card.parentNode; if (!par) return;
+    const pr = par.getBoundingClientRect(); let top;
+    if (t && t.innerHTML && t.offsetParent) { const r = t.getBoundingClientRect(); top = r.bottom - pr.top + 5; }
+    else if (Touch.enabled) top = (innerHeight > innerWidth ? 130 : 100);
+    else { const m = $('msgs'); top = Math.max(150, m ? m.getBoundingClientRect().bottom - pr.top + 8 : 150); }
+    this.set('top', E.card, 'top', Math.round(top) + 'px');
+  },
+  card(mode, dt) {
+    const E = this.el, D = this.dest, ap = this.ap, s = mode.player, touch = Touch.enabled;
+    this.uiT -= dt; if (this.uiT > 0) return; this.uiT = 0.2;
+    this.cardTop();
+    let head = '', eta = '', ico = '', nm = '', ln = '', col = '#6fe3ff', btn = '', pb = 0, apCls = false;
+    if (mode.jump) {
+      const r = G.d.route; head = 'SALTO'; ico = '✦'; nm = r ? nvSysN(r.g, r.s) : '…'; ln = `Saltando em ${Math.max(0, mode.jump.t).toFixed(1).replace('.', ',')} s`; pb = 1 - mode.jump.t / mode.jump.total; apCls = true;
+    } else if (ap) {
+      const T = ap.T, d = ap.dRem || 0; apCls = true; btn = 'stop';
+      head = ap.kind === 'jump' ? 'PREPARANDO SALTO' : ap.kind === 'land' ? 'PILOTO AUTOMÁTICO · POUSO' : ap.kind === 'dock' ? 'PILOTO AUTOMÁTICO · ATRACAR' : 'PILOTO AUTOMÁTICO';
+      ico = '➤'; nm = ap.kind === 'jump' && G.d.route ? nvSysN(G.d.route.g, G.d.route.s) : T.name; col = '#6fe3ff';
+      const ph = ap.kind === 'jump' ? 'saindo do poço gravitacional' : { align: 'alinhando', cruise: 'cruzeiro', approach: 'aproximação', travel: 'a caminho' }[ap.phase] || 'a caminho';
+      ln = `${ph} · <b>${fmtDist(T.k === 'jumppt' ? d : this.showDist(T, mode))}</b>`; eta = '≈ ' + nvClock(this.eta(d, s)); pb = clamp(1 - d / (ap.d0 || 1), 0, 1);
+    } else if (mode.autoLand) {
+      apCls = true; btn = 'stop'; head = 'POUSO AUTOMÁTICO'; ico = '⤓'; nm = mode.autoLand.nome; ln = mode.entry ? 'entrando na atmosfera' : 'mergulho pelo lado iluminado';
+    } else if (D) {
+      head = D.head; ico = D.ico; nm = D.name; col = D.col;
+      if (D.here) {
+        const dist = this.distTo(D.T, mode), at = this.atTarget(D.T, mode);
+        if (at) ln = `<b>Você chegou.</b> ${nvEsc(D.why || '')}`;
+        else { ln = `<b>${fmtDist(this.showDist(D.T, mode))}</b>${D.why ? ' · ' + nvEsc(D.why) : ''}`; eta = '≈ ' + nvClock(this.eta(dist, s)); btn = 'go'; }
+      } else {
+        const r = G.d.route, n = D.next, ready = n && !n.err && r && r.g === n.g && r.s === n.s && !G.canJump(mode);
+        if (n && n.err) ln = nvEsc(n.err);
+        else if (n) { const hs = D.hops > 0 ? `${D.hops} salto${D.hops > 1 ? 's' : ''}` : D.hops === -2 ? 'outra galáxia' : ''; ln = `Salte para <b>${nvEsc(nvSysN(n.g, n.s))}</b>${hs ? ' · ' + hs : ''}`; if (!ready) btn = 'go'; else ln += touch ? ' · toque em SALTAR' : ' · [J]'; }
+      }
+    }
+    const on = !!(head && G.state === 'space');
+    this.set('on', E.card, 'cls', on ? 'on' + (apCls ? ' ap' : '') : '');
+    if (!on) return;
+    this.set('nc', E.card, '--nc', col);
+    this.set('h', E.h, 'text', head); this.set('eta', E.eta, 'text', eta); this.set('ico', E.ico, 'text', ico); this.set('nm', E.nm, 'text', nm); this.set('ln', E.ln, 'html', ln);
+    this.set('pb', E.pb, 'width', (pb * 100).toFixed(0) + '%');
+    const T = this.d && this.d.tips;
+    this.set('k', E.k, 'html', !touch && T && (!T.usedI || !T.usedTab) && G.d.playTime < 900 ? (btn === 'stop' ? '<u>[I]</u> desliga o piloto · <u>[Tab]</u> mapa do sistema' : '<u>[I]</u> ir até lá · <u>[Tab]</u> mapa do sistema') : '');
+    this.set('btn', E.go, 'cls', 'tb' + (touch && btn ? ' show' : '') + (btn === 'stop' ? ' stop' : ''));
+    this.set('btnT', E.go, 'html', btn === 'stop' ? 'PARAR' : 'IR ▸');
+    if (touch && btn === 'go') this.tipOnce(D && !D.here ? 'jump' : 'card');
+    else if (!touch && btn === 'go') this.tipOnce('card');
+  },
+  // indicador do destino em voo: retícula na tela ou seta em volta da mira
+  marker(mode) {
+    const E = this.el, mk = E.mk, D = this.dest, ap = this.ap, s = mode.player;
+    let T = ap ? ap.T : D && D.here ? D.T : null, col = ap ? '#6fe3ff' : D ? D.col : '#6fe3ff';
+    if (T && T.k === 'jumppt') T = null;
+    if (!T || G.state !== 'space' || mode.entry || (mode.autoLand && !ap)) { this.set('mk', mk, 'display', 'none'); return; }
+    const W = T.k === 'belt' ? this.beltPoint(mode, NV.o) : this.tPos(T);
+    const dist = this.distTo(T, mode);
+    if (this.atTarget(T, mode) && !ap) { this.set('mk', mk, 'display', 'none'); return; }
+    this.set('mk', mk, 'display', 'block'); this.set('mkc', mk, '--nc', col);
+    NV.a.copy(W).project(camera);
+    const behind = NV.a.z > 1, w = innerWidth, h = innerHeight;
+    let x = (NV.a.x * 0.5 + 0.5) * w, y = (-NV.a.y * 0.5 + 0.5) * h;
+    let off = behind || x < 30 || x > w - 30 || y < 70 || y > h - 50;
+    const ex = this.arrowEx();
+    if (!off) for (const r of ex) if (x > r[0] - 10 && x < r[2] + 10 && y > r[1] - 10 && y < r[3] + 10) { off = true; break; }
+    const etaS = nvClock(this.eta(dist, s));
+    if (!off) {
+      const misLbl = D && D.src === 'mis' && !ap; // o ◆ da missão já tem rótulo
+      const lb = misLbl || T.k === 'planet' || T.k === 'station' ? `≈ ${etaS}` : `${T.name} · ${fmtDist(this.showDist(T, mode))}`;
+      const up = Math.hypot(x - w / 2, y - h / 2) < 70; // não cobrir a mira
+      this.set('mklbv', E.mkLb, 'visibility', '');
+      if (this.c.mkoff !== '' || this.c.mkup !== up) { this.c.mkup = up; E.mkLb.style.left = ''; E.mkLb.style.top = up ? '-40px' : ''; }
+      this.set('mkoff', mk, 'cls', ''); this.set('mklb', E.mkLb, 'text', lb);
+      mk.style.transform = `translate(${x | 0}px,${y | 0}px)`; return;
+    }
+    // fora da tela: seta numa elipse em volta da mira, apontando para o destino
+    let dx = x - w / 2, dy = y - h / 2; if (behind) { dx = -dx; dy = -dy; } if (Math.abs(dx) + Math.abs(dy) < 1) dy = 1;
+    const a = Math.atan2(dy, dx), cx = w / 2, cy = h / 2;
+    let k = 1, px = 0, py = 0;
+    for (let i = 0; i < 20; i++) {
+      const rx = w * 0.42 * k, ry = (Touch.enabled ? Math.min(h * 0.36, h / 2 - 72) : h * 0.4) * k; // no toque: longe das barras do topo e dos botões de baixo
+      px = cx + Math.cos(a) * rx; py = cy + Math.sin(a) * ry;
+      const lx = px - Math.cos(a) * 34, ly = py - Math.sin(a) * 26; // o rótulo fica do lado de dentro
+      let bad = false; for (const r of ex) if ((px > r[0] - 18 && px < r[2] + 18 && py > r[1] - 18 && py < r[3] + 18) || (lx > r[0] - 30 && lx < r[2] + 30 && ly > r[1] - 10 && ly < r[3] + 10)) { bad = true; break; }
+      if (!bad || k < 0.18) break; k *= 0.9;
+    }
+    this.set('mkoff', mk, 'cls', 'off'); this.set('mklb', E.mkLb, 'text', fmtDist(this.showDist(T, mode))); this.c.mkup = null;
+    mk.style.transform = `translate(${px | 0}px,${py | 0}px)`;
+    E.mkAr.style.transform = `rotate(${(a + Math.PI / 2).toFixed(3)}rad)`;
+    const lx = -Math.cos(a) * 34, ly = -Math.sin(a) * 26; E.mkLb.style.left = (lx | 0) + 'px'; E.mkLb.style.top = (ly | 0) + 'px';
+    // rótulo some se cair sobre o rótulo de outro marcador (a seta basta; a distância também está no cartão)
+    const cxl = px + lx, cyl = py + ly, hw = 26, hh = 9; let hide = false;
+    for (const r of Markers.placed || []) if (r[2] - r[0] > 16 && cxl - hw < r[2] && cxl + hw > r[0] && cyl - hh < r[3] && cyl + hh > r[1]) { hide = true; break; }
+    this.set('mklbv', E.mkLb, 'visibility', hide ? 'hidden' : '');
+  },
+  // áreas que a seta/retícula evitam: as do núcleo (botões, radar) + painéis de texto da HUD (relidas a cada 0,5 s)
+  arrowEx() {
+    const base = Markers.exclusions ? Markers.exclusions() : [], now = performance.now();
+    if (this._exBase === base && now - (this._exT || 0) < 500) return this._ex;
+    this._exBase = base; this._exT = now; const out = base.slice();
+    for (const id of ['misTrk', 'misDebt', 'statusL', 'loc', 'tinfo', 'msgs', 'misComms', 'tStick']) { const e = document.getElementById(id); if (!e || !e.offsetParent) continue; const r = e.getBoundingClientRect(); if (r.width > 2 && r.height > 2) out.push([r.left - 4, r.top - 4, r.right + 4, r.bottom + 4]); }
+    return this._ex = out;
+  },
+  // prompt contextual: [J] Saltar quando o destino é outro sistema e a nave está pronta; no desktop, estado do piloto
+  prompt(mode, base) {
+    const D = this.dest, parts = [];
+    if (base) parts.push(base);
+    if (D && !D.here && D.next && !D.next.err && !mode.jump && !this.ap) {
+      const r = G.d.route; if (r && r.g === D.next.g && r.s === D.next.s && !G.canJump(mode)) parts.push(`[J] Saltar para ${nvSysN(r.g, r.s)}`);
+    }
+    if (!Touch.enabled && this.ap && !base) parts.push(`Piloto automático → ${this.ap.kind === 'jump' && G.d.route ? nvSysN(G.d.route.g, G.d.route.s) : this.ap.T.name} · [I] Desligar`);
+    return parts.length ? parts.join(' · ') : null;
+  },
+  // ---------------- dicas dos primeiros minutos ----------------
+  TIPS: {
+    card: { t: () => Touch.enabled ? '<b>Próximo destino.</b> Toque em <b>IR</b> e o piloto automático leva você até lá.' : '<b>Próximo destino.</b> Aperte <b>I</b> e o piloto automático leva você até lá.', at: 'card' },
+    ap: { t: () => Touch.enabled ? 'Mexer no manche, no acelerador ou atirar devolve o controle na hora.' : 'Qualquer comando (manche, W/S, tiro) devolve o controle na hora.', at: 'card' },
+    jump: { t: () => Touch.enabled ? 'Destino em outro sistema: <b>IR</b> traça a rota, afasta você dos planetas e salta.' : 'Destino em outro sistema: <b>I</b> traça a rota, afasta você dos planetas e salta.', at: 'card' },
+    arrive: { t: () => Touch.enabled ? 'Chegou! Toque em <b>POUSAR</b> para descer.' : 'Chegou! Aperte <b>L</b> para pousar.', at: 'act' },
+    map: { t: () => Touch.enabled ? '<b>MAPA</b> mostra o sistema inteiro: toque num lugar e escolha <b>IR</b>.' : '<b>Tab</b> abre o mapa do sistema: clique num lugar e escolha <b>IR</b>, <b>POUSAR</b> ou <b>MARCAR</b>. <b>M</b> abre a galáxia.', at: 'map' },
+  },
+  // guia dos primeiros minutos: começa quando o diálogo de abertura das Missões fecha (jogo novo)
+  guideTick(dt, st) {
+    const T = this.d && this.d.tips; if (!T) return;
+    const open = !!G.dialogOpen;
+    if (!T.guide && !this.guide && st === 'space' && !open && G.d.playTime < 240 && (this._dlgWas || !G.dialog || G.d.playTime > 25)) { T.guide = 1; this.guide = { step: 0, t: 0.8 }; }
+    this._dlgWas = open || (this._dlgWas && st !== 'space');
+    const g = this.guide; if (!g || st !== 'space' || open || G.transitioning) return;
+    if (this.tip) return; g.t -= dt; if (g.t > 0) return;
+    const touch = Touch.enabled;
+    if (g.step === 0) { if (!this.el.card.classList.contains('on')) { g.t = 0.5; return; } T.card = 0; this.tipOnce('card', true); g.step = 1; g.t = 1.2; }
+    else if (g.step === 1) { if (!T.usedTab) this.tipOnce('map', true); else T.map = 1; g.step = 2; g.t = 1.5; }
+    else if (g.step === 2) { G.msg('Dica: mercantes (brancos no radar) carregam carga valiosa. Atacá-los aumenta sua notoriedade ★.', 'info'); g.step = 3; g.t = 7; }
+    else { G.msg(touch ? 'Dica: os botões POUSAR e ATRACAR aparecem embaixo quando você chega perto. ALVO escolhe quem levar tiro.' : 'Dica: T seleciona alvos, F atraca na estação, L pousa perto de planetas.', 'info'); this.guide = null; }
+  },
+  tipOnce(id, force) {
+    const T = this.d && this.d.tips; if (!T || T[id] || this.tip) return;
+    if (G.state !== 'space' || G.dialogOpen || G.transitioning) return;
+    if (!force) {
+      if (this.guide || G.d.playTime < 4) return;
+      if (id !== 'ap' && G.threat() > 0.4) return; // nada de aula no meio do tiroteio
+      if (id !== 'ap' && id !== 'arrive' && performance.now() - (this.tipEnd || 0) < 4000) return;
+    }
+    if (id === 'arrive' && !Touch.enabled) { T[id] = 1; return; }
+    T[id] = 1; this.tip = id; this.tipT = id === 'card' ? 9 : 7.5; this.c.tipc = null;
+    const e = this.el.tip; e.innerHTML = this.TIPS[id].t(); this.placeTip();
+  },
+  placeTip() {
+    const e = this.el.tip, id = this.tip; if (!id) return;
+    const hud = $('hud').getBoundingClientRect();
+    if (this.TIPS[id].at === 'map' && Touch.enabled) {
+      const b = document.querySelector('#tTop [data-k="KeyM"]'), r = b && b.getBoundingClientRect();
+      if (!r || r.width < 4) { e.className = ''; this.tip = null; return; }
+      this.set('tipc', e, 'cls', 'on up'); e.style.bottom = 'auto'; e.style.left = Math.round(r.left - hud.left) + 'px'; e.style.top = Math.round(r.bottom - hud.top + 10) + 'px'; return;
+    }
+    if (this.TIPS[id].at === 'act') {
+      const a = $('tAct'), r = a && a.getBoundingClientRect();
+      if (!r || r.width < 4) { e.className = ''; this.tip = null; return; }
+      this.set('tipc', e, 'cls', 'on dn'); e.style.top = 'auto'; e.style.left = Math.round(r.left + r.width / 2 - hud.left - 20) + 'px'; e.style.bottom = Math.round(hud.bottom - r.top + 10) + 'px'; return;
+    }
+    const c = this.el.card; if (!c.classList.contains('on')) return;
+    const r = c.getBoundingClientRect();
+    this.set('tipc', e, 'cls', 'on up'); e.style.bottom = 'auto'; e.style.left = Math.round(r.left - hud.left) + 'px'; e.style.top = Math.round(r.bottom - hud.top + 10) + 'px';
+  },
+  tickTip(dt) {
+    if (this.chipT > 0) { this.chipT -= dt; if (this.chipT <= 0 && this.el.chip) this.el.chip.className = ''; }
+    if (!this.tip) return;
+    this.tipT -= dt;
+    if (this.tipT <= 0 || G.state !== 'space' || (this.tip === 'map' && this.d.tips.usedTab)) { this.el.tip.className = ''; this.c.tipc = ''; this.tip = null; this.tipEnd = performance.now(); return; }
+    this.placeTip();
+  },
+};
+
+// =====================================================================
+//  IMAGENS DOS PLANETAS (albedo real lido da GPU uma vez por planeta, sombreado em 2D; reserva: degradê)
+// =====================================================================
+const NavPix = {
+  cache: new Map(), rt: null, sc: null, cam: null, mat: null, buf: null, ok: true, S: 72,
+  get(p, mesh) {
+    const k = p.seed + ':' + p.biome; let c = this.cache.get(k); if (c) return c;
+    try { c = this.ok ? this.bake(p, mesh) : null; } catch (e) { this.ok = false; c = null; console.warn('[navegação] miniatura do planeta indisponível', e); }
+    if (!c) c = this.flat(p);
+    this.cache.set(k, c); if (this.cache.size > 40) this.cache.delete(this.cache.keys().next().value);
+    return c;
+  },
+  setup() {
+    if (this.rt) return;
+    this.rt = new THREE.WebGLRenderTarget(128, 64, { depthBuffer: false });
+    this.mat = new THREE.ShaderMaterial({
+      uniforms: { tA: { value: null }, tC: { value: null }, hasC: { value: 0 } },
+      vertexShader: 'varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.0,1.0);}',
+      fragmentShader: 'uniform sampler2D tA;uniform sampler2D tC;uniform float hasC;varying vec2 vUv;void main(){vec3 a=texture2D(tA,vUv).rgb;float c=hasC>0.5?texture2D(tC,vUv).r:0.0;gl_FragColor=vec4(pow(max(a,vec3(0.0)),vec3(1.0/2.2)),c);}',
+      depthTest: false, depthWrite: false,
+    });
+    const q = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.mat); q.frustumCulled = false;
+    this.sc = new THREE.Scene(); this.sc.add(q); this.cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1); this.buf = new Uint8Array(128 * 64 * 4);
+  },
+  bake(p, mesh) {
+    const body = mesh && mesh.userData && mesh.userData.body, u = body && body.material && body.material.uniforms;
+    if (!u || !u.tAlb || !u.tAlb.value) return null;
+    this.setup(); const M = this.mat.uniforms; M.tA.value = u.tAlb.value; M.hasC.value = u.uHasCld && u.uHasCld.value > 0.5 ? 1 : 0; M.tC.value = M.hasC.value ? u.tCld.value : u.tAlb.value;
+    const prev = renderer.getRenderTarget(), ac = renderer.autoClear;
+    renderer.setRenderTarget(this.rt); renderer.autoClear = true; renderer.render(this.sc, this.cam); renderer.readRenderTargetPixels(this.rt, 0, 0, 128, 64, this.buf);
+    renderer.setRenderTarget(prev); renderer.autoClear = ac;
+    const B = this.buf; let sum = 0; for (let i = 0; i < B.length; i += 37) sum += B[i]; if (sum === 0) return null; // leitura vazia (contexto perdido etc.)
+    const S = this.S, cv = document.createElement('canvas'); cv.width = cv.height = S; const g = cv.getContext('2d'), img = g.createImageData(S, S), D = img.data;
+    const qi = NV.q.copy(body.quaternion).invert(), L = NV.a.copy(p.pos).negate().setY(0).normalize(), n = NV.b, C = planetColors(p), atm = C.sky;
+    const ar = Math.round(atm.r * 255), ag = Math.round(atm.g * 255), ab = Math.round(atm.b * 255);
+    for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) {
+      const x = (i + 0.5) / S * 2 - 1, z = (j + 0.5) / S * 2 - 1, r2 = x * x + z * z, o = (j * S + i) * 4;
+      if (r2 > 1) { // halo de atmosfera
+        const rr = Math.sqrt(r2); if (rr > 1.12) continue; const k = (1 - (rr - 1) / 0.12); const lit = clamp((x * L.x + z * L.z) / rr * 0.8 + 0.35, 0, 1);
+        D[o] = ar; D[o + 1] = ag; D[o + 2] = ab; D[o + 3] = Math.round(k * k * 150 * lit); continue;
+      }
+      n.set(x, Math.sqrt(1 - r2), z); const nd = n.dot(L);
+      NV.c.copy(n).applyQuaternion(qi);
+      let ph = Math.atan2(NV.c.z, -NV.c.x); if (ph < 0) ph += TAU;
+      const th = Math.acos(clamp(NV.c.y, -1, 1)), uu = ph / TAU, vv = 1 - th / Math.PI;
+      const ti = ((Math.min(63, Math.floor(vv * 64)) * 128) + Math.min(127, Math.floor(uu * 128))) * 4;
+      let r = B[ti], gg = B[ti + 1], b = B[ti + 2]; const cl = B[ti + 3] / 255 * 0.85;
+      r += (235 - r) * cl; gg += (240 - gg) * cl; b += (250 - b) * cl;
+      const lit = 0.13 + 0.95 * smooth(-0.12, 0.3, nd) * (0.55 + 0.45 * Math.max(0, nd)), rim = Math.pow(1 - n.y, 3) * smooth(-0.2, 0.4, nd) * 0.7;
+      D[o] = clamp(r * lit + ar * rim, 0, 255); D[o + 1] = clamp(gg * lit + ag * rim, 0, 255); D[o + 2] = clamp(b * lit + ab * rim, 0, 255); D[o + 3] = 255;
+    }
+    g.putImageData(img, 0, 0); return cv;
+  },
+  flat(p) {
+    const S = this.S, cv = document.createElement('canvas'); cv.width = cv.height = S; const g = cv.getContext('2d'), C = planetColors(p), h = S / 2;
+    const L = NV.a.copy(p.pos).negate().setY(0).normalize();
+    const gr = g.createRadialGradient(h + L.x * h * 0.45, h + L.z * h * 0.45, 2, h, h, h * 0.9);
+    gr.addColorStop(0, '#' + C.shore.getHexString()); gr.addColorStop(0.45, '#' + C.mid.getHexString()); gr.addColorStop(1, '#' + C.low.clone().multiplyScalar(0.25).getHexString());
+    g.fillStyle = gr; g.beginPath(); g.arc(h, h, h * 0.89, 0, TAU); g.fill(); return cv;
+  },
+};
+
+// =====================================================================
+//  MAPA DO SISTEMA
+// =====================================================================
+const NavMap = {
+  on: false, el: {}, cv: null, g: null, k: 1, cx: 0, cz: 0, fitK: 1, sel: null, selKey: '', items: [], ptr: new Map(), pinch: null, drag: null, area: null, fr: 0, dirty: true, stars: null, pt: null, sysKey: '',
+  init() {
+    const root = document.createElement('div'); root.id = 'navMap'; root.className = 'screen hidden';
+    root.innerHTML = '<canvas id="navMapC"></canvas><div id="navMapTop"><h2></h2><div></div></div><span class="btn" id="navMapX">FECHAR</span>' +
+      '<div id="navZoom"><span class="btn" data-z="in">+</span><span class="btn" data-z="out">−</span><span class="btn" data-z="fit">◎</span></div>' +
+      '<div id="navMapInfo" class="panel"></div><div id="navMapHint">Clique num lugar para ver as opções · arraste para mover · roda do mouse: zoom · Tab ou ESC fecha · M: galáxia</div>';
+    document.body.appendChild(root);
+    const tabs = document.createElement('div'); tabs.id = 'navTabs'; tabs.innerHTML = '<b data-nt="sys">◉ SISTEMA</b><b data-nt="gal">✦ GALÁXIA</b>'; document.body.appendChild(tabs);
+    const E = this.el; E.root = root; E.top = root.querySelector('#navMapTop'); E.info = root.querySelector('#navMapInfo'); E.x = root.querySelector('#navMapX'); E.zoom = root.querySelector('#navZoom'); E.tabs = tabs;
+    this.cv = root.querySelector('#navMapC'); this.g = this.cv.getContext('2d');
+    E.x.addEventListener('click', () => { Sfx.ui(); G.closeMap(); });
+    E.zoom.addEventListener('click', e => { const b = e.target.closest('[data-z]'); if (!b) return; Sfx.ui(); const z = b.dataset.z, A = this.area; if (z === 'fit') this.fit(); else this.zoomAt(A.x + A.w / 2, A.y + A.h / 2, z === 'in' ? 1.6 : 1 / 1.6); });
+    E.info.addEventListener('click', e => { const b = e.target.closest('[data-n]'); if (!b || b.classList.contains('dis')) return; this.cmd(b.dataset.n); });
+    tabs.addEventListener('click', e => { const b = e.target.closest('[data-nt]'); if (!b) return; this.tab(b.dataset.nt); });
+    const cv = this.cv;
+    cv.addEventListener('pointerdown', e => this.pdown(e)); cv.addEventListener('pointermove', e => this.pmove(e));
+    cv.addEventListener('pointerup', e => this.pup(e)); cv.addEventListener('pointercancel', e => this.pup(e, true));
+    cv.addEventListener('wheel', e => { e.preventDefault(); this.zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.2 : 1 / 1.2); }, { passive: false });
+  },
+  // ---------- abrir / fechar / abas ----------
+  open(selKey) {
+    const M = G.space; if (G.state !== 'space' || !M || !M.player) return;
+    G.state = 'map'; G.releaseLock(); Sfx.engine(0, false, false); this.show(selKey); Sfx.ui();
+    if (Nav.d && Nav.d.tips) Nav.d.tips.usedTab = 1;
+  },
+  show(selKey) {
+    this.on = true; this.el.root.classList.remove('hidden'); HUD.show(false);
+    const M = G.space, key = M.gi + '-' + M.si;
+    if (this.sysKey !== key) { this.sysKey = key; this.stars = null; this.k = 0; }
+    this.layout(); if (!this.k) this.fit();
+    this.sel = null; this.selKey = '';
+    this.collect(); if (selKey) { const it = this.items.find(i => i.key === selKey); if (it) this.select(it, true); }
+    this.draw(); this.info(); this.tabsSync();
+  },
+  hide() { this.on = false; this.el.root.classList.add('hidden'); this.ptr.clear(); this.pinch = this.drag = null; },
+  tab(t) {
+    if (G.state !== 'map') return; Sfx.ui();
+    if (Nav.d) Nav.d.view = t;
+    if (t === 'gal' && this.on) { this.hide(); MapUI.open(); }
+    else if (t === 'sys' && !this.on) { MapUI.close(); this.show(); }
+    this.tabsSync();
+  },
+  tabsSync() {
+    const st = G.state === 'map', k = st ? (this.on ? 'sys' : 'gal') : '';
+    if (k === this._tabK) return; this._tabK = k; const E = this.el.tabs; E.classList.toggle('on', st);
+    for (const b of E.children) b.classList.toggle('on', b.dataset.nt === k);
+  },
+  // ---------- geometria ----------
+  layout() {
+    const W = innerWidth, H = innerHeight, touch = Touch.enabled, portrait = H > W;
+    const sl = 0; let A;
+    if (portrait) A = { x: 8 + sl, y: 54, w: W - 16, h: Math.min(W, H * 0.5) - 54 };
+    else if (touch) A = { x: 10 + sl, y: 50, w: W - 262 - 30 - sl, h: H - 50 - 58 };
+    else A = { x: 20, y: 64, w: W - 330 - 60, h: H - 64 - 90 };
+    this.area = A;
+    const E = this.el, xr = portrait ? 10 : (W - (A.x + A.w)) + 2;
+    E.x.style.right = xr + 'px'; E.x.style.left = 'auto';
+    E.zoom.style.right = xr + 'px'; E.zoom.style.left = 'auto';
+    if (portrait) { E.zoom.style.top = (A.y + A.h - 50) + 'px'; E.zoom.style.bottom = 'auto'; }
+    else if (!touch) { E.zoom.style.top = 'auto'; E.zoom.style.bottom = '36px'; }
+    else { E.zoom.style.top = 'auto'; E.zoom.style.bottom = (touch ? 8 : 36) + 'px'; }
+    const dpr = Math.min(devicePixelRatio || 1, 2); this.cv.width = Math.round(W * dpr); this.cv.height = Math.round(H * dpr); this.g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  },
+  extent() {
+    const M = G.space; let r = M.sunR * 3;
+    for (const p of M.planets) r = Math.max(r, Math.hypot(p.pos.x, p.pos.z) + p.radius * 1.5);
+    if (M.station) r = Math.max(r, Math.hypot(M.station.pos.x, M.station.pos.z) + 300);
+    if (M.belt) r = Math.max(r, M.belt.r + M.belt.w);
+    const P = M.player.pos; r = Math.max(r, Math.hypot(P.x, P.z) + 200);
+    return r;
+  },
+  // enquadra tudo o que importa (caixa envolvente, não o círculo): aproveita a tela larga do celular
+  fit() {
+    const M = G.space, A = this.area, b = [0, 0, 0, 0], inc = (x, z, r) => { b[0] = Math.min(b[0], x - r); b[1] = Math.min(b[1], z - r); b[2] = Math.max(b[2], x + r); b[3] = Math.max(b[3], z + r); };
+    inc(0, 0, M.sunR * 2);
+    for (const p of M.planets) inc(p.pos.x, p.pos.z, p.radius * 1.3);
+    if (M.station) inc(M.station.pos.x, M.station.pos.z, 200);
+    if (M.cemetery) inc(M.cemetery.pos.x, M.cemetery.pos.z, 300);
+    for (const o of M.derelicts || []) if (o.alive) inc(o.pos.x, o.pos.z, 150);
+    inc(M.player.pos.x, M.player.pos.z, 200);
+    const w = b[2] - b[0], h = b[3] - b[1], pad = Touch.enabled ? 26 : 40;
+    this.fitK = Math.min((A.w - pad * 2) / w, (A.h - pad * 2) / h); this.k = this.fitK; this.cx = (b[0] + b[2]) / 2; this.cz = (b[1] + b[3]) / 2; this.dirty = true;
+  },
+  clampView() { const lim = this.extent() * 1.2; this.cx = clamp(this.cx, -lim, lim); this.cz = clamp(this.cz, -lim, lim); this.k = clamp(this.k, this.fitK * 0.6, this.fitK * 40); },
+  zoomAt(sx, sy, f) { const w = this.s2w(sx, sy); this.k *= f; this.clampView(); const A = this.area; this.cx = w.x - (sx - (A.x + A.w / 2)) / this.k; this.cz = w.z - (sy - (A.y + A.h / 2)) / this.k; this.clampView(); this.dirty = true; },
+  w2s(x, z) { const A = this.area; return { x: A.x + A.w / 2 + (x - this.cx) * this.k, y: A.y + A.h / 2 + (z - this.cz) * this.k }; },
+  s2w(sx, sy) { const A = this.area; return { x: this.cx + (sx - (A.x + A.w / 2)) / this.k, z: this.cz + (sy - (A.y + A.h / 2)) / this.k }; },
+  // ---------- itens (o que dá para tocar) ----------
+  collect() {
+    const M = G.space, P = M.player.pos, out = [], gd = G.d;
+    const add = (key, T, kind, x, z, r, extra) => { const s = this.w2s(x, z); out.push(Object.assign({ key, T, kind, sx: s.x, sy: s.y, r, d: T ? Nav.distTo(T, M) : 0 }, extra || {})); };
+    for (const p of M.planets) add('pl:' + p.idx, Nav.planetT(p), 'planet', p.pos.x, p.pos.z, this.pr(p), { p, vis: !!gd.planetsVisited[`${M.gi}-${M.si}-${p.idx}`] });
+    if (M.station) add('st', Nav.stationT(M), 'station', M.station.pos.x, M.station.pos.z, 9);
+    if (M.belt) { const b = Nav.beltPoint(M, NV.h); add('belt', Nav.beltT(M), 'belt', b.x, b.z, 7); }
+    if (M.cemetery) add('cem', { k: 'cem', ref: M.cemetery, name: 'Cemitério de naves' }, 'cem', M.cemetery.pos.x, M.cemetery.pos.z, 9);
+    for (const o of M.derelicts || []) if (o.alive && o.state !== 'done') add('dr:' + (o.key || o.name), Nav.derT(o), 'derelict', o.pos.x, o.pos.z, 7, { o });
+    for (const w of M.wrecks) if (!w.looted && !(String(w.id)[0] === 'c' && M.cemetery)) add('wr:' + w.key, { k: 'wreck', ref: w, name: 'Destroço' }, 'wreck', w.pos.x, w.pos.z, 5);
+    for (const o of M.ships) if (o.capital && o.alive && o !== M.player && o.pos.distanceTo(P) < 30000) add('sh:' + o.name, { k: 'ship', ref: o, name: o.name }, 'cap', o.pos.x, o.pos.z, 8, { o });
+    // objetivos de missão (◆) que não são planeta/estação
+    const seen = new Set();
+    for (let i = 0; i < nvMisN; i++) {
+      const r = NV_MIS[i], T = Nav.tFromMark(M, r); if (T.k === 'planet' || T.k === 'station' || T.k === 'derelict') continue;
+      const k = 'mis:' + Math.round(r.p.x / 50) + ':' + Math.round(r.p.z / 50); if (seen.has(k)) continue; seen.add(k);
+      add(k, T, 'mis', r.p.x, r.p.z, 8, { col: r.col });
+    }
+    const wp = Nav.d && Nav.d.wp; if (wp && wp.k === 'point' && nvHere(wp)) add('pt', Nav.wpTarget(wp, M), 'point', wp.p[0], wp.p[2], 8);
+    if (this.pt) add('ptsel', this.pt, 'point', this.pt.pos.x, this.pt.pos.z, 8);
+    add('star', { k: 'star', ref: null, pos: NV_ORIGIN, name: M.sys.star.nome }, 'star', 0, 0, Math.max(8, M.sunR * this.k));
+    this.items = out;
+  },
+  pr(p) { return clamp(p.radius * this.k, Touch.enabled ? 9 : 8, 30); },
+  // ---------- desenho ----------
+  draw() {
+    const g = this.g, M = G.space, W = innerWidth, H = innerHeight, t = performance.now() / 1000, A = this.area, touch = Touch.enabled;
+    this.dirty = false; this.collect();
+    const sc = this.w2s(0, 0), starC = '#' + new THREE.Color(M.sys.star.cor).getHexString();
+    // fundo
+    g.fillStyle = '#02040a'; g.fillRect(0, 0, W, H);
+    const bg = g.createRadialGradient(sc.x, sc.y, 10, sc.x, sc.y, Math.max(W, H) * 0.8);
+    bg.addColorStop(0, `#${M.gal.tint.clone().multiplyScalar(0.22).getHexString()}`); bg.addColorStop(1, 'rgba(2,4,10,0)'); g.fillStyle = bg; g.fillRect(0, 0, W, H);
+    if (!this.stars) { const r = mulberry32(hash(Universe.seed, 'navmap', M.gi, M.si)); this.stars = []; for (let i = 0; i < 260; i++) this.stars.push([r(), r(), r()]); }
+    for (const s of this.stars) { g.fillStyle = `rgba(255,255,255,${(0.15 + s[2] * 0.45).toFixed(2)})`; g.fillRect(s[0] * W, s[1] * H, s[2] > 0.85 ? 1.6 : 1, s[2] > 0.85 ? 1.6 : 1); }
+    // anéis de distância (escala)
+    const step = this.niceStep(), maxR = this.extent() * 1.15;
+    g.lineWidth = 1; g.setLineDash([2, 6]); g.strokeStyle = 'rgba(160,190,255,.07)';
+    for (let r = step; r < maxR; r += step) { g.beginPath(); g.arc(sc.x, sc.y, r * this.k, 0, TAU); g.stroke(); }
+    g.setLineDash([]);
+    // órbitas
+    for (const it of this.items) if (it.kind === 'planet') {
+      const p = it.p, r = Math.hypot(p.pos.x, p.pos.z) * this.k, s = it.key === this.selKey;
+      g.strokeStyle = s ? 'rgba(255,220,170,.45)' : 'rgba(160,190,255,.16)'; g.lineWidth = s ? 1.5 : 1; g.beginPath(); g.arc(sc.x, sc.y, r, 0, TAU); g.stroke();
+    }
+    // cinturão: as rochas de verdade
+    if (M.belt) {
+      const b = M.belt; g.strokeStyle = 'rgba(200,185,160,.07)'; g.lineWidth = Math.max(2, b.w * 2 * this.k); g.beginPath(); g.arc(sc.x, sc.y, b.r * this.k, 0, TAU); g.stroke();
+      g.fillStyle = 'rgba(210,195,170,.55)';
+      for (const a of M.asteroids) { if (!a.alive) continue; const q = this.w2s(a.pos.x, a.pos.z), z = a.r > 40 ? 2 : 1.2; g.fillRect(q.x - z / 2, q.y - z / 2, z, z); }
+    }
+    // estrela
+    const sr = Math.max(6, M.sunR * this.k);
+    let gl = g.createRadialGradient(sc.x, sc.y, 0, sc.x, sc.y, sr * 5); gl.addColorStop(0, starC + 'cc'); gl.addColorStop(0.25, starC + '44'); gl.addColorStop(1, starC + '00');
+    g.fillStyle = gl; g.beginPath(); g.arc(sc.x, sc.y, sr * 5, 0, TAU); g.fill();
+    gl = g.createRadialGradient(sc.x, sc.y, 0, sc.x, sc.y, sr); gl.addColorStop(0, '#ffffff'); gl.addColorStop(0.6, starC); gl.addColorStop(1, starC + 'aa');
+    g.fillStyle = gl; g.beginPath(); g.arc(sc.x, sc.y, sr, 0, TAU); g.fill();
+    // rota planejada até o destino (ou até a seleção)
+    this.pathLbl = null; this.drawPath(g);
+    // itens
+    const labels = []; const font = touch ? 11 : 12;
+    const lab = (it, l1, l2, col, l3, c3) => labels.push({ it, l1, l2, col, l3, c3 });
+    for (const it of this.items) {
+      const x = it.sx, y = it.sy, sel = it.key === this.selKey;
+      if (it.kind === 'planet') {
+        const p = it.p, r = it.r, img = NavPix.get(p, p.mesh);
+        if (p.rings) { g.save(); g.translate(x, y); g.rotate(p.tilt); g.strokeStyle = 'rgba(230,215,190,.45)'; g.lineWidth = Math.max(1.2, r * 0.16); g.beginPath(); g.ellipse(0, 0, r * 1.95, r * 0.62, 0, 0, TAU); g.stroke(); g.restore(); }
+        g.drawImage(img, x - r * 1.12, y - r * 1.12, r * 2.24, r * 2.24);
+        const civ = NavCiv.planet(M.gi, M.si, p.idx);
+        lab(it, p.nome, BIOMES[p.biome].nome + (it.vis ? ' ✓' : ''), it.vis ? '#b8ffb0' : '#efe6d6', NavCiv.line(civ), civ && civ.col);
+      } else if (it.kind === 'station') {
+        const a = t * 0.6; g.save(); g.translate(x, y); g.rotate(a); g.strokeStyle = '#ffb454'; g.lineWidth = 2.2; g.beginPath();
+        for (let i = 0; i < 6; i++) { const q = i / 6 * TAU; g.lineTo(Math.cos(q) * 8, Math.sin(q) * 8); } g.closePath(); g.stroke();
+        g.fillStyle = '#ffb454'; g.fillRect(-2.5, -2.5, 5, 5); g.restore();
+        g.shadowColor = '#ffb454'; g.shadowBlur = 10; g.strokeStyle = 'rgba(255,180,84,.5)'; g.beginPath(); g.arc(x, y, 12, 0, TAU); g.stroke(); g.shadowBlur = 0;
+        lab(it, M.station.nome, 'Porto Livre · zona segura', '#ffcf8a');
+      } else if (it.kind === 'belt') {
+        g.fillStyle = 'rgba(210,195,170,.9)'; g.beginPath(); g.arc(x, y, 3.5, 0, TAU); g.fill();
+        lab(it, 'Cinturão', 'minério', 'rgba(225,210,185,.85)');
+      } else if (it.kind === 'cem') {
+        g.strokeStyle = '#b8b0c8'; g.lineWidth = 1.5; for (let i = 0; i < 3; i++) { g.beginPath(); g.arc(x + (i - 1) * 4, y + (i % 2) * 3 - 1, 4, 0, TAU); g.stroke(); }
+        lab(it, 'Cemitério de naves', 'carcaças e armadilhas', '#cfc8dc');
+      } else if (it.kind === 'derelict') {
+        const al = it.o.sig === 'desconhecido', col = al ? '#c89aff' : '#ffcf5a', ph = (t * 1.2) % 1;
+        g.strokeStyle = col; g.globalAlpha = 1 - ph; g.lineWidth = 2; g.beginPath(); g.arc(x, y, 5 + ph * 12, 0, TAU); g.stroke(); g.globalAlpha = 1;
+        g.fillStyle = col; g.beginPath(); g.arc(x, y, 3.5, 0, TAU); g.fill();
+        lab(it, al ? 'Sinal desconhecido' : 'Sinal de socorro', it.o.def ? it.o.def.nome : '', col);
+      } else if (it.kind === 'wreck') {
+        g.strokeStyle = '#d0a0ff'; g.lineWidth = 1.6; g.beginPath(); g.moveTo(x - 3.5, y - 3.5); g.lineTo(x + 3.5, y + 3.5); g.moveTo(x + 3.5, y - 3.5); g.lineTo(x - 3.5, y + 3.5); g.stroke();
+        if (sel || this.k > this.fitK * 2) lab(it, 'Destroço', '', '#d8b8ff');
+      } else if (it.kind === 'cap') {
+        const o = it.o, hos = hostile(o.faction, 'jogador') || o.aggressor === M.player, col = o.boardable || o.disabled ? '#8dff7a' : hos ? '#ff6a4a' : (FACTIONS[o.faction] ? FACTIONS[o.faction].cor : '#e8e0d0');
+        g.fillStyle = col; g.strokeStyle = 'rgba(0,0,0,.7)'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(x, y - 8); g.lineTo(x + 8, y); g.lineTo(x, y + 8); g.lineTo(x - 8, y); g.closePath(); g.fill(); g.stroke();
+        lab(it, o.def.nome, o.name !== o.def.nome ? o.name : (FACTIONS[o.faction] ? FACTIONS[o.faction].nome : ''), col);
+      } else if (it.kind === 'mis') {
+        const col = it.col || '#ff5ad8'; g.save(); g.translate(x, y); g.rotate(Math.PI / 4); g.shadowColor = col; g.shadowBlur = 12; g.strokeStyle = col; g.lineWidth = 2.5; g.strokeRect(-6, -6, 12, 12); g.restore();
+        lab(it, '◆ ' + it.T.name, '', col);
+      } else if (it.kind === 'point') {
+        g.strokeStyle = '#6fe3ff'; g.lineWidth = 2; g.beginPath(); g.arc(x, y, 7, 0, TAU); g.moveTo(x - 12, y); g.lineTo(x - 4, y); g.moveTo(x + 4, y); g.lineTo(x + 12, y); g.moveTo(x, y - 12); g.lineTo(x, y - 4); g.moveTo(x, y + 4); g.lineTo(x, y + 12); g.stroke();
+        lab(it, it.key === 'pt' ? 'Ponto marcado' : 'Ponto no espaço', '', '#9fefff');
+      }
+      if (sel) { g.strokeStyle = '#ffffff'; g.lineWidth = 1.5; g.setLineDash([4, 4]); g.lineDashOffset = -t * 12; g.beginPath(); g.arc(x, y, (it.kind === 'planet' ? it.r : 8) + 9, 0, TAU); g.stroke(); g.setLineDash([]); g.lineDashOffset = 0; }
+      if (Nav.sameWp(it.T) && it.kind !== 'point') { g.strokeStyle = '#6fe3ff'; g.lineWidth = 1.5; g.beginPath(); g.arc(x, y, (it.kind === 'planet' ? it.r : 8) + 5, 0, TAU); g.stroke(); }
+    }
+    // naves em alcance de sensor (pontos pequenos) — hostis em vermelho
+    for (const o of M.ships) {
+      if (o === M.player || !o.alive || o.capital || o.pos.distanceTo(M.player.pos) > 9000) continue;
+      const q = this.w2s(o.pos.x, o.pos.z), hos = !o.disabled && hostile(o.faction, 'jogador');
+      g.fillStyle = o.disabled ? '#8dff7a' : hos ? '#ff4d3a' : o.faction === 'mercante' ? 'rgba(232,224,208,.75)' : 'rgba(111,176,255,.8)';
+      if (hos) { g.beginPath(); g.moveTo(q.x, q.y - 4); g.lineTo(q.x + 3.5, q.y + 3); g.lineTo(q.x - 3.5, q.y + 3); g.closePath(); g.fill(); } else g.fillRect(q.x - 1.5, q.y - 1.5, 3, 3);
+    }
+    // você
+    this.drawMe(g, t);
+    // rótulos (sem sobreposição: tenta direita, esquerda, embaixo, em cima)
+    const placed = [[0, 0, 0, 0]]; const T = this.el.top.getBoundingClientRect(); placed.push([T.left - 4, T.top - 4, T.right + 4, T.bottom + 4]);
+    const zb = this.el.zoom.getBoundingClientRect(); placed.push([zb.left, zb.top, zb.right, zb.bottom]);
+    const xb = this.el.x.getBoundingClientRect(); placed.push([xb.left, xb.top, xb.right, xb.bottom]);
+    const tb = this.el.tabs.getBoundingClientRect(); if (tb.width) placed.push([tb.left, tb.top, tb.right, tb.bottom]);
+    for (const it of this.items) { const r = it.kind === 'planet' ? it.r + (it.key === this.selKey ? 10 : 2) : it.kind === 'star' ? Math.max(6, M.sunR * this.k) + 4 : 5; placed.push([it.sx - r, it.sy - r, it.sx + r, it.sy + r]); }
+    { const q = this.w2s(M.player.pos.x, M.player.pos.z); placed.push([q.x - 13, q.y - 13, q.x + 13, q.y + 27]); }
+    const hitR = (a, b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+    labels.sort((a, b) => (b.it.key === this.selKey) - (a.it.key === this.selKey) || (a.it.kind === 'planet' ? -1 : 0) - (b.it.kind === 'planet' ? -1 : 0));
+    for (const L of labels) {
+      g.font = `bold ${font}px Consolas,monospace`; const w1 = g.measureText(L.l1).width; g.font = `${font - 2}px Consolas,monospace`;
+      const w2 = L.l2 ? g.measureText(L.l2).width : 0, w3 = L.l3 ? g.measureText(L.l3).width : 0, w = Math.max(w1, w2, w3), lh = font + 2, h = lh * (1 + (L.l2 ? 1 : 0) + (L.l3 ? 1 : 0));
+      const it = L.it, rr = (it.kind === 'planet' ? it.r : 7) + 5;
+      const cands = [[it.sx + rr, it.sy - h / 2], [it.sx - rr - w, it.sy - h / 2], [it.sx - w / 2, it.sy + rr], [it.sx - w / 2, it.sy - rr - h],
+        [it.sx + rr, it.sy - h - 4], [it.sx + rr, it.sy + 4], [it.sx - rr - w, it.sy - h - 4], [it.sx - rr - w, it.sy + 4]];
+      let ok = null;
+      for (const [lx, ly] of cands) { const R = [lx - 2, ly - 1, lx + w + 2, ly + h + 1]; if (R[0] < A.x - 6 || R[2] > A.x + A.w + 6 || R[1] < 0 || R[3] > H) continue; if (placed.some(p => hitR(R, p))) continue; ok = [lx, ly, R]; break; }
+      if (!ok && it.key === this.selKey) { const [lx, ly] = cands[0]; ok = [lx, ly, [lx, ly, lx + w, ly + h]]; }
+      if (!ok) continue; placed.push(ok[2]);
+      const [lx, ly] = ok; g.textBaseline = 'top';
+      g.fillStyle = 'rgba(2,4,10,.55)'; g.fillRect(lx - 3, ly - 1, w + 6, h + 1);
+      g.font = `bold ${font}px Consolas,monospace`; g.fillStyle = L.col; g.fillText(L.l1, lx, ly);
+      g.font = `${font - 2}px Consolas,monospace`; g.fillStyle = 'rgba(239,230,214,.62)'; if (L.l2) g.fillText(L.l2, lx, ly + lh);
+      if (L.l3) { g.fillStyle = L.c3 || '#ffd9a0'; g.fillText(L.l3, lx, ly + lh * (L.l2 ? 2 : 1)); }
+      g.textBaseline = 'alphabetic';
+    }
+    if (this.pathLbl) { const L = this.pathLbl; g.font = 'bold 11px Consolas,monospace'; const w = g.measureText(L.txt).width, R = [L.x - w / 2 - 4, L.y - 17, L.x + w / 2 + 4, L.y - 2];
+      if (!placed.some(p => hitR(R, p))) { g.fillStyle = 'rgba(2,4,10,.78)'; g.fillRect(R[0], R[1], R[2] - R[0], R[3] - R[1]); g.fillStyle = L.col; g.fillText(L.txt, L.x - w / 2, L.y - 5); } }
+    // escala (à esquerda dos botões de zoom)
+    { const px = step * this.k, txt = fmtDist(step); g.font = '11px Consolas,monospace'; const tw = g.measureText(txt).width;
+      const sx = zb.left - 18 - px - tw - 6, sy = zb.top + zb.height / 2 + 4, tl = tb.width ? tb.right + 10 : A.x;
+      if (sx > tl) { g.strokeStyle = 'rgba(239,230,214,.5)'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(sx, sy - 4); g.lineTo(sx, sy); g.lineTo(sx + px, sy); g.lineTo(sx + px, sy - 4); g.stroke(); g.fillStyle = 'rgba(239,230,214,.6)'; g.fillText(txt, sx + px + 6, sy); } }
+  },
+  niceStep() { const want = 90 / this.k; const e = Math.pow(10, Math.floor(Math.log10(want))); for (const m of [1, 2, 5, 10]) if (m * e >= want) return m * e; return 10 * e; },
+  drawMe(g, t) {
+    const M = G.space, s = M.player, q = this.w2s(s.pos.x, s.pos.z); s.fwd(NV.a); const a = Math.atan2(NV.a.z, NV.a.x);
+    const ph = (t * 0.8) % 1; g.strokeStyle = `rgba(255,180,84,${(0.7 * (1 - ph)).toFixed(2)})`; g.lineWidth = 2; g.beginPath(); g.arc(q.x, q.y, 6 + ph * 16, 0, TAU); g.stroke();
+    g.save(); g.translate(q.x, q.y); g.rotate(a); g.fillStyle = '#ffb454'; g.strokeStyle = '#1a1008'; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(11, 0); g.lineTo(-7, 6.5); g.lineTo(-3.5, 0); g.lineTo(-7, -6.5); g.closePath(); g.fill(); g.stroke(); g.restore();
+    g.font = 'bold 10px Consolas,monospace'; g.fillStyle = '#ffb454'; g.textAlign = 'center'; g.fillText('VOCÊ', q.x, q.y + 22); g.textAlign = 'left';
+  },
+  // rota tracejada: jogador → desvio → destino (piloto ativo, seleção ou destino atual)
+  drawPath(g) {
+    const M = G.space, s = M.player; let T = null, col = '#6fe3ff';
+    if (Nav.ap && Nav.ap.T.k !== 'jumppt') T = Nav.ap.T; else if (this.sel && this.sel.T && this.sel.kind !== 'star') T = this.sel.T; else if (Nav.dest && Nav.dest.here) { T = Nav.dest.T; col = Nav.dest.col; }
+    if (!T) return;
+    const ap = { kind: 'go', T }, S = Nav.stopPoint(M, ap, NV.g.clone()); if (!S) return;
+    const A = Nav.aim(M, s.pos, S, T, NV.h.clone()), p0 = this.w2s(s.pos.x, s.pos.z), p1 = this.w2s(A.x, A.z), p2 = this.w2s(S.x, S.z);
+    g.save(); g.strokeStyle = col; g.lineWidth = 2; g.globalAlpha = 0.75; g.setLineDash([7, 6]); g.lineDashOffset = -performance.now() / 60; g.shadowColor = col; g.shadowBlur = 6;
+    g.beginPath(); g.moveTo(p0.x, p0.y); if (Math.hypot(p1.x - p2.x, p1.y - p2.y) > 3) g.lineTo(p1.x, p1.y); g.lineTo(p2.x, p2.y); g.stroke(); g.restore();
+    // rótulo no meio do trajeto (desenhado depois dos itens, se couber)
+    const d = Nav.distTo(T, M), l1 = Math.hypot(p1.x - p0.x, p1.y - p0.y), l2 = Math.hypot(p2.x - p1.x, p2.y - p1.y), half = (l1 + l2) / 2;
+    this.pathLbl = null;
+    if (d > 60 && l1 + l2 > 90) { const f = half <= l1 ? half / (l1 || 1) : (half - l1) / (l2 || 1), a = half <= l1 ? p0 : p1, b = half <= l1 ? p1 : p2; this.pathLbl = { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, txt: `${fmtDist(d)} · ≈ ${nvClock(Nav.eta(d, s))}`, col }; }
+  },
+  // ---------- seleção e painel ----------
+  pick(x, y) {
+    let best = null, bd = 1e9;
+    for (const it of this.items) { if (it.key === 'ptsel') continue; const d = Math.hypot(it.sx - x, it.sy - y) - (it.kind === 'planet' ? it.r : 0); const lim = Touch.enabled ? 26 : 18; if (d < lim && d < bd) { bd = d; best = it; } }
+    return best;
+  },
+  select(it, quiet) { this.sel = it; this.selKey = it ? it.key : ''; if (!quiet) Sfx.ui(); this.dirty = true; this.info(); },
+  tapAt(x, y) {
+    const A = this.area; if (x < A.x - 10 || x > A.x + A.w + 10) return;
+    const it = this.pick(x, y);
+    if (it) { this.pt = null; this.select(it); return; }
+    const w = this.s2w(x, y); this.pt = { k: 'point', ref: null, pos: new V3(w.x, clamp(G.space.player.pos.y, -400, 400) * 0.5, w.z), name: 'Ponto no espaço' };
+    this.collect(); this.select(this.items.find(i => i.key === 'ptsel'));
+  },
+  info() {
+    const M = G.space, E = this.el, it = this.sel, s = M.player, gal = M.gal, sys = M.sys, touch = Touch.enabled;
+    E.top.querySelector('h2').textContent = '◉ ' + sys.nome.toUpperCase();
+    E.top.querySelector('div').textContent = `${gal.nome} · ${sys.star.nome} · Perigo ${'▲'.repeat(sys.danger)}${M.station ? ' · Porto Livre' : ''}`;
+    E.x.textContent = touch ? 'FECHAR' : 'FECHAR [Tab]';
+    const row = (a, b) => `<div class="row"><span class="dim">${a}</span><span>${b}</span></div>`;
+    let h = '';
+    if (!it) {
+      const D = Nav.dest;
+      if (Nav.ap) h += `<div class="nvd" style="--nc:#6fe3ff"><b>➤ PILOTO AUTOMÁTICO</b><div>${nvEsc(Nav.ap.kind === 'jump' && G.d.route ? nvSysN(G.d.route.g, G.d.route.s) : Nav.ap.T.name)}</div><small>${fmtDist(Nav.ap.dRem || 0)}</small></div><div class="nvb"><span class="btn" data-n="stop">PARAR</span></div>`;
+      else if (D) {
+        const sub = D.here ? `${fmtDist(Nav.distTo(D.T, M))} · ≈ ${nvClock(Nav.eta(Nav.distTo(D.T, M), s))}` : D.next && !D.next.err ? `Salte para ${nvSysN(D.next.g, D.next.s)}${D.hops > 1 ? ` · ${D.hops} saltos` : ''}` : (D.next && D.next.err) || '';
+        h += `<div class="nvd" style="--nc:${D.col}"><b>PRÓXIMO DESTINO · ${nvEsc(D.head)}</b><div>${nvEsc(D.ico)} ${nvEsc(D.name)}</div><small>${nvEsc(sub)}</small>${D.why ? `<small>${nvEsc(D.why)}</small>` : ''}</div>`;
+        h += `<div class="nvb">${D.here ? (Nav.atTarget(D.T, M) ? '' : `<span class="btn go" data-n="godest">IR ▸</span>`) + `<span class="btn" data-n="seldest">VER NO MAPA</span>` : (D.next && !D.next.err ? '<span class="btn go" data-n="godest">IR ▸ (SALTAR)</span>' : '')}${D.src === 'wp' ? '<span class="btn" data-n="unmark">DESMARCAR</span>' : ''}</div>`;
+      } else h += '<p class="dim">Nenhum destino sugerido agora. Escolha um lugar no mapa.</p>';
+      h += '<h3>LOCAIS</h3>';
+      const list = this.items.filter(i => i.kind !== 'star' && i.kind !== 'wreck' && i.key !== 'ptsel').sort((a, b) => a.d - b.d);
+      const wr = this.items.filter(i => i.kind === 'wreck').sort((a, b) => a.d - b.d).slice(0, 3);
+      for (const i of list.concat(wr)) h += `<div class="nvl" data-n="sel:${nvEsc(i.key)}"><i style="color:${this.icoCol(i)}">${this.ico(i)}</i><span>${nvEsc(i.kind === 'planet' ? i.p.nome : i.T.name)}</span><em>${nvEsc(this.sub(i))}${i.d > 0 ? ' · ' + fmtDist(i.d) : ''}</em></div>`;
+      h += `<p class="nvh">${touch ? 'Toque num planeta, na estação ou num sinal para ver as opções. Arraste para mover, pinça para zoom.' : 'Clique num lugar (ou no espaço vazio) para ver as opções. Arraste para mover, roda do mouse para zoom.'}</p>`;
+      E.info.innerHTML = h; return;
+    }
+    const T = it.T, d = it.kind === 'star' ? s.pos.length() : Nav.distTo(T, M), eta = nvClock(Nav.eta(d, s)), sd = it.kind === 'star' ? d : Nav.showDist(T, M);
+    let go = true, land = false, dock = false, mark = true, why = '', det = '';
+    if (it.kind === 'planet') {
+      const p = it.p, B = BIOMES[p.biome], civ = NavCiv.planet(M.gi, M.si, p.idx);
+      det += row('Bioma', B.nome) + row('Gravidade', String(p.grav).replace('.', ',') + ' g') + row('Visitado', it.vis ? '<span class="good">✓ pisado</span>' : 'nunca');
+      if (civ) {
+        det += `<h3 style="color:${civ.col}">☗ ${nvEsc(civ.city || civ.name || 'Habitado')}</h3>`;
+        if (civ.kind) det += row('Povoado', `${nvEsc(civ.kind)} <span style="color:#ffd9a0">${NavCiv.dots(civ)}</span>`);
+        if (civ.name || civ.species) det += row('Povo', nvEsc([civ.name, civ.species && civ.species !== civ.name ? '(' + civ.species + ')' : ''].filter(Boolean).join(' ')));
+        if (civ.pop) det += row('População', nvEsc(civ.pop));
+        if (civ.gov) det += row('Governo', `<span style="color:${civ.col}">${nvEsc(civ.govShort || civ.gov)}</span>`);
+        if (civ.motto) det += `<div class="why">${nvEsc(civ.motto)}</div>`;
+      } else if (NavCiv.api()) det += row('Habitantes', 'nenhum');
+      land = true; if (s.capital) { land = false; why = 'Naves capitais não pousam.'; }
+    } else if (it.kind === 'station') { det += row('Serviços', 'mercado · estaleiro · cantina · contratos') + row('Segurança', 'zona segura (sem tiros)'); dock = true; }
+    else if (it.kind === 'belt') det += `<div class="why">Rochas com minério e, às vezes, tecnologia. Atire nelas e recolha o que cair.</div>`;
+    else if (it.kind === 'cem') det += `<div class="why">Carcaças de naves, destroços saqueáveis e naves recuperáveis. Metade tem dono, a outra metade tem armadilha.</div>`;
+    else if (it.kind === 'derelict') det += `<div class="why">${it.o.sig === 'desconhecido' ? 'Assinatura alienígena. Ninguém volta contando a mesma história.' : 'Nave abandonada: encoste e religue os sistemas para ficar com ela.'}</div>`;
+    else if (it.kind === 'wreck') det += `<div class="why">Destroço com carga e sucata. Às vezes é isca de piratas.</div>`;
+    else if (it.kind === 'cap') { const o = it.o; det += row('Facção', FACTIONS[o.faction] ? FACTIONS[o.faction].nome : o.faction) + row('Casco', Math.round(Math.max(0, o.hull) / o.maxHull * 100) + '%'); mark = false; }
+    else if (it.kind === 'mis') { det += `<div class="why" style="color:${it.col}">Objetivo de missão.</div>`; mark = false; }
+    else if (it.kind === 'star') { det += row('Tipo', M.sys.star.nome) + `<div class="why">Quente demais para piratas. E para todo o resto.</div>`; go = mark = false; }
+    else if (it.kind === 'point') det += `<div class="why">Um ponto no vazio. Bom para emboscadas, encontros discretos ou para pensar na vida.</div>`;
+    h += `<div class="nvt"><i style="color:${this.icoCol(it)}">${this.ico(it)}</i><h2>${nvEsc(it.kind === 'planet' ? it.p.nome : T.name)}</h2></div>`;
+    h += `<div class="nvk">${nvEsc(this.kindName(it))}${it.kind === 'star' ? '' : Nav.atTarget(T, M) ? ' · você está aqui' : ` · ${fmtDist(sd)} · ≈ ${eta}`}</div>`;
+    const isWp = Nav.sameWp(T) || (it.key === 'pt');
+    h += '<div class="nvb">';
+    if (go) h += `<span class="btn go" data-n="go">IR ▸</span>`;
+    if (land) h += `<span class="btn go" data-n="land">POUSAR</span>`;
+    if (dock) h += `<span class="btn go" data-n="dock">ATRACAR</span>`;
+    if (mark) h += isWp ? `<span class="btn" data-n="unmark">DESMARCAR</span>` : `<span class="btn" data-n="mark">◎ MARCAR</span>`;
+    h += `<span class="btn" data-n="back">◂ LISTA</span></div>`;
+    if (why) h += `<p class="bad" style="font-size:12px;margin-top:6px">${why}</p>`;
+    h += `<div style="margin-top:6px">${det}</div>`;
+    E.info.innerHTML = h; E.info.scrollTop = 0;
+  },
+  ico(i) { return { planet: '●', station: '⬡', belt: '∴', cem: '☠', derelict: '✚', wreck: '✕', cap: '◆', mis: '◆', point: '⌖', star: '✹' }[i.kind] || '•'; },
+  icoCol(i) {
+    if (i.kind === 'planet') return '#' + planetColors(i.p).mid.getHexString();
+    return { station: '#ffb454', belt: '#d8c8a8', cem: '#b8b0c8', derelict: i.o && i.o.sig === 'desconhecido' ? '#c89aff' : '#ffcf5a', wreck: '#d0a0ff', cap: '#ff8a6a', mis: i.col || '#ff5ad8', point: '#6fe3ff', star: '#ffe2a0' }[i.kind] || '#fff';
+  },
+  sub(i) { if (i.kind === 'planet') { const c = NavCiv.planet(G.space.gi, G.space.si, i.p.idx); return BIOMES[i.p.biome].nome + (c && c.kind ? ' · ' + c.kind : '') + (i.vis ? ' ✓' : ''); } return { station: 'Porto Livre', belt: 'minério', cem: 'saque', derelict: 'sinal', wreck: 'saque', cap: 'capital', mis: 'missão', point: 'marcado' }[i.kind] || ''; },
+  kindName(i) {
+    return { planet: 'PLANETA', station: 'PORTO LIVRE', belt: 'CINTURÃO DE ASTEROIDES', cem: 'CEMITÉRIO DE NAVES', derelict: 'SINAL', wreck: 'DESTROÇO', cap: 'NAVE CAPITAL', mis: 'OBJETIVO DE MISSÃO', point: 'COORDENADAS', star: 'ESTRELA' }[i.kind] || '';
+  },
+  cmd(c) {
+    const M = G.space, it = this.sel;
+    if (c.startsWith('sel:')) { const k = c.slice(4), f = this.items.find(i => i.key === k); if (f) { this.pt = null; this.select(f); this.center(f); } return; }
+    if (c === 'back') { this.pt = null; this.select(null); return; }
+    if (c === 'stop') { Nav.stop('manual'); this.info(); return; }
+    if (c === 'seldest') { const D = Nav.dest; if (D && D.here) { const f = this.items.find(i => i.key === nvKeyOf(D.T)); if (f) { this.select(f); this.center(f); } } return; }
+    if (c === 'godest') { this.close(); Nav.act(M); return; }
+    if (c === 'unmark') { Nav.clearWp(true); this.pt = null; this.collect(); this.dirty = true; this.info(); Sfx.ui(); return; }
+    if (!it || !it.T) return;
+    if (c === 'mark') { const wp = Nav.wpFromT(it.T, M); if (wp) Nav.setWp(wp); this.pt = null; this.collect(); const f = this.items.find(i => i.key === (wp && wp.k === 'point' ? 'pt' : it.key)); this.select(f || null, true); return; }
+    const kind = c === 'land' ? 'land' : c === 'dock' ? 'dock' : 'go';
+    const T = it.T, D = Nav.dest; this.close();
+    // escolher um lugar no mapa e mandar ir até ele faz dele o destino (se não for já o objetivo da missão)
+    if (!(D && D.here && nvKeyOf(D.T) === nvKeyOf(T)) && !Nav.sameWp(T)) { const wp = Nav.wpFromT(T, M); if (wp) Nav.setWp(wp, true); }
+    if (!Nav.atTarget(T, M) || kind !== 'go') Nav.go(T, kind); else G.msg(`Você já está em ${T.name}.`, 'info');
+  },
+  center(it) { const w = this.s2w(it.sx, it.sy); const A = this.area; if (it.sx < A.x + 40 || it.sx > A.x + A.w - 40 || it.sy < A.y + 40 || it.sy > A.y + A.h - 40) { this.cx = w.x; this.cz = w.z; this.clampView(); this.dirty = true; } },
+  close() { if (G.state === 'map' && this.on) G.closeMap(); },
+  // ---------- ponteiros: toque, arraste, pinça ----------
+  pdown(e) {
+    e.preventDefault(); try { this.cv.setPointerCapture(e.pointerId); } catch (er) { /* sem captura */ }
+    this.ptr.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t0: performance.now(), moved: false });
+    if (this.ptr.size === 2) { const [a, b] = [...this.ptr.values()]; this.pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), k: this.k }; this.drag = null; }
+    else if (this.ptr.size === 1) this.drag = { x: e.clientX, y: e.clientY };
+  },
+  pmove(e) {
+    const p = this.ptr.get(e.pointerId); if (!p) return;
+    p.x = e.clientX; p.y = e.clientY; if (Math.hypot(p.x - p.x0, p.y - p.y0) > 8) p.moved = true;
+    if (this.pinch && this.ptr.size >= 2) {
+      const [a, b] = [...this.ptr.values()], d = Math.hypot(a.x - b.x, a.y - b.y); if (d < 10) return;
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, f = (this.pinch.k * d / this.pinch.d) / this.k; this.zoomAt(mx, my, f); return;
+    }
+    if (this.drag && p.moved) { this.cx -= (e.clientX - this.drag.x) / this.k; this.cz -= (e.clientY - this.drag.y) / this.k; this.drag.x = e.clientX; this.drag.y = e.clientY; this.clampView(); this.dirty = true; this.cv.classList.add('drag'); }
+  },
+  pup(e, cancel) {
+    const p = this.ptr.get(e.pointerId); this.ptr.delete(e.pointerId); this.cv.classList.remove('drag');
+    if (this.ptr.size < 2) this.pinch = null;
+    if (this.ptr.size === 1) { const [q] = [...this.ptr.values()]; this.drag = { x: q.x, y: q.y }; } else this.drag = null;
+    if (!cancel && p && !p.moved && !this.pinch && performance.now() - p.t0 < 600) this.tapAt(e.clientX, e.clientY);
+  },
+  frame(dt) { if (!this.on) return; this.fr++; if (this.dirty || this.fr % 3 === 0) this.draw(); },
+};
+
+// =====================================================================
+//  LIGAÇÕES COM O JOGO
+// =====================================================================
+// controle de voo: o piloto automático entra depois do manche do jogador e antes da física
+{
+  const pc = SpaceMode.prototype.playerControl;
+  SpaceMode.prototype.playerControl = function (dt) {
+    const input = Nav.ap ? Nav.playerInput() : false;
+    pc.call(this, dt);
+    try { Nav.control(this, dt, input); } catch (e) { console.error('[navegação]', e); Nav.ap = null; }
+  };
+  // HUD do espaço: prompt contextual ([J] Saltar…) e estado do piloto
+  const uh = SpaceMode.prototype.updateHUD;
+  SpaceMode.prototype.updateHUD = function (dt) {
+    const H = HUD, pr = H.prompt, self = this;
+    H.prompt = function (t) { let v = t; try { v = Nav.prompt(self, t); } catch (e) { console.error('[navegação]', e); } return pr.call(H, v); };
+    try { return uh.call(this, dt); } finally { H.prompt = pr; }
+  };
+  // mapa: MAPA no toque abre a última aba usada (sistema por padrão); M no desktop continua sendo a galáxia
+  const om = G.openMap, cm = G.closeMap;
+  G.openMap = function () {
+    if (this.state !== 'space') return;
+    if (Touch.enabled && (!Nav.d || Nav.d.view !== 'gal')) { NavMap.open(); return; }
+    om.apply(this, arguments); NavMap.tabsSync();
+  };
+  G.closeMap = function () {
+    if (NavMap.on) { if (hit('KeyM') && !hit('Escape')) { NavMap.tab('gal'); return; } NavMap.hide(); this.state = 'space'; HUD.show(true); requestLock(); NavMap.tabsSync(); return; }
+    const r = cm.apply(this, arguments); NavMap.tabsSync(); return r;
+  };
+  const mr = MapUI.render;
+  MapUI.render = function () { if (NavMap.on) { NavMap.layout(); NavMap.dirty = true; return; } if (!this.g) this.g = this.cv.getContext('2d'); return mr.apply(this, arguments); };
+  // o 3D por trás do mapa do sistema (opaco) é redesenhado em ritmo menor: poupa bateria no celular
+  const rd = G.render;
+  G.render = function () { if (NavMap.on && (NavMap.fr % 3)) return; return rd.apply(this, arguments); };
+}
+// mapa da galáxia: marcar destino, ver o sistema, desenhar o destino marcado
+MapUI.infoExtra.push((view, sel) => {
+  if (!Nav.d) return '';
+  const here = view === G.d.g && sel === G.d.s, wp = Nav.d.wp, isWp = wp && wp.g === view && wp.s === sel && wp.k === 'system';
+  if (here) return '<div style="margin-top:10px"><span class="btn" data-nav="sys">◉ VER MAPA DO SISTEMA</span></div>';
+  return `<div style="margin-top:10px">${isWp ? '<span class="btn" data-nav="unmark">DESMARCAR DESTINO</span>' : '<span class="btn" data-nav="mark">◎ MARCAR COMO DESTINO</span>'}</div>` +
+    (isWp ? '<p class="dim" style="font-size:12px">O cartão de destino mostra o caminho; IR traça a rota e salta, um sistema por vez.</p>' : '');
+});
+MapUI.decorators.push((g, view, pts) => {
+  const wp = Nav.d && Nav.d.wp; if (!wp || wp.g !== view) return;
+  const q = pts[wp.s]; if (!q) return; const t = performance.now() / 1000;
+  if (view === G.d.g && wp.s !== G.d.s) {
+    const p = NavRoute.path(view, G.d.s, wp.s, nvJR());
+    if (p) { g.save(); g.strokeStyle = '#6fe3ff'; g.lineWidth = 2.5; g.setLineDash([3, 7]); g.lineCap = 'round'; g.shadowColor = '#6fe3ff'; g.shadowBlur = 8; g.beginPath(); p.forEach((i, k) => { const a = pts[i]; if (k) g.lineTo(a.x, a.y); else g.moveTo(a.x, a.y); }); g.stroke(); g.restore(); }
+  }
+  g.save(); g.strokeStyle = '#6fe3ff'; g.lineWidth = 2; g.shadowColor = '#6fe3ff'; g.shadowBlur = 10; const r = 22 + Math.sin(t * 3) * 2;
+  g.beginPath(); g.arc(q.x, q.y, r, 0, TAU); g.moveTo(q.x - r - 7, q.y); g.lineTo(q.x - r + 5, q.y); g.moveTo(q.x + r - 5, q.y); g.lineTo(q.x + r + 7, q.y); g.moveTo(q.x, q.y - r - 7); g.lineTo(q.x, q.y - r + 5); g.moveTo(q.x, q.y + r - 5); g.lineTo(q.x, q.y + r + 7); g.stroke(); g.restore();
+  g.font = 'bold 11px Consolas,monospace'; g.fillStyle = '#6fe3ff'; g.fillText('⌖ DESTINO', q.x - 30, q.y + r + 20);
+});
+$('mapInfo').addEventListener('click', e => {
+  const b = e.target.closest('[data-nav]'); if (!b || !Nav.d) return;
+  const a = b.dataset.nav;
+  if (a === 'sys') { NavMap.tab('sys'); return; }
+  if (a === 'unmark') Nav.clearWp(true);
+  else if (a === 'mark') { const s = nvSys(MapUI.view, MapUI.sel); Nav.setWp({ k: 'system', g: MapUI.view, s: MapUI.sel, n: s.nome }); const n = NavRoute.next({ g: MapUI.view, s: MapUI.sel }); if (n && !n.err) G.d.route = { g: n.g, s: n.s }; }
+  Sfx.ui(); MapUI.draw(); MapUI.info();
+});
+
+Nav.init(); NavMap.init();
+G.nav = Nav; G.navMap = NavMap;
+
+Bus.on('save:ready', d => {
+  const n = d.nav && typeof d.nav === 'object' ? d.nav : (d.nav = {});
+  n.v = 1; if (!n.tips || typeof n.tips !== 'object') n.tips = {}; if (n.view !== 'gal') n.view = 'sys';
+  const ok = w => w && typeof w === 'object' && Number.isInteger(w.g) && Number.isInteger(w.s) && w.g >= 0 && w.g < Universe.GAL && w.s >= 0 && w.s < Universe.galaxy(w.g).systems.length && typeof w.k === 'string' && (w.k !== 'point' || (Array.isArray(w.p) && w.p.length === 3 && w.p.every(Number.isFinite)));
+  if (!ok(n.wp)) n.wp = null; if (n.wp && !n.wp.n) n.wp.n = nvSysN(n.wp.g, n.wp.s);
+  if (!ok(n.goal)) n.goal = null;
+  Nav.d = n; Nav.ap = null; Nav.guide = null; Nav._dlgWas = false; Nav.dest = null; Nav.sug = null; Nav.resT = Nav.sugT = 0; Nav.c = {}; Nav.tip = null;
+  if (Nav.el.tip) Nav.el.tip.className = '';
+});
+Bus.on('space:load', () => { Nav.ap = null; Nav.dest = null; Nav.sug = null; Nav.resT = 0; NavMap.pt = null; });
+Bus.on('space:resume', () => { Nav.ap = null; Nav.resT = 0; });
+Bus.on('player:died', () => { Nav.ap = null; });
+Bus.on('dock', () => { Nav.ap = null; const w = Nav.d && Nav.d.wp; if (w && w.k === 'station' && nvHere(w)) Nav.clearWp(`Destino alcançado: ${w.n}.`); });
+Bus.on('land', pi => { Nav.ap = null; const w = Nav.d && Nav.d.wp; if (w && w.k === 'planet' && nvHere(w) && w.i === pi) Nav.clearWp(`Destino alcançado: ${w.n}.`); });
+Bus.on('jump', (g, s) => {
+  const n = Nav.d; if (!n) return; Nav.resT = 0; Nav.sug = null;
+  const w = n.wp;
+  if (w && w.k !== 'system' && !nvHere(w) && !(n.goal && n.goal.g === w.g && n.goal.s === w.s)) { n.wp = null; G.msg(`Destino desmarcado: ${w.n} ficou em ${nvSysN(w.g, w.s)}.`, 'info'); }
+  if (w && w.k === 'system' && nvHere(w)) { n.wp = null; setTimeout(() => G.msg(`Destino alcançado: ${w.n}.`, 'good'), 900); }
+  const goal = n.goal; if (!goal) return;
+  if (nvHere(goal)) { n.goal = null; return; }
+  const nx = NavRoute.next(goal);
+  if (nx && !nx.err) { G.d.route = { g: nx.g, s: nx.s }; setTimeout(() => G.msg(`Próximo salto traçado: ${nvSysN(nx.g, nx.s)}. ${Touch.enabled ? 'Toque em IR quando quiser seguir.' : 'Aperte I quando quiser seguir.'}`, 'info'), 1200); }
+  else n.goal = null;
+});
+Bus.on('space:hud', mode => { try { Nav.hud(mode, Nav._dt || 1 / 60); } catch (e) { console.error('[navegação]', e); } });
+{ const su = SpaceMode.prototype.update; SpaceMode.prototype.update = function (dt, title) { Nav._dt = dt; return su.call(this, dt, title); }; }
+Bus.on('frame', (dt, st) => {
+  if (!Nav.d) return;
+  // Tab: mapa do sistema (abre/fecha; na galáxia, alterna para o sistema)
+  if (hit('Tab')) {
+    if (st === 'space' && G.mode === G.space) NavMap.open();
+    else if (st === 'map') { if (NavMap.on) G.closeMap(); else NavMap.tab('sys'); }
+  }
+  NavMap.tabsSync(); NavMap.frame(dt);
+  if (st !== 'space' || G.mode !== G.space) { if (Nav.c.on !== '') Nav.set('on', Nav.el.card, 'cls', ''); if (Nav.c.mk !== 'none') Nav.set('mk', Nav.el.mk, 'display', 'none'); }
+  Nav.guideTick(dt, st); Nav.tickTip(dt);
+});
 }
 
 // =====================================================================
