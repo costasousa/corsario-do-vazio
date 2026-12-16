@@ -5938,6 +5938,7 @@ function makeTerrainMat() {
   m.userData.U = U;
   m.onBeforeCompile = sh => {
     Object.assign(sh.uniforms, U);
+    const hq = QUALITY === 'alta';
     sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vWP;')
       .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvWP = (modelMatrix * vec4(transformed, 1.0)).xyz;');
     sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
@@ -5948,7 +5949,7 @@ float tN(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
 float tF(vec2 p){ float a = 0.5, s = 0.0; for (int i = 0; i < 3; i++) { s += a * tN(p); p = p * 2.03 + 17.1; a *= 0.5; } return s; }`)
       .replace('#include <color_fragment>', `#include <color_fragment>
 vec2 tp = vWP.xz + uSeed;
-float macro = tF(tp * 0.018), mid = tF(tp * 0.11), fine = tN(tp * 0.9);
+float macro = tF(tp * 0.018), mid = ${hq ? 'tF(tp * 0.11)' : 'tN(tp * 0.11)'}, fine = tN(tp * 0.9);
 float tShade = (0.80 + 0.30 * macro) * (0.90 + 0.15 * mid) * (0.95 + 0.07 * fine);
 tShade = mix(1.0, tShade, uDetail);
 diffuseColor.rgb *= tShade;
@@ -5957,15 +5958,15 @@ float shoreK = 1.0 - smoothstep(uSea + 0.5 + mid * 0.9, uSea + 1.6 + mid * 1.2, 
 diffuseColor.rgb = mix(diffuseColor.rgb, uShore * (0.9 + 0.2 * fine), shoreK);
 float wetK = 1.0 - smoothstep(uSea - 0.2, uSea + 0.6, vWP.y);
 diffuseColor.rgb *= 1.0 - 0.35 * wetK;`)
-      .replace('#include <normal_fragment_begin>', `#include <normal_fragment_begin>
+      .replace('#include <normal_fragment_begin>', hq ? `#include <normal_fragment_begin>
 { float hb = (tF(tp * 0.35) * 0.6 + tN(tp * 1.7) * 0.4) * 0.55 * uDetail;
   vec3 sX = dFdx(-vViewPosition), sY = dFdy(-vViewPosition);
   vec3 R1 = cross(sY, normal), R2 = cross(normal, sX); float det = dot(sX, R1);
   vec2 dH = vec2(dFdx(hb), dFdy(hb));
   vec3 gr = sign(det) * (dH.x * R1 + dH.y * R2);
-  normal = normalize(abs(det) * normal - gr); }`);
+  normal = normalize(abs(det) * normal - gr); }` : '#include <normal_fragment_begin>');
   };
-  m.customProgramCacheKey = () => 'terreno-v2';
+  m.customProgramCacheKey = () => 'terreno-v2-' + (QUALITY === 'alta' ? 'hq' : 'lq');
   return m;
 }
 // luas/planetas no céu da superfície: crateras (rochosa) ou faixas e tempestades (gasosa)
@@ -7105,20 +7106,33 @@ const G = {
   render() { Post.render(this.mode.scene, camera); },
   // ---------- laço principal ----------
   // resolução dinâmica: mede o tempo de quadro a cada ~1 s e ajusta a densidade de pixels para segurar 60 fps
+  // resolução dinâmica: mede o intervalo entre quadros a cada ~1 s e ajusta a densidade de pixels para manter a fluidez.
+  // Detecta tela limitada a 30 Hz (modo de pouca energia do iPhone): aí 30 fps é o teto, não motivo para borrar a imagem.
   autoRes(raw) {
-    const p = this.perf; p.t += raw; if (p.t > 0 && raw < 0.25) { p.acc += raw; p.n++; }
-    if (p.t < 1 || !p.n) return;
-    const avg = p.acc / p.n; p.t = p.acc = p.n = 0; HUD.txt('fps', `${Math.round(1 / avg)} fps`);
+    const p = this.perf; p.t += raw; if (p.t > 0 && raw < 0.25) { (p.iv || (p.iv = [])).push(raw); }
+    if (p.t < 1 || !p.iv || p.iv.length < 8) return;
+    const iv = p.iv.sort((a, b) => a - b); p.iv = []; p.t = 0;
+    const med = iv[iv.length >> 1], p80 = iv[Math.floor(iv.length * 0.8)];
+    HUD.txt('fps', `${Math.round(1 / med)} fps`);
     if (window.__TEST__ || this.transitioning) return;
-    if (avg > 0.0185) {
+    const cap30 = Math.abs(med - 1 / 30) < 0.003 && p80 < 0.037;   // tela/sistema travado em 30 Hz
+    p.cap30 = cap30 ? Math.min(5, (p.cap30 || 0) + 1) : Math.max(0, (p.cap30 || 0) - 1);
+    const budget = p.cap30 >= 2 ? 0.0365 : 0.0185;
+    const slow = p80 > budget * 1.06, fast = p80 < budget * 0.9;
+    const minScale = Touch.enabled ? 0.85 / resBase() : RES.min;   // nunca abaixo de ~0,85 px por ponto: abaixo disso a imagem fica borrada
+    if (slow) {
       p.good = 0; if (++p.bad < 2) return; p.bad = 0;
       RES.ceil = Math.min(RES.ceil, RES.scale);
-      if (RES.scale > RES.min + 0.01) { RES.scale = Math.max(RES.min, RES.scale * 0.85); applyQuality(); }
-      else if (QUALITY === 'alta' && !this.qualDropped) { this.qualDropped = true; QUALITY = 'media'; RES.scale = 1; RES.ceil = 1; applyQuality(); this.surface.view = 2; this.surface.maxCreatures = 11; $('btQual').textContent = 'QUALIDADE: MÉDIA'; this.msg('Qualidade reduzida automaticamente para manter a fluidez (ajuste na pausa).', 'info'); }
+      if (RES.scale > minScale + 0.01) { RES.scale = Math.max(minScale, RES.scale * 0.88); applyQuality(); return; }
+      // já no mínimo de resolução: corta custos em vez de borrar mais
+      p.lvl = (p.lvl || 0) + 1;
+      if (p.lvl === 1 && QUALITY === 'alta' && !this.qualDropped) { this.qualDropped = true; QUALITY = 'media'; RES.scale = 1; RES.ceil = 1; applyQuality(); this.surface.view = 2; this.surface.maxCreatures = 11; this.surface.terrainMat.needsUpdate = true; $('btQual').textContent = 'QUALIDADE: MÉDIA'; this.msg('Qualidade reduzida automaticamente para manter a fluidez (ajuste na pausa).', 'info'); }
+      else if (p.lvl <= 2 && Post && !Post.off) { Post.off = true; this.msg('Efeitos de brilho desligados para manter a fluidez (ajuste na pausa).', 'info'); }
+      else if (p.lvl <= 3 && this.surface.view > 1) { this.surface.view = 1; this.surface.maxCreatures = Math.min(this.surface.maxCreatures || 11, 8); }
     } else {
-      p.bad = 0; p.good++;
-      if (p.good % 5 === 0 && RES.scale < Math.min(1, RES.ceil * 0.97)) { RES.scale = Math.min(1, RES.ceil * 0.97, RES.scale * 1.08); applyQuality(); }
-      if (p.good >= 40) { p.good = 0; RES.ceil = Math.min(1, RES.ceil * 1.06); }
+      p.bad = 0; if (!fast) return; p.good++;
+      if (p.good % 4 === 0 && RES.scale < Math.min(1, RES.ceil * 0.97)) { RES.scale = Math.min(1, RES.ceil * 0.97, RES.scale * 1.08); applyQuality(); }
+      if (p.good >= 30) { p.good = 0; RES.ceil = Math.min(1, RES.ceil * 1.06); }
     }
   },
   loop(t) {
@@ -7182,6 +7196,7 @@ $('btMus').addEventListener('click', () => {
 $('btQual').addEventListener('click', () => {
   QUALITY = QUALITY === 'alta' ? 'media' : 'alta'; G.qualDropped = true; RES.scale = 1; RES.ceil = 1; applyQuality();
   G.surface.view = QUALITY === 'alta' ? 3 : 2; G.surface.maxCreatures = QUALITY === 'alta' ? 16 : 11;
+  Post.off = false; G.perf.lvl = 0; G.surface.terrainMat.needsUpdate = true; // escolha manual desfaz os cortes automáticos
   $('btQual').textContent = QUALITY === 'alta' ? 'QUALIDADE: ALTA' : 'QUALIDADE: MÉDIA';
 });
 $('btSens').addEventListener('click', () => {
@@ -14305,7 +14320,10 @@ const Touch = {
   actions(t) {
     if (t === this.lastAct) return; this.lastAct = t; const box = this.el.tAct;
     if (!t) { box.innerHTML = ''; return; }
-    box.innerHTML = t.split(' · ').map(seg => { const m = seg.match(/^\[(\w)\]\s*(.*)$/); return m ? `<b class="tb" data-k="Key${m[1]}">${m[2]}</b>` : `<i>${seg}</i>`; }).join('');
+    const segs = t.split(' · '), nb = segs.filter(x => /^\[\w\]/.test(x)).length;
+    // rótulos curtos no toque: o botão tem pouco espaço, ainda mais quando há duas ações
+    const short = l => { l = l.replace(/^Decolar para a órbita$/, 'Decolar ↑').replace(/^Decolar para a órbita/, 'Decolar ↑').replace(/^Pousar e desembarcar$/, 'Pousar'); if (nb > 1 && l.length > 20) l = l.replace(/\s*\(.*\)$/, ''); return l; };
+    box.innerHTML = segs.map(seg => { const m = seg.match(/^\[(\w)\]\s*(.*)$/); return m ? `<b class="tb" data-k="Key${m[1]}">${short(m[2])}</b>` : `<i>${seg}</i>`; }).join('');
   },
   resetAll() {
     Input.l = Input.r = false; for (const k of ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ShiftLeft', 'Space', 'KeyT', 'KeyF', 'KeyL']) Input.keys.delete(k);
@@ -14374,6 +14392,36 @@ const Device = {
 document.addEventListener('visibilitychange', () => { if (!document.hidden && G.state !== 'title') Device.wake(); });
 { const _fs = Touch.fullscreen; Touch.fullscreen = function () { Device.wake(); return _fs.apply(this, arguments); }; }
 { const _sh = G.shake; G.shake = function (a) { _sh.call(this, a); if (a >= 0.2) Device.buzz(Math.round(Math.min(70, 15 + a * 90))); }; }
+// fuga da estrela: seta grande apontando para longe dela e empurrão suave quando já está dentro da zona de dano
+const SunEscape = {
+  el: null, t: 0,
+  update(m, dt) {
+    const P = m.player; if (!P || !P.alive || !m.sunR) return this.hide();
+    const d = P.pos.length(), R = m.sunR;
+    if (d > R * 2.1) { this.t = 0; return this.hide(); }
+    if (!this.el) {
+      const e = document.createElement('div'); e.id = 'sunEsc';
+      e.innerHTML = '<i></i><b>AFASTE-SE DA ESTRELA</b>';
+      const st = document.createElement('style');
+      st.textContent = '#sunEsc{position:fixed;left:0;top:0;pointer-events:none;z-index:4;display:none}#sunEsc i{position:absolute;left:-26px;top:-26px;width:52px;height:52px;background:conic-gradient(from 135deg,transparent 0 0,transparent 0);border:0}#sunEsc i::before{content:"";position:absolute;left:8px;top:8px;width:36px;height:36px;border-top:7px solid #fff;border-right:7px solid #fff;filter:drop-shadow(0 0 6px #ff6a00) drop-shadow(0 0 2px #000)}#sunEsc b{position:absolute;left:50%;top:34px;transform:translateX(-50%);white-space:nowrap;font:700 13px "Trebuchet MS",sans-serif;letter-spacing:2px;color:#fff;text-shadow:0 0 6px #ff4a00,0 0 2px #000,0 1px 2px #000}';
+      document.head.appendChild(st); $('hud').appendChild(e); this.el = e;
+    }
+    // ponto bem longe na direção oposta à estrela, projetado na tela
+    _v1.copy(P.pos).normalize(); _v2.copy(P.pos).addScaledVector(_v1, 3000).project(camera);
+    let sx = _v2.x, sy = -_v2.y; if (_v2.z > 1) { sx = -sx; sy = -sy; }
+    const a = Math.atan2(sy, sx), cx = innerWidth / 2, cy = innerHeight * 0.5, r = Math.min(innerWidth, innerHeight) * 0.2;
+    const on = Math.hypot(sx, sy) > 0.12 || _v2.z > 1;
+    this.el.style.display = 'block';
+    this.el.style.transform = `translate(${(cx + (on ? Math.cos(a) * r : 0)).toFixed(0)}px,${(cy + (on ? Math.sin(a) * r : -r)).toFixed(0)}px)`;
+    this.el.firstChild.style.transform = `rotate(${(on ? a + Math.PI / 4 : -Math.PI / 4).toFixed(3)}rad)`;
+    this.el.style.opacity = d < R * 1.5 ? 1 : 0.75;
+    // dentro da zona de dano: o computador de bordo empurra a nave para fora (devagar, sem tirar o controle)
+    if (d < R * 1.15) { this.t += dt; if (this.t > 0.8) P.vel.addScaledVector(_v1, 55 * dt); } else this.t = 0;
+  },
+  hide() { if (this.el) this.el.style.display = 'none'; },
+};
+Bus.on('space:update', (m, dt) => SunEscape.update(m, dt));
+for (const ev of ['surface:load', 'dock', 'player:died', 'jump']) Bus.on(ev, () => SunEscape.hide());
 window.CORSARIO = { G, Universe, MapUI, Touch, renderer, Sfx, Music, Bus, Device }; // atalho de depuração no console
 G.boot();
 </script>
