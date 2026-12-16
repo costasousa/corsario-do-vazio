@@ -15059,22 +15059,28 @@ function civCurvU() { const S = G.surface, sh = S && S.atm && S.atm.far && S.atm
 const CIV_CURV_V = '\n{vec4 cvW0=modelMatrix*vec4(transformed,1.0);vec2 cvDD=cvW0.xz-cameraPosition.xz;float cvDL=max(length(cvDD)-uC0,0.0);transformed.y-=cvDL*cvDL*uCurv;cvWY=cvW0.y;}';
 const CIV_FOG = '#ifdef USE_FOG\nfloat fogFactor=smoothstep(fogNear,fogFar*uFogX,vFogDepth);gl_FragColor.rgb=mix(gl_FragColor.rgb,fogColor,fogFactor);\n#endif';
 const CIV_FOG_ADD = '#ifdef USE_FOG\nfloat fogFactor=smoothstep(fogNear,fogFar*uFogX*1.25,vFogDepth);gl_FragColor.rgb*=1.0-fogFactor;\n#endif';
+// janelas: máscara com bordas filtradas por derivada; acima de ~1 janela a cada 4 px o padrão vira brilho médio
+// (sem cintilar). O hash usa só inteiros exatos (célula e semente quantizada): nada de ruído por pixel.
 const CIV_WIN_FS = `
-{ float k=vWin.w; cvGl=0.0; cvEm=vec3(0.0);
+{ float k=floor(vWin.w+0.5); cvGl=0.0; cvEm=vec3(0.0);
   diffuseColor.rgb*=0.6+0.4*smoothstep(0.0,7.0,cvY-uBase);
   if(k>0.5){
-    vec2 cs=k<1.5?vec2(3.2,3.7):k<2.5?vec2(4.0,3.4):k<3.5?vec2(3.0,3.4):vec2(1.7,5.6);
+    vec2 cs=k<1.5?vec2(3.4,3.8):k<2.5?vec2(4.4,3.6):k<3.5?vec2(3.6,3.8):vec2(2.2,6.0);
     vec2 g=vWin.xy/cs,cell=floor(g),f=fract(g);float w,avg;
-    if(k<1.5){w=step(0.2,f.x)*step(f.x,0.8)*step(0.3,f.y)*step(f.y,0.86);avg=0.33;}
-    else if(k<2.5){w=step(0.36,f.y)*step(f.y,0.78);avg=0.42;}
-    else if(k<3.5){w=1.0-smoothstep(0.26,0.32,length(f-0.5));avg=0.27;}
-    else{w=step(0.38,f.x)*step(f.x,0.62)*step(0.08,f.y)*step(f.y,0.92);avg=0.2;}
-    float r=cvH(cell+vWin.z*31.7),on=step(0.5,r);
 #ifdef CIV_AA
-    vec2 fw=fwidth(g);float aa=clamp(1.6-max(fw.x,fw.y)*1.7,0.0,1.0);w=mix(avg,w,aa);on=mix(0.54,on,aa);
+    vec2 fw=max(fwidth(g),vec2(1e-4));vec2 e=fw*0.8;
+#else
+    vec2 fw=vec2(0.0);vec2 e=vec2(0.02);
 #endif
-    float rc=fract(r*7.13);vec3 wc=rc<0.45?uLit:rc<0.8?vec3(1.0,0.74,0.42):vec3(0.72,0.86,1.0);
-    cvGl=w;cvEm=wc*w*on*(0.5+0.8*fract(r*3.7));
+    if(k<1.5){w=(smoothstep(0.2-e.x,0.2+e.x,f.x)-smoothstep(0.8-e.x,0.8+e.x,f.x))*(smoothstep(0.3-e.y,0.3+e.y,f.y)-smoothstep(0.86-e.y,0.86+e.y,f.y));avg=0.34;}
+    else if(k<2.5){w=smoothstep(0.36-e.y,0.36+e.y,f.y)-smoothstep(0.78-e.y,0.78+e.y,f.y);avg=0.42;}
+    else if(k<3.5){float ee=max(e.x,e.y);w=1.0-smoothstep(0.29-ee,0.29+ee,length(f-0.5));avg=0.26;}
+    else{w=(smoothstep(0.36-e.x,0.36+e.x,f.x)-smoothstep(0.64-e.x,0.64+e.x,f.x))*(smoothstep(0.08-e.y,0.08+e.y,f.y)-smoothstep(0.92-e.y,0.92+e.y,f.y));avg=0.23;}
+    float sd=floor(vWin.z*251.0+0.5),r=cvH(cell+vec2(sd*1.37,sd*0.71)),on=step(0.5,r),rc=fract(r*7.13),br=0.5+0.8*fract(r*3.7);
+    vec3 wc=rc<0.45?uLit:rc<0.8?vec3(1.0,0.74,0.42):vec3(0.72,0.86,1.0);
+    float fd=smoothstep(0.22,0.6,max(fw.x,fw.y));w=clamp(mix(w,avg,fd),0.0,1.0);
+    vec3 em=mix(wc*on*br,mix(uLit,vec3(1.0,0.8,0.55),0.45)*0.47,fd);
+    cvGl=w;cvEm=em*w;
     diffuseColor.rgb=mix(diffuseColor.rgb,vec3(0.09,0.115,0.15),w*0.8);
   }
 }`;
@@ -15099,7 +15105,7 @@ function civMats() {
         .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance+=cvEm*(uNight*2.3+0.04);')
         .replace('#include <fog_fragment>', CIV_FOG);
   };
-  wall.customProgramCacheKey = () => 'civ-wall2' + aa;
+  wall.customProgramCacheKey = () => 'civ-wall3' + aa;
   // neon, faixas de luz e lâmpadas: brilham mais à noite (o bloom pega)
   const emit = new THREE.MeshBasicMaterial({ vertexColors: true });
   emit.onBeforeCompile = sh => {
@@ -15145,7 +15151,7 @@ ${CIV_FOG_ADD}
   holo.onBeforeCompile = sh => {
     curvVS(sh, 'attribute float aSeed;varying float vSeed;varying vec2 vHUv;'); sh.uniforms.uGlow = CIVU.glow; sh.uniforms.uTime = CIVU.time;
     sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvSeed=aSeed;vHUv=uv;');
-    sh.fragmentShader = 'uniform float uFogX;uniform float uGlow;uniform float uTime;varying float vSeed;varying vec2 vHUv;\n' + sh.fragmentShader.replace('#include <map_fragment>', '#include <map_fragment>\n{float scn=0.74+0.26*sin(vHUv.y*360.0-uTime*7.0);float fl=0.8+0.2*step(0.1,fract(sin(floor(uTime*9.0)+vSeed*91.7)*43758.5));diffuseColor.rgb*=scn*fl*(0.55+0.6*uGlow);}')
+    sh.fragmentShader = 'uniform float uFogX;uniform float uGlow;uniform float uTime;varying float vSeed;varying vec2 vHUv;\n' + sh.fragmentShader.replace('#include <map_fragment>', '#include <map_fragment>\n{float scn=0.74+0.26*sin(vHUv.y*360.0-uTime*7.0);float fl=0.8+0.2*step(0.1,fract(sin(floor(uTime*9.0)*1.7+floor(vSeed*97.0+0.5)*0.913)*437.58));diffuseColor.rgb*=scn*fl*(0.55+0.6*uGlow);}')
       .replace('#include <fog_fragment>', CIV_FOG_ADD);
   };
   holo.customProgramCacheKey = () => 'civ-holo1';
@@ -16120,6 +16126,7 @@ const CivUI = {
 .civtag.p{background:rgba(141,255,122,.16);color:var(--green)}.civtag.d{background:rgba(255,180,84,.18);color:var(--amber)}.civtag.x{background:rgba(255,77,58,.18);color:var(--red)}
 .civlore{display:flex;gap:16px;align-items:flex-start}.civlore canvas{width:120px;height:120px;border:1px solid var(--edge);border-radius:10px;flex:none}
 .civdeny{border:1px solid var(--red);border-radius:8px;padding:12px 14px;margin:8px 0;background:rgba(255,40,20,.08)}
+body.touch #civTrade .btn,body.touch #civTrade .btn.sm{min-height:44px;min-width:44px;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box}
 @media (max-height:520px){#civTrade .card{padding:10px 14px;max-height:96vh}.civhd canvas{width:48px;height:48px}.civtt h2{font-size:17px}.civrow{padding:3px 2px;gap:6px}.civrow .nm,.civrow .pr{font-size:11px}.civlore canvas{width:80px;height:80px}#civTrade p{font-size:12px;margin:3px 0}}`;
     document.head.appendChild(st);
     const el = this.el = document.createElement('div'); el.id = 'civTrade'; el.className = 'screen hidden';
@@ -16261,8 +16268,27 @@ function civPatchPlanet(pm, info) {
   if (em === 2) U.uEmC.value.setRGB(0, 0, 0); // as luzes genéricas saem: as cidades de verdade vêm daqui
   U.uCivK = { value: new THREE.Vector2(K[0], K[1]) }; U.uCivN = { value: K[2] }; U.uCivO = { value: new V3(r.r(-40, 40), r.r(-40, 40), r.r(-40, 40)) };
   U.uCivC = { value: info.level ? new THREE.Color(1.25, 0.86, 0.5).lerp(info.pal.light, 0.3) : new THREE.Color() };
+  civPlanetMat(mat);
+}
+function civPlanetMat(mat) {
   mat.onBeforeCompile = sh => { sh.fragmentShader = sh.fragmentShader.replace('uniform vec3 uEmC;', 'uniform vec3 uEmC;uniform vec2 uCivK;uniform float uCivN;uniform vec3 uCivO;uniform vec3 uCivC;').replace('vec4 sc=atmo(', CIV_PL_SNIP + 'vec4 sc=atmo('); };
-  mat.customProgramCacheKey = () => 'civPlanet1'; mat.userData.civ = true; mat.needsUpdate = true;
+  mat.customProgramCacheKey = () => 'civPlanet1'; mat.userData.civ = true; mat.needsUpdate = true; return mat;
+}
+// pré-compilação na tela de título (VIS_WARM do Visual): planeta com luzes de cidade e materiais das estruturas orbitais
+if (typeof VIS_WARM === 'object' && VIS_WARM && Array.isArray(VIS_WARM.extra)) {
+  try {
+    const tex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1); tex.needsUpdate = true;
+    if (CIV_PL_OK && typeof PL_VS === 'string' && typeof PL_GEO === 'object' && typeof PL_STEPS === 'object') for (const q of ['alta', 'media']) {
+      const m = new THREE.ShaderMaterial({ uniforms: { tAlb: { value: tex }, tNrm: { value: tex }, tCld: { value: tex }, tRing: { value: tex }, uCivK: { value: new THREE.Vector2() }, uCivN: { value: 1 }, uCivO: { value: new V3() }, uCivC: { value: new THREE.Color() } }, defines: { ASTEPS: PL_STEPS[q][0] }, vertexShader: PL_VS, fragmentShader: PL_FS });
+      VIS_WARM.extra.push(new THREE.Mesh(PL_GEO, civPlanetMat(m)));
+    }
+    const M = civMats(), tri = new THREE.BufferGeometry();
+    tri.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, -5, 0.01, 0, -5, 0, 0.01, -5], 3)); tri.setAttribute('normal', new THREE.Float32BufferAttribute([0, 0, 1, 0, 0, 1, 0, 0, 1], 3));
+    tri.setAttribute('color', new THREE.Float32BufferAttribute([1, 1, 1, 1, 1, 1, 1, 1, 1], 3)); tri.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 0, 1], 2));
+    const pg = new THREE.BufferGeometry(); pg.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, -5], 3));
+    const im = new THREE.InstancedMesh(tri, M.car, 1); im.setColorAt(0, new THREE.Color(1, 1, 1));
+    VIS_WARM.extra.push(new THREE.Mesh(tri, M.orb), new THREE.Mesh(tri, M.orbE), new THREE.Points(pg, M.orbPts), im);
+  } catch (e) { console.error('[civ] pré-compilação', e); }
 }
 // estruturas orbitais de um planeta habitado (anel, elevador, estaleiro); coordenadas absolutas
 function civOrbital(mode, pm, info) {
