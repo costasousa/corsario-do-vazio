@@ -248,6 +248,8 @@ body.touch #tiD{display:none}
 
 #alertStack{position:absolute;left:50%;top:21%;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none;z-index:2}
 #alertStack>*{position:static!important;transform:none!important;margin:0!important}
+#alertStack>#cmWarn{order:-1}
+body.touch #alertStack{max-height:calc(50vh - 60px);overflow:hidden}
 body.touch #alertStack{top:calc(50% + 34px)}
 #mapHint{pointer-events:none}
 body.touch #mapHint{display:none}
@@ -7203,7 +7205,7 @@ const G = {
   collect(kind, qty, silent) {
     if (kind === 'creditos') { this.d.credits += qty; this.d.stats.earned += qty; if (!silent) { this.msg(`+₡${fmt(qty)}`, 'good'); Sfx.coin(); } return true; }
     const free = this.cargoFree();
-    if (free <= 0) { if (!silent && Sfx.gate('full', 4000)) { this.msg('Porão cheio! A ganância tem limites físicos. Venda num Porto Livre.', 'warn'); Sfx.deny(); } return false; }
+    if (free <= 0) { if (!silent && Sfx.gate('full', 20000)) { this.msg('Porão cheio! A ganância tem limites físicos. Venda num Porto Livre.', 'warn'); Sfx.deny(); } return false; }
     const q = Math.min(qty, free); this.d.cargo[kind] = (this.d.cargo[kind] || 0) + q; Bus.emit('collect', kind, q);
     if (!silent) { this.msg(`+${q} ${GOODS[kind].nome}${q < qty ? ' (o resto não coube)' : ''}`, 'good'); Sfx.pickup(); }
     return true;
@@ -7289,6 +7291,9 @@ const G = {
   },
   doJump() {
     const r = this.d.route; this.syncShip();
+    if (this.transitioning) { // outra transição em curso: tenta de novo em instantes em vez de ignorar o salto em silêncio
+      clearTimeout(this._jumpRetry); this._jumpRetry = setTimeout(() => { if (this.state === 'space' && this.d.route === r) this.doJump(); }, 450); return;
+    }
     this.fade('#d8ecff', () => {
       this.d.g = r.g; this.d.s = r.s; this.d.visited[`${r.g}-${r.s}`] = 1; this.d.stats.jumps++; this.d.route = null; this.provoked = false;
       this.enterSpace({ type: 'jump' }); Sfx.jumpBoom(); this.shake(0.5);
@@ -7440,20 +7445,29 @@ const G = {
     p.cap30 = cap30 ? Math.min(5, (p.cap30 || 0) + 1) : Math.max(0, (p.cap30 || 0) - 1);
     const budget = p.cap30 >= 2 ? 0.0365 : 0.0185;
     const slow = p80 > budget * 1.06, fast = p80 < budget * 0.9;
-    const minScale = Touch.enabled ? 0.85 / resBase() : RES.min;   // nunca abaixo de ~0,85 px por ponto: abaixo disso a imagem fica borrada
+    const minScale = Touch.enabled ? ((devicePixelRatio || 1) >= 2 ? 1.0 : 0.85) / resBase() : RES.min;   // nunca abaixo de 1 px por ponto em tela Retina: abaixo disso a imagem fica borrada
     if (slow) {
       p.good = 0; if (++p.bad < 2) return; p.bad = 0;
       RES.ceil = Math.min(RES.ceil, RES.scale);
       if (RES.scale > minScale + 0.01) { RES.scale = Math.max(minScale, RES.scale * 0.88); applyQuality(); return; }
       // já no mínimo de resolução: corta custos em vez de borrar mais
-      p.lvl = (p.lvl || 0) + 1;
+      p.lvl = Math.min(3, (p.lvl || 0) + 1);
       if (p.lvl === 1 && QUALITY === 'alta' && !this.qualDropped) { this.qualDropped = true; QUALITY = 'media'; RES.scale = 1; RES.ceil = 1; applyQuality(); this.surface.view = 2; this.surface.maxCreatures = 11; this.surface.terrainMat.needsUpdate = true; $('btQual').textContent = 'QUALIDADE: MÉDIA'; this.msg('Qualidade reduzida automaticamente para manter a fluidez (ajuste na pausa).', 'info'); }
-      else if (p.lvl <= 2 && Post && !Post.off) { Post.off = true; this.msg('Efeitos de brilho desligados para manter a fluidez (ajuste na pausa).', 'info'); }
+      else if (p.lvl <= 2 && Post && !Post.off) { Post.off = true; if (p.postBack && this.time - p.postBack < 60) p.postSticky = this.time + 300; else this.msg('Efeitos de brilho desligados para manter a fluidez (ajuste na pausa).', 'info'); }
       else if (p.lvl <= 3 && this.surface.view > 1) { this.surface.view = 1; this.surface.maxCreatures = Math.min(this.surface.maxCreatures || 11, 8); }
     } else {
       p.bad = 0; if (!fast) return; p.good++;
+      // folga sobrando: primeiro desfaz os cortes (em ordem inversa, com histerese), depois devolve a resolução
+      if (p.lvl > 0 && p.good >= 20) {
+        p.good = 0; const now = this.time;
+        if (this.surface.view < (QUALITY === 'alta' ? 3 : 2) && p.lvl >= 3) { this.surface.view++; p.lvl = 2; }
+        else if (Post && Post.off && p.lvl >= 2 && !(p.postSticky > now)) { Post.off = false; p.lvl = 1; p.postBack = now; }
+        else p.lvl = 0;
+        return;
+      }
       if (p.good % 4 === 0 && RES.scale < Math.min(1, RES.ceil * 0.97)) { RES.scale = Math.min(1, RES.ceil * 0.97, RES.scale * 1.08); applyQuality(); }
-      if (p.good >= 30) { p.good = 0; RES.ceil = Math.min(1, RES.ceil * 1.06); }
+      if (p.good % 10 === 0) RES.ceil = Math.min(1, RES.ceil * 1.06);
+      if (p.good >= 60) p.good = 0;
     }
   },
   loop(t) {
@@ -11277,6 +11291,7 @@ const CM_ITEMS = [
 
 const CM_CSS = `
 #cmWarn{width:360px;text-align:center;display:none;pointer-events:none}
+#alertStack>#cmWarn{order:-1}
 #hud>#cmWarn{position:absolute;left:50%;top:23%;transform:translateX(-50%)}
 #cmWarn.on{display:block}
 #cmWarn .t{font-size:17px;letter-spacing:3px;font-weight:bold;color:#ff4d3a;text-shadow:0 0 8px rgba(255,60,40,.85),0 0 2px #000}
@@ -11339,7 +11354,7 @@ const CM_CSS = `
 @keyframes cmHotC{to{box-shadow:0 0 18px #6fe3ff}}
 body.touch.cmOn #tAct{max-width:calc(100% - 630px);min-width:0}
 body.touch.cmOn #alertStack>*{max-width:190px}
-body.touch #cmWarn{width:186px}
+body.touch #cmWarn{width:186px;max-height:58px;overflow:hidden}
 body.touch #hud>#cmWarn{top:calc(50% + 32px)}
 body.touch #cmWarn .t{font-size:13px;letter-spacing:1.5px;white-space:nowrap}
 body.touch #cmWarn .bar{width:172px;height:7px;margin:3px auto 2px}
@@ -11348,7 +11363,8 @@ body.touch #cmWarn .h{font-size:11px;letter-spacing:1.5px;margin-top:1px}
 body.touch #cmWarn .h small{display:none}
 body.touch #cmPop{font-size:15px;letter-spacing:3px}
 body.touch #cmDir i{margin:-8px 0 0 -9px;border-left-width:9px;border-right-width:9px;border-bottom-width:15px}
-body.touch #cmStrip{left:58px;bottom:4px;font-size:9.5px;letter-spacing:.5px;max-width:120px;overflow:hidden;opacity:.85}
+body.touch #cmStrip{left:58px;bottom:4px;font-size:9.5px;letter-spacing:.5px;max-width:128px;overflow:hidden;opacity:.85;line-height:1.3}
+body.touch #cmStrip .st{display:block;margin:0}
 body.touch #cmStrip span{margin-right:6px}
 body.touch #cmStrip u{display:none}
 @media (orientation:portrait){
@@ -11783,8 +11799,8 @@ const Combat = {
     const ec = touch ? `<span class="${this.ecmCool > 0 ? 'cd' : 'ok'}">ECM ${this.ecmCool > 0 ? Math.ceil(this.ecmCool) + 's' : '✓'}</span>` : `<span class="${this.ecmCool > 0 ? 'cd' : 'ok'}">ECM ${this.ecmCool > 0 ? Math.ceil(this.ecmCool) + ' s' : 'PRONTO'} <u>[H]</u></span>`;
     const dg = touch ? '' : `<span class="${this.dodgeCool > 0 || (P && P.energy < C.dgE) ? 'cd' : 'ok'}">ESQUIVA <u>[ESPAÇO]</u></span>`;
     const sig = G.playerSignature == null ? 1 : G.playerSignature, sq = Math.round(sig * 20) * 5;
-    const sg = sig < 0.62 ? `<span class="st">${touch ? 'FURTIVO' : 'FURTIVO · ASSINATURA'} ${sq}%</span>` : '';
-    cmSet(U.strip, 'html', fl + ec + dg + sg);
+    const sg = sig < 0.62 ? `<span class="st">${touch ? '◐ FURTIVO' : 'FURTIVO · ASSINATURA'} ${sq}%</span>` : '';
+    cmSet(U.strip, 'html', touch ? sg + fl + ec : fl + ec + dg + sg); // no toque: furtividade numa linha própria, acima dos contadores
     }
     // botões de toque contextuais
     if (touch) {
@@ -18189,6 +18205,18 @@ const SunEscape = {
 };
 Bus.on('space:update', (m, dt) => SunEscape.update(m, dt));
 for (const ev of ['surface:load', 'dock', 'player:died', 'jump']) Bus.on(ev, () => SunEscape.hide());
+// no toque, se a pilha de avisos crescer até o botão de ação do centro, ela sobe o necessário (sem passar da mira)
+{ let acc = 0, shift = 0;
+  Bus.on('frame', dt => {
+    if (!Touch.enabled || (acc += dt) < 0.25) return; acc = 0;
+    const st = $('alertStack'), ta = $('tAct'); if (!st || !ta) return;
+    const a = st.getBoundingClientRect(), b = ta.getBoundingClientRect();
+    const minTop = innerHeight * 0.5 + 16; // nunca sobre a mira
+    let want = 0;
+    if (a.height > 4 && b.height > 4 && ta.children.length) { const over = (a.bottom + shift) - (b.top - 6); if (over > 0) want = Math.min(over, Math.max(0, a.top + shift - minTop)); }
+    if (Math.abs(want - shift) > 2) { shift = want; st.style.marginTop = shift ? `-${shift.toFixed(0)}px` : ''; }
+  });
+}
 window.CORSARIO = { G, Universe, MapUI, Touch, renderer, Sfx, Music, Bus, Device }; // atalho de depuração no console
 G.boot();
 </script>
