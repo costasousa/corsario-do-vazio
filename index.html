@@ -12761,7 +12761,7 @@ const MisComms = {
 
 // ---------- diálogo cinematográfico (pausa o jogo, barras de cinema, retrato animado) ----------
 const MisDlg = {
-  q: [], cur: null, el: null, g: null, line: null, full: '', typed: 0, acc: 0, typing: false, optsOn: false, cardT: 0,
+  q: [], cur: null, el: null, g: null, line: null, full: '', typed: 0, acc: 0, typing: false, optsOn: false, cardT: 0, autoT: 0,
   t: 0, blinkT: 2, blink: 0, glitch: 0, who: '', ptT: 0, shown: -1, camA: 0, focus: null, swapAfter: false, cv: new V3(),
   init() {
     const el = this.el = MisUI.el.misDlg; this.g = el.querySelector('canvas').getContext('2d');
@@ -12818,7 +12818,7 @@ const MisDlg = {
     this.t += dt;
     if (this.cardT > 0) { this.cardT -= dt; if (this.cardT <= 0) { this.el.classList.remove('tcard'); this.next(); } }
     if (this.typing) {
-      this.acc += dt * 46;
+      this.acc += dt * 60;
       while (this.acc >= 1 && this.typed < this.full.length) {
         this.acc -= 1; const ch = this.full[this.typed++];
         if (ch === '.' || ch === '!' || ch === '?') this.acc -= 6; else if (ch === ',' || ch === ':') this.acc -= 2.5;
@@ -12826,7 +12826,7 @@ const MisDlg = {
       }
       if (this.typed >= this.full.length) this.doneTyping();
       this.paintText();
-    }
+    } else if (this.autoT > 0 && !this.optsOn && this.cardT <= 0) { this.autoT -= dt; if (this.autoT <= 0) this.next(); }
     // retrato
     this.blinkT -= dt; if (this.blinkT <= 0) { this.blink = 0.13; this.blinkT = rand(2.4, 5); } this.blink -= dt; this.glitch = Math.max(0, this.glitch - dt * 2.2);
     this.ptT -= dt;
@@ -12869,7 +12869,7 @@ const MisDlg = {
   },
   show(L) {
     const it = this.cur, C = MIS_CAST[L.w] || MIS_CAST.capanga;
-    this.line = L; this.full = MIS.fill(L.t, it.vars); this.typed = 0; this.acc = 0; this.typing = true; this.optsOn = false; this.shown = -1;
+    this.line = L; this.full = MIS.fill(L.t, it.vars); this.typed = 0; this.acc = 0; this.typing = true; this.optsOn = false; this.shown = -1; this.autoT = 0;
     if (L.w !== this.who || L.glitch) { this.glitch = 1; MIS.sfx(() => Sfx.noise(0.12, 0.05, 3000, 800, 'bandpass', 2)); }
     this.who = L.w; this.ptT = 0;
     this.el.style.setProperty('--dc', C.cor); this.el.style.setProperty('--dg', MIS.c(C.cor, 0, 0.18));
@@ -12891,7 +12891,7 @@ const MisDlg = {
     if (L && L.o) {
       this.optsOn = true;
       this.el.querySelector('.opts').innerHTML = L.o.map((o, i) => `<span class="opt" data-i="${i}"><b>${i + 1}</b>${MIS.esc(MIS.fill(o.t, this.cur.vars))}</span>`).join('');
-    } else this.el.querySelector('.nx').classList.add('on');
+    } else { this.el.querySelector('.nx').classList.add('on'); this.autoT = L && L.auto ? L.auto : 0; }
   },
   showCard(c) {
     const it = this.cur;
@@ -12911,7 +12911,7 @@ const MisDlg = {
     const it = this.cur, L = this.line; if (!it || !this.optsOn || !L || !L.o || !L.o[i]) return;
     const o = L.o[i]; MIS.sfx(() => Sfx.ui());
     if (o.f && !it.replay) o.f(it.vars);
-    it.lines.splice(it.i + 1, 0, { w: 'voce', t: o.t }, ...(o.r || []));
+    it.lines.splice(it.i + 1, 0, { w: 'voce', t: o.t, auto: 0.9 }, ...(o.r || [])); // a sua resposta segue sozinha
     this.optsOn = false; this.next();
   },
   skip() { // pula até a próxima escolha (ou até o fim), mas executa os efeitos das falas puladas
@@ -13296,6 +13296,52 @@ const Missions = {
       if (H.spawn && here && !R.spawned) { R.spawned = true; H.spawn(m, st, mode, R); }
     }
   },
+  // algum objetivo trava as docas agora? (cena acontecendo na porta do porto) -> texto do aviso ou null
+  dockBlock() {
+    if (!this.d) return null;
+    for (const m of this.all()) { const st = this.stage(m), H = st && MisStage[st.k], w = H && H.dockBlock ? H.dockBlock(m, st) : null; if (w) return w; }
+    return null;
+  },
+  // ---------- API para a Navegação ----------
+  // Missions.targets(m?) -> [{ pos, nome, kind, g, s, pi, ref }] da missão m (padrão: a rastreada), o principal primeiro.
+  //  kind: 'ship' | 'point' | 'planet' | 'station' | 'system'. pos é o Vector3 VIVO do alvo (não altere) quando ele está
+  //  neste sistema (ou neste planeta, se a pé/voo baixo; aí em metros da superfície), e null quando fica em outro
+  //  sistema/planeta ou em órbita (vá até g/s/pi). ref = a nave/objeto quando houver.
+  targets(m) {
+    const out = []; if (!this.d) return out;
+    m = m || this.trackedM(); if (!m || m.status !== 'ativa') return out;
+    const st = this.stage(m), H = st && MisStage[st.k], L = this.locOf(m); if (!H || !L) return out;
+    const md = G.mode, surf = md && md.isSurface ? md : null, sp = G.space, pi = st.pi != null ? st.pi : null;
+    const remote = () => {
+      if (pi != null) { const P = MIS.planet(L.g, L.s, pi); out.push({ pos: null, nome: P ? P.nome : MIS.sysN(L.g, L.s), kind: 'planet', g: L.g, s: L.s, pi, ref: null }); }
+      else if (st.k === 'dock' || st.k === 'give' || st.k === 'deliver') out.push({ pos: null, nome: MIS.port(L.g, L.s), kind: 'station', g: L.g, s: L.s, pi: null, ref: null });
+      else out.push({ pos: null, nome: MIS.sysN(L.g, L.s), kind: 'system', g: L.g, s: L.s, pi: null, ref: null });
+      return out;
+    };
+    if (!MIS.here(L)) return remote();
+    const fn = surf ? (pi === surf.pi ? H.smark : null) : H.mark, mode = surf || sp;
+    if (!fn || !mode || (!surf && (!sp.player || md !== sp))) return remote();
+    const cap = [], add = Markers.add;
+    Markers.add = function (pos, lb) { if (pos && pos.isVector3) cap.push(pos, String(lb || '')); };
+    try { fn.call(H, m, st, mode, '#fff'); } catch (e) { /* alvo indisponível neste quadro */ } finally { Markers.add = add; }
+    let prim = false; for (let k = 1; k < cap.length; k += 2) if (cap[k].charAt(0) === '◆') { prim = true; break; }
+    for (let k = 0; k < cap.length; k += 2) {
+      const pos = cap[k], lb = cap[k + 1]; if (prim && lb.charAt(0) !== '◆') continue;
+      const nm = lb.replace(/^◆\s*/, '').replace(/\s·\s[\d.,]+\s?k?m$/, '');
+      const o = { pos, nome: nm, kind: 'point', g: L.g, s: L.s, pi: surf ? surf.pi : null, ref: null };
+      if (!surf) {
+        let i;
+        if (sp.station && pos === sp.station.pos) { o.kind = 'station'; o.nome = sp.station.nome || MIS.port(L.g, L.s); }
+        else if ((i = sp.planets.findIndex(P => P.pos === pos)) >= 0) { o.kind = 'planet'; o.pi = i; o.nome = sp.planets[i].nome; o.ref = sp.planets[i]; }
+        else {
+          const sh = sp.ships.find(x => x.alive && (x.pos === pos || x.airlockPos === pos)) || (sp.derelicts || []).find(x => x.alive && x.pos === pos);
+          if (sh) { o.kind = 'ship'; o.ref = sh; o.nome = sh.label || sh.name || nm; }
+        }
+      }
+      out.push(o);
+    }
+    return out.length ? out : remote();
+  },
   // ---------- texto do objetivo ----------
   objText(m) {
     const st = this.stage(m); if (!st) return { o: '' };
@@ -13442,12 +13488,24 @@ MisStage.deliver = {
   far(m, st) { return `Leve ${st.n}× ${GOODS[st.good].nome} até ${MIS.sysN(st.g, st.s)}`; },
   text(m, st) {
     const M = G.space, R = Missions.rt(m), I = R.insp;
-    if (I && I.phase === 'approach') return { o: `A Patrulha quer inspecionar a carga! Pare (velocidade 0) e perca tudo, ou fuja/lute · ${Math.ceil(I.t)} s`, p: null };
+    if (MisStage.deliver.ambushOn(R)) return { o: `Despache o Zarko e a ala dele${M && G.mode === M && R.zarko && R.zarko.alive ? ' · ' + Missions.dist(M.player.pos, R.zarko.pos) : ''}`, h: 'O porto não abre as docas com tiroteio na porta' };
+    if (I && I.phase === 'wait' && I.story) return { o: 'A Patrulha ouviu o tiroteio e está vindo ver a sua carga', h: 'As docas ficam travadas até a inspeção' };
+    if (I && I.phase === 'approach') return { o: `A Patrulha quer inspecionar a carga! Pare (velocidade 0) e perca tudo, ou fuja/lute · ${Math.ceil(I.t)} s`, h: 'Fugir para as docas só depois que eles abrirem fogo', p: null };
     return { o: `Atraque no ${MIS.port(st.g, st.s)} e entregue ${st.n}× ${GOODS[st.good].nome}${M && M.station && G.mode === M ? ' · ' + Missions.dist(M.player.pos, M.station.pos) : ''}` };
   },
+  ambushOn(R) { return !!(R.amb && R.amb.some(s => s.alive && !s.disabled && !(s === R.zarko && R.zFlee != null))); },
+  // docas travadas enquanto a cena acontece na porta do porto (piloto automático e [F] incluídos)
+  dockBlock(m, st) {
+    if (!Missions.inSys(st)) return null; const R = Missions.rt(m), I = R.insp;
+    if (MisStage.deliver.ambushOn(R)) return 'Docas fechadas: o porto não abre com o Zarko atirando na porta. Despache ele primeiro.';
+    if (I && I.story && (I.phase === 'wait' || I.phase === 'approach')) return 'A Patrulha travou as docas: inspeção primeiro. Pare (velocidade 0) e entregue a carga, ou fuja e lute.';
+    return null;
+  },
   mark(m, st, mode, col) {
-    if (Missions.inSys(st) && mode.station) Markers.add(mode.station.pos, `◆ Entrega · ${fmtDist(mode.station.pos.distanceTo(mode.player.pos))}`, col, true, 'mis');
-    const R = Missions.rt(m); if (R.insp && R.insp.ships) for (const s of R.insp.ships) if (s.alive && R.insp.phase === 'approach') Markers.add(s.pos, `INSPEÇÃO · ${fmtDist(s.pos.distanceTo(mode.player.pos))}`, '#6fb0ff', false, 'mis');
+    const R = Missions.rt(m);
+    if (MisStage.deliver.ambushOn(R)) { for (const s of R.amb) if (s.alive && !s.disabled) Markers.add(s.pos, `◆ ${s.name} · ${fmtDist(s.pos.distanceTo(mode.player.pos))}`, col, true, 'mis'); }
+    else if (Missions.inSys(st) && mode.station) Markers.add(mode.station.pos, `◆ Entrega · ${fmtDist(mode.station.pos.distanceTo(mode.player.pos))}`, col, true, 'mis');
+    if (R.insp && R.insp.ships) for (const s of R.insp.ships) if (s.alive && R.insp.phase === 'approach') Markers.add(s.pos, `INSPEÇÃO · ${fmtDist(s.pos.distanceTo(mode.player.pos))}`, '#6fb0ff', false, 'mis');
   },
   // chegada a um sistema com a carga: chance de inspeção da Patrulha (e emboscada do Zarko, na história)
   arrive(m, st, mode, here) {
@@ -13462,7 +13520,9 @@ MisStage.deliver = {
       const p = mode.player; p.fwd(MIS.v1); const c = MIS.v2.copy(p.pos).addScaledVector(MIS.v1, 950).clone();
       const z = mode.makeNPC('corsario', 'pirata', c, 'Zarko "Dente-de-Ouro"'); z.misKey = Missions.key(m); z.misRole = 'zarko'; MIS_PROT.zarko1(z, m);
       const ala = mode.spawnGroup('pirata', 2, c.clone().add(randDir(MIS.v3).multiplyScalar(80)), false);
-      for (const s of ala) { s.name = 'Ala do Dente-de-Ouro'; s.ai.leader = z; }
+      for (const s of ala) { s.name = 'Ala do Dente-de-Ouro'; s.misKey = z.misKey; s.misRole = 'ala'; if (s.ai) s.ai.leader = z; }
+      for (const s of [z, ...ala]) { s.misStaged = true; s.misAmbush = true; s.target = p; if (s.ai) { s.ai.state = 'attack'; s.ai.aggroR = Math.max(s.ai.aggroR || 0, 6000); } }
+      if (G.nav && G.nav.ap && typeof G.nav.stop === 'function') { try { G.nav.stop('attack'); } catch (e) { /* navegação opcional */ } }
       for (const s of [z, ...ala]) { FX.ring(s.pos, 90, 0x9dff6a, 1); }
       FX.flash(c, 25000, 0x9dff6a); MIS.sfx(() => Sfx.jumpBoom());
       R.amb = [z, ...ala]; R.zarko = z; MisComms.say('zarko', STORY_LN.z1);
@@ -13470,16 +13530,24 @@ MisStage.deliver = {
   },
   tick(m, st, mode, dt) {
     const R = Missions.rt(m), p = mode.player;
+    if (R.amb && p && p.alive) for (const s of R.amb) { // a emboscada é encenada: vem até o jogador, nem a zona do porto segura
+      if (!s.alive || s.disabled || !s.ai || (s === R.zarko && R.zFlee != null) || s.ai.state === 'flee') continue;
+      s.target = p; if (s.ai.state === 'patrol') s.ai.state = 'attack';
+    }
     if (R.amb) {
       if (R.zFlee != null) {
         R.zFlee -= dt;
         if (R.zFlee <= 0) { R.zFlee = null; for (const z of mode.ships.slice()) if (z.alive && z.misRole === 'zarko') { FX.ring(z.pos, 120, 0x9dff6a, 1.2); FX.flash(z.pos, 30000, 0x9dff6a); mode.despawn(z); MisComms.say('zarko', STORY_LN.z1out); } }
       }
-      if (!R.amb.some(s => s.alive && !s.disabled)) { R.amb = null; st.ambushDone = true; if (st.insp && !R.insp) R.insp = { phase: 'wait', t: 7 }; if (m.story) MisComms.say('brasa', 'O Zarko meteu o rabo entre as pernas. Agora entregue a carga antes que a Patrulha apareça para ver o barulho.'); }
+      if (!R.amb.some(s => s.alive && !s.disabled)) {
+        R.amb = null; st.ambushDone = true;
+        if (st.insp && !R.insp) R.insp = { phase: 'wait', t: 4, story: !!m.story };
+        if (m.story) MisComms.say('brasa', 'O Zarko meteu o rabo entre as pernas. Ih... e o barulho chamou a Patrulha. Sorria, capitão. Ou corra.');
+      }
     }
     const I = R.insp; if (!I || I.phase === 'done') return;
     if (I.phase === 'wait') {
-      if (mode.station_safe()) return;
+      if (mode.station_safe() && !I.story) return;
       I.t -= dt; if (I.t > 0) return;
       p.fwd(MIS.v1); const c = MIS.v2.copy(p.pos).addScaledVector(MIS.v1, 750).add(randDir(MIS.v3).multiplyScalar(150)).clone();
       I.ships = mode.spawnGroup('patrulha', 2 + (m.tier >= 4 ? 1 : 0), c, true);
@@ -13496,9 +13564,9 @@ MisStage.deliver = {
       if (p.vel.length() < 8 && lead.pos.distanceTo(p.pos) < 600) { I.stopT += dt; if (I.stopT > 2.5) { MisStage.deliver.confiscate(m, st, mode, I); return; } } else I.stopT = 0;
       I.t -= dt;
       if (I.t < 6 && !I.warned) { I.warned = true; MisComms.say('oficial', 'Última advertência: desligue os motores. Agora.'); }
-      const shot = I.ships.some(s => s.alive && s.hitBy === p && G.time - s.lastHit < 1);
-      if (I.t <= 0 || shot || mode.station_safe()) {
-        if (mode.station_safe()) { I.phase = 'done'; MisComms.say('oficial', 'Hmpf. Zona do porto. Da próxima vez, contrabandista.'); return; }
+      const shot = I.ships.some(s => s.alive && s.hitBy === p && G.time - s.lastHit < 1), safe = mode.station_safe() && !I.story;
+      if (I.t <= 0 || shot || safe) {
+        if (safe) { I.phase = 'done'; MisComms.say('oficial', 'Hmpf. Zona do porto. Da próxima vez, contrabandista.'); return; }
         I.phase = 'hostile'; G.provoked = true; MisComms.say('oficial', 'Recusa registrada. Todas as unidades: abrir fogo!'); MIS.sfx(() => Sfx.alarm());
       }
     }
@@ -13560,8 +13628,15 @@ MisStage.kill = {
     }
   },
   count(m, st) { let n = 0; st.foes.forEach((f, i) => { if (st.dead[i] && f.count !== false && f.role !== 'escolta') n++; }); st.prog = n; if (n >= st.need) Missions.advance(m); },
+  // desativar pelas mãos do jogador conta como abate (o laser desativa antes de explodir); roubar é opcional
+  'ship:disabled'(m, st, s, src) {
+    if (!Missions.mine(m, s) || s.misIdx == null || st.dead[s.misIdx]) return;
+    const f = st.foes[s.misIdx]; if (f.count === false || f.role === 'escolta' || !misPlayerKill(s, src)) return;
+    st.dead[s.misIdx] = 1; s._misCounted = 1; MisStage.kill.count(m, st);
+    if (m.status === 'ativa') G.msg(`${s.name} neutralizado${st.need > 1 ? ` (${st.prog}/${st.need})` : ''}. Pode abordar e roubar se quiser, ou deixar o reator terminar o serviço.`, 'good');
+  },
   'ship:destroyed'(m, st, s, src) {
-    if (!Missions.mine(m, s) || s.misIdx == null) return;
+    if (!Missions.mine(m, s) || s.misIdx == null || st.dead[s.misIdx]) return;
     const f = st.foes[s.misIdx], counts = f.count !== false && f.role !== 'escolta';
     if (counts && !misPlayerKill(s, src)) { // abate de terceiros não paga: o alvo volta
       const R = Missions.rt(m); (R.resp = R.resp || []).push({ i: s.misIdx, t: 7 });
@@ -13576,16 +13651,16 @@ MisStage.kill = {
     if (f.role === 'alvo' && st.failFlee && !m.story) Missions.fail(m, `${s.name} fugiu do sistema. Alvos não esperam.`);
   },
   text(m, st) {
-    const M = G.space, R = Missions.rt(m), alvos = R.ships.filter(s => s.alive && s.misRole === 'alvo'), P = M && M.player ? M.player.pos : null;
+    const M = G.space, R = Missions.rt(m), alvos = R.ships.filter(s => s.alive && s.misRole === 'alvo' && !st.dead[s.misIdx]), P = M && M.player ? M.player.pos : null;
     const near = P && G.mode === M ? Missions.nearest(alvos, P) : null, d = near ? ' · ' + Missions.dist(P, near.pos) : '';
     const flee = alvos.some(s => s.ai && s.ai.state === 'flee');
     if (R.waveT != null && st.zarko) return { o: 'O Zarko está aqui. Algo cheira mal...' };
     const lbl = st.need > 1 ? `Abata ${st.label} (${st.prog}/${st.need})` : `Abata ${st.label}`;
-    return { o: lbl + d, h: flee ? 'O ALVO ESTÁ FUGINDO! Mísseis e impulso!' : (st.failFlee && !m.story ? 'Se ele fugir do sistema, o contrato falha' : '') };
+    return { o: lbl + d, h: flee ? 'O ALVO ESTÁ FUGINDO! Mísseis e impulso!' : (st.failFlee && !m.story ? 'Se ele fugir do sistema, o contrato falha' : 'Desativar também conta') };
   },
   mark(m, st, mode, col) {
     const R = Missions.rt(m), P = mode.player.pos;
-    for (const s of R.ships) if (s.alive && s.misRole === 'alvo') Markers.add(s.pos, `◆ ${s.ai && s.ai.state === 'flee' ? 'FUGINDO · ' : ''}${s.name} · ${fmtDist(s.pos.distanceTo(P))}`, col, true, 'mis');
+    for (const s of R.ships) if (s.alive && s.misRole === 'alvo' && !st.dead[s.misIdx]) Markers.add(s.pos, `◆ ${s.ai && s.ai.state === 'flee' ? 'FUGINDO · ' : ''}${s.name} · ${fmtDist(s.pos.distanceTo(P))}`, col, true, 'mis');
   },
 };
 MisStage.capture = {
@@ -13654,10 +13729,16 @@ MisStage.convoy = {
     st.kills++; MisStage.convoy.judge(m, st);
   },
   'ship:captured'(m, st, s) { if (!Missions.mine(m, s) || s.misRole !== 'comboio' || s._misCounted) return; s._misCounted = 1; st.kills++; MisStage.convoy.judge(m, st); },
+  'ship:disabled'(m, st, s, src) {
+    if (!Missions.mine(m, s) || s.misRole !== 'comboio' || s._misCounted || !misPlayerKill(s, src)) return;
+    s._misCounted = 1; st.kills++;
+    G.msg(`${s.name} neutralizado (${st.kills}/${st.need}): a carga não vai a lugar nenhum. Abordar e roubar é opcional.`, 'good');
+    MisStage.convoy.judge(m, st);
+  },
   'ship:despawned'(m, st, s) { if (!Missions.mine(m, s) || s.misRole !== 'comboio' || s.disabled || s._misTaking || s._misCounted) return; s._misCounted = 1; st.gone++; MisStage.convoy.judge(m, st); },
   text(m, st) {
     const R = Missions.rt(m), M = G.space, near = R.cargo && M && G.mode === M ? Missions.nearest(R.cargo, M.player.pos) : null;
-    return { o: `Destrua ou capture ${st.need} cargueiros (${st.kills}/${st.need})${near ? ' · ' + Missions.dist(M.player.pos, near.pos) : ''}`, h: `O comboio salta em ${MIS.clock(st.left)} · fugiram ${st.gone}`, p: st.left / 170 };
+    return { o: `Destrua ou desative ${st.need} cargueiros (${st.kills}/${st.need})${near ? ' · ' + Missions.dist(M.player.pos, near.pos) : ''}`, h: `O comboio salta em ${MIS.clock(st.left)} · fugiram ${st.gone}`, p: st.left / 170 };
   },
   mark(m, st, mode, col) { const R = Missions.rt(m); if (R.cargo) for (const s of R.cargo) if (s.alive && !s.disabled) Markers.add(s.pos, `◆ Cargueiro · ${fmtDist(s.pos.distanceTo(mode.player.pos))}`, col, true, 'mis'); },
 };
@@ -14122,24 +14203,16 @@ const MisBoard = {
 // =====================================================================
 const STORY_LN = {
   intro: [
-    { card: { t: 'A LENDA DO CORSÁRIO', s: 'Capítulo 1 · Pedágio', d: 3.2 } },
-    { w: 'carcara', if: v => v.novo, t: 'Bom dia, capitão. Bartolomeu Carcará, do Banco Fraterno do Vácuo. Fraterno porque eu trato todo devedor como família. Família que me deve.' },
-    { w: 'carcara', if: v => !v.novo, t: 'Capitão! Quanto tempo. Bartolomeu Carcará, do Banco Fraterno do Vácuo. Revisando a contabilidade, encontrei um pequeno detalhe a seu respeito.' },
-    { w: 'carcara', t: 'A {nave}? Fui eu que financiei. Ela é sua, tecnicamente. Até a última parcela, ela é minha, emocionalmente.' },
+    { card: { t: 'A LENDA DO CORSÁRIO', s: 'Capítulo 1 · Pedágio', d: 2.6 } },
+    { w: 'carcara', if: v => v.novo, t: 'Bom dia, capitão. Bartolomeu Carcará, do Banco Fraterno do Vácuo. Financiei a {nave}: ela é sua, tecnicamente. Até a última parcela, é minha, emocionalmente.' },
+    { w: 'carcara', if: v => !v.novo, t: 'Capitão! Bartolomeu Carcará, do Banco Fraterno do Vácuo. Revisando a contabilidade, achei um detalhe: a {nave} ainda é minha até a última parcela.' },
     {
-      w: 'carcara', t: 'Saldo devedor: ₡ {divida}. Uma parcela de ₡ {parcela} a cada 15 minutos de voo, juros de 1% por período. Os juros são camaradas. Os cobradores, menos.', o: [
+      w: 'carcara', t: 'Saldo devedor: ₡ {divida}. Parcela de ₡ {parcela} a cada 15 minutos de voo, paga na aba DÍVIDA de qualquer Porto Livre. Os juros são camaradas. Os cobradores, menos.', o: [
         { t: 'Eu vou pagar. Algum dia.', r: [{ w: 'carcara', t: '"Algum dia" não é uma data, capitão. Mas eu anoto mesmo assim. Eu anoto tudo.' }] },
         { t: 'E se eu simplesmente sumir?', r: [{ w: 'carcara', t: 'Ninguém some do Carcará. Um devedor se escondeu num buraco negro, uma vez. Mandei a fatura para o horizonte de eventos. Ele pagou.' }] }],
     },
-    { w: 'carcara', t: 'Pague em qualquer Porto Livre, na aba DÍVIDA. Tenha um ótimo dia. Ou pelo menos um dia lucrativo.' },
-    { w: 'brasa', glitch: true, t: '...kssshh... Ei, você aí na lata velha! Sim, você, com o motor tossindo que nem avô em velório.' },
-    {
-      w: 'brasa', t: 'Ouvi a conversa. Todo mundo deve ao Carcará: ele é a gravidade desta galáxia. Me chamam de Brasa. Contrabandeio desde que a Patrulha usava fralda.', o: [
-        { t: 'E o que você quer comigo?', r: [{ w: 'brasa', t: 'Alguém desesperado o bastante para aceitar trabalho sujo. Dá para ouvir a sua dívida daqui.' }] },
-        { t: 'Quem garante que você não é pior que o agiota?', r: [{ w: 'brasa', t: 'Ninguém. Mas eu pago adiantado em conselhos e em dia em créditos. É mais do que ele pode dizer.' }] }],
-    },
-    { w: 'brasa', t: 'Primeiro, um teste. Dois cobradores de pedágio dos Cães do Vácuo estão vindo achacar quem sai deste porto. Eles acham que a rota é deles.' },
-    { w: 'brasa', t: 'Mostre que a rota é de quem atira melhor. Depois atraque e venha tomar um café. O café é horrível. Mas é de graça.', fn: () => MisUI.tip() },
+    { w: 'brasa', glitch: true, t: '...kssshh... Ei, você aí na lata velha! Me chamam de Brasa. Todo mundo deve ao Carcará: ele é a gravidade desta galáxia. Eu tenho trabalho sujo e bem pago.' },
+    { w: 'brasa', t: 'Primeiro, um teste: dois cobradores dos Cães do Vácuo estão vindo achacar quem sai deste porto. Mostre que a rota é de quem atira melhor, depois atraque para um café. É horrível, mas é de graça.', fn: () => MisUI.tip() },
   ],
   pedagio: 'Pedágio, amigo! Cinquenta por cento de tudo. Ou cem por cento de você.',
   c1_fim: [
@@ -14693,6 +14766,16 @@ Bus.on('surface:hud', mode => {
   for (const m of Missions.all()) { const st = Missions.stage(m), H = st && MisStage[st.k]; if (H && H.smark) H.smark(m, st, mode, m.story ? '#ffd36a' : m === tr ? '#ff5ad8' : 'rgba(255,90,216,.6)'); }
 });
 Bus.on('ship:destroyed', (s, src) => { if (Missions.d) Missions.dispatch('ship:destroyed', s, src); });
+Bus.on('ship:disabled', (s, src) => { if (Missions.d) Missions.dispatch('ship:disabled', s, src); });
+// docas travadas durante cenas na porta do porto (emboscada do Zarko, inspeção da Patrulha): vale para [F] e piloto automático
+{
+  const _dock = G.dock;
+  G.dock = function () {
+    const why = G.state === 'space' ? Missions.dockBlock() : null;
+    if (why) { if (G.time - (Missions._dbT || -9) > 1.6) { Missions._dbT = G.time; G.msg(why, 'warn'); MIS.sfx(() => Sfx.deny()); } return; }
+    return _dock.apply(this, arguments);
+  };
+}
 Bus.on('ship:despawned', s => { if (Missions.d) Missions.dispatch('ship:despawned', s); });
 Bus.on('ship:captured', (type, s) => { if (Missions.d) Missions.dispatch('ship:captured', s); });
 Bus.on('ship:stolen', (type, s) => { if (Missions.d) Missions.dispatch('ship:stolen', s); });
