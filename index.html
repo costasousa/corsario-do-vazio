@@ -4317,6 +4317,9 @@ const _cv1 = new V3(), _cv2 = new V3(), _cv3 = new V3(), _ccol = new THREE.Color
 // contrato com Combate: G.playerSignature (0..1) encolhe o alcance em que a IA detecta/persegue o jogador; ship.jammedT cega a nave
 const playerSig = () => clamp(G.playerSignature == null ? 1 : G.playerSignature, 0.05, 1);
 const jammedVs = (s, t) => s.jammedT > 0 && t && t.isPlayer;
+// dificuldade pelo perigo do sistema: dano e pontaria da IA contra o jogador (perigo 1 = metade do dano, mira bem pior)
+const DMG_VS_PLAYER = [0.5, 0.5, 0.7, 0.85, 1, 1.1], AIM_VS_PLAYER = [2.2, 2.2, 1.5, 1, 0.85, 0.75];
+const sysDanger = () => (G.mode && G.mode.sys && G.mode.sys.danger) || (G.space && G.space.sys && G.space.sys.danger) || 1;
 const wrapA = a => { while (a > Math.PI) a -= TAU; while (a < -Math.PI) a += TAU; return a; };
 // segmento x caixa alinhada (espaço local): retorna t de entrada ∈ [0,1] ou -1
 function segBox(a, b, x) {
@@ -4363,7 +4366,7 @@ class Ship {
   // naves grandes (cargueiros, canhoneiras, corvetas, fragatas): um bloco de motores mirável; derrubá-lo desativa a nave sem destruí-la
   initGrande() {
     const c = new V3(); for (const e of this.engines) c.add(e.p); c.divideScalar(Math.max(1, this.engines.length)); c.z -= this.radius * 0.12;
-    const hp = this.maxHull * 0.32;
+    const hp = this.maxHull * 0.35;
     this.subs = [{ id: 'mot', kind: 'motor', nome: 'Bloco de motores', lp: c, r: Math.max(2.2, this.radius * 0.36), maxHp: hp, hp, alive: true, pos: new V3(), vel: this.vel, ship: this, down: 0, isSub: true }];
     this.vents = []; this.grande = true; this.updateSubs(0);
   }
@@ -4428,7 +4431,7 @@ class Ship {
         t.cool = K.rate * (this.isPlayer ? 1 : 1.35) * rand(0.9, 1.15);
         const cp = Math.cos(t.pitch);
         _tv2.set(-Math.sin(t.yaw) * cp, Math.sin(t.pitch), -Math.cos(t.yaw) * cp).applyQuaternion(t.q).applyQuaternion(this.quat);
-        const sp = this.isPlayer ? 0.008 : 0.024; _tv2.x += rand(-sp, sp); _tv2.y += rand(-sp, sp); _tv2.z += rand(-sp, sp); _tv2.normalize();
+        const sp = this.isPlayer ? 0.008 : 0.024 * (tg.isPlayer ? AIM_VS_PLAYER[sysDanger()] : 1); _tv2.x += rand(-sp, sp); _tv2.y += rand(-sp, sp); _tv2.z += rand(-sp, sp); _tv2.normalize();
         _tv4.copy(t.d.n).applyQuaternion(this.quat);
         _tv1.copy(t.d.p).applyQuaternion(this.quat).add(this.pos).addScaledVector(_tv4, K.gy * s).addScaledVector(_tv2, (t.d.kind === 'pesada' ? 9 : 2.6) * s);
         mode.proj.spawn(K.pt, _tv1, _tv2, this.vel, this, t.d.kind === 'pesada' ? this.cannonColor : this.laserColor, null, this.dmgMul);
@@ -4483,6 +4486,7 @@ class Ship {
   damageSub(sub, amt, src, point) {
     if (!this.alive) return;
     if (this.isPlayer && G.invuln > 0) return;
+    if (this.isPlayer && src && !src.isPlayer) amt *= DMG_VS_PLAYER[sysDanger()];
     if (this.shield > 0 && sub.kind !== 'escudo') { this.damage(amt, src, point); return; }
     this.lastHit = G.time; this.hitBy = src || this.hitBy;
     const v = this.isPlayer ? 1 : Sfx.vol(point.distanceTo(camera.position), 200);
@@ -4615,6 +4619,8 @@ class Ship {
   damage(amt, src, point) {
     if (!this.alive) return;
     if (this.isPlayer && G.invuln > 0) return;
+    if (this.isPlayer && src && !src.isPlayer && src.faction !== 'jogador') amt *= DMG_VS_PLAYER[sysDanger()];
+    const big = src && src.isPlayer && amt >= 40; // míssil/explosão grande do jogador pode destruir direto
     this.lastHit = G.time; this.hitBy = src || this.hitBy;
     let toHull = amt; const v = this.isPlayer ? 1 : Sfx.vol(this.pos.distanceTo(camera.position), this.capital ? 300 : 150);
     if (this.shield > 0 && !this.disabled) {
@@ -4624,12 +4630,12 @@ class Ship {
     if (toHull > 0) {
       const before = this.hull; this.hull -= toHull; FX.sparks(point, COL.spark, 10, 45, this.capital ? 1.8 : 1); Sfx.hitHull(v);
       // proteção contra excesso: o tiro que mataria uma nave ainda inteira a deixa desativada (dá para roubar); o próximo a destrói
-      if (this.hull <= 0 && this.canDisable && !this.disabled && !this.spared && before > this.maxHull * 0.15) { this.spared = true; this.hull = this.maxHull * 0.05; }
+      if (this.hull <= 0 && this.canDisable && !this.disabled && !this.spared && !big && before > this.maxHull * 0.25) { this.spared = true; this.hull = this.maxHull * 0.06; }
     }
     if (this.isPlayer) G.onPlayerHit(amt, toHull > 0, src);
     else if (src && src.isPlayer) G.onPlayerHits(this, toHull > 0);
     if (this.ai && this.ai.onHit) this.ai.onHit(src);
-    if (!this.isPlayer && !this.disabled && this.hull > 0 && this.hull < this.maxHull * 0.15 && this.canDisable) this.disable(src);
+    if (!this.isPlayer && !this.disabled && this.hull > 0 && this.hull < this.maxHull * 0.25 && this.canDisable) this.disable(src);
     if (this.hull <= 0) this.explode(src);
   }
   disable(src) {
@@ -4654,7 +4660,7 @@ class Ship {
     }
     if (G.mode && G.mode.onShipDestroyed) G.mode.onShipDestroyed(this, src, why);
   }
-  dispose() { this.root.parent && this.root.parent.remove(this.root); }
+  dispose() { this.root.parent && this.root.parent.remove(this.root); for (const k in this.tIM) { this.tIM[k].head.dispose(); this.tIM[k].gun.dispose(); } }
 }
 
 // =====================================================================
@@ -4700,6 +4706,12 @@ class AI {
     if (!t || !t.alive || t.disabled || !hostile(s.faction, t.faction) || (t.isPlayer && mode.station && t.pos.distanceTo(mode.station.pos) < 650)
       || (t.isPlayer && t.pos.distanceTo(s.pos) > this.aggroR * playerSig() * 1.6)) { s.target = null; if (this.state !== 'flee') this.state = 'patrol'; }
     if (!s.target || !s.target.isPlayer) { s.locking = false; s.lockT = 0; }
+    else { // travamento de míssil no jogador: acumula enquanto ele está num cone largo à frente (em qualquer manobra)
+      const t0 = s.target; _v1.subVectors(t0.pos, s.pos); const d0 = _v1.length(); s.fwd(_v2);
+      const cone = s.missiles > 0 && this.miss <= 0 && d0 > 200 && d0 < 1500 && _v1.dot(_v2) > d0 * 0.72;
+      s.locking = cone; s.lockNeed = s.lockNeed || (this.role === 'cacador' ? 1.5 : rand(1.7, 2.0));
+      s.lockT = cone ? (s.lockT || 0) + dt : Math.max(0, (s.lockT || 0) - dt);
+    }
     switch (this.state) {
       case 'patrol': {
         if (this.leader && this.leader.alive) {
@@ -4716,7 +4728,7 @@ class AI {
       case 'attack': {
         _v1.subVectors(t.pos, s.pos); const dist = _v1.length(), tt = dist / PT.laser.speed;
         s.aimPt.copy(t.pos).addScaledVector(_v3.subVectors(t.vel, s.vel), tt);
-        const j = dist * this.acc * 2; s.aimPt.x += Math.sin(G.time * 2.3 + this.seedA) * j; s.aimPt.y += Math.cos(G.time * 1.7 + this.seedA) * j; s.aimPt.z += Math.sin(G.time * 2.9 + this.seedA * 2) * j;
+        const j = dist * this.acc * 2 * (t.isPlayer ? AIM_VS_PLAYER[sysDanger()] : 1); s.aimPt.x += Math.sin(G.time * 2.3 + this.seedA) * j; s.aimPt.y += Math.cos(G.time * 1.7 + this.seedA) * j; s.aimPt.z += Math.sin(G.time * 2.9 + this.seedA * 2) * j;
         s.aimPoint = s.aimPt;
         _v2.subVectors(s.aimPt, s.pos).normalize(); const ang = this.steer(_v2);
         const r = this.role;
@@ -4724,11 +4736,8 @@ class AI {
         else if (r === 'cacador') { s.throttle = dist > 380 ? 1 : 0.65; c.boost = dist > 900 && s.energy > 40; }
         else s.throttle = 0.92;
         if (ang < 0.13 && dist < 1150) c.fire1 = true;
-        if (t.isPlayer) { // travamento: precisa manter o jogador no cone por ~1,5-2 s antes de soltar o míssil
-          const inCone = s.missiles > 0 && this.miss <= 0 && ang < 0.45 && dist > 260 && dist < 1400;
-          s.locking = inCone; s.lockNeed = s.lockNeed || (r === 'cacador' ? 1.5 : rand(1.7, 2.0));
-          s.lockT = inCone ? s.lockT + dt : Math.max(0, (s.lockT || 0) - dt * 2);
-          if (inCone && s.lockT >= s.lockNeed) { c.fire2 = true; s.lockT = 0; s.locking = false; this.miss = r === 'cacador' ? rand(5, 8) : rand(10, 18); }
+        if (t.isPlayer) { // só solta o míssil depois de ~1,5-2 s travando (s.lockT / s.locking, mostrados pelo Combate)
+          if (s.locking && s.lockT >= s.lockNeed && ang < 0.6) { c.fire2 = true; s.lockT = 0; s.locking = false; this.miss = r === 'cacador' ? rand(5, 8) : rand(10, 18); }
         } else if (s.missiles > 0 && this.miss <= 0 && ang < 0.4 && dist > 260 && dist < 1400) { c.fire2 = true; this.miss = r === 'cacador' ? rand(5, 8) : rand(10, 18); }
         const minD = (r === 'patrulha' ? 230 : 120) + s.radius * 2 + t.radius;
         if (dist < minD) {
@@ -4814,10 +4823,19 @@ class CapitalAI {
 // =====================================================================
 //  CANAIS DE MARCADORES / RADAR (compartilhados)
 // =====================================================================
+// prioridade dos rótulos (anti-colisão): alvo/missão/míssil > hostis/capitais > sinais > POIs e o resto
+const MK_PRIO = { tgt: 7, mis: 6, msl: 6, ship: 4, cap: 4, sos: 3, jam: 3, sub: 0 };
 const Markers = {
-  el: null, pool: [], used: 0,
+  el: null, pool: [], used: 0, excl: [], exT: 0, placed: [],
   begin() { this.used = 0; if (!this.el) this.el = document.getElementById('markers'); },
-  add(world, label, color = '#9fd8ff', always = true, cls = '') {
+  // áreas proibidas: radar e, no toque, o rodapé de botões (relidas a cada 0,5 s)
+  exclusions() {
+    const now = performance.now(); if (now - this.exT < 500) return this.excl; this.exT = now; const out = [];
+    const ids = Touch.enabled ? ['radar', 'tFire', 'tB2', 'tB3', 'tB4', 'tRoll', 'tThr', 'tAct', 'tTop', 'tFlare', 'tMini'] : ['radar'];
+    for (const id of ids) { const e = document.getElementById(id); if (!e || (id !== 'radar' && !e.offsetParent)) continue; const r = e.getBoundingClientRect(); if (r.width > 2 && r.height > 2) out.push([r.left - 6, r.top - 6, r.right + 6, r.bottom + 6]); }
+    return this.excl = out;
+  },
+  add(world, label, color = '#9fd8ff', always = true, cls = '', prio) {
     _v1.copy(world).project(camera);
     const behind = _v1.z > 1; let x = (_v1.x * 0.5 + 0.5) * innerWidth, y = (-_v1.y * 0.5 + 0.5) * innerHeight;
     const T = 105, Bm = 60, Lm = 40;
@@ -4825,8 +4843,7 @@ const Markers = {
     if (off && !always) return;
     let m = this.pool[this.used];
     if (!m) { m = document.createElement('div'); m.className = 'mk'; m.innerHTML = '<i></i><span></span>'; this.el.appendChild(m); m._i = m.firstChild; m._s = m.lastChild; m._t = ''; m._c = ''; this.pool.push(m); }
-    this.used++; m.style.display = '';
-    if (m._k !== cls) { if (m._k) m.classList.remove(m._k); if (cls) m.classList.add(cls); m._k = cls; }
+    this.used++;
     let rot = 45;
     if (off) {
       let dx = x - innerWidth / 2, dy = y - innerHeight / 2; if (behind) { dx = -dx; dy = -dy; }
@@ -4834,20 +4851,43 @@ const Markers = {
       const cy = (T + innerHeight - Bm) / 2, hy = (innerHeight - Bm - T) / 2;
       const s = Math.min((innerWidth / 2 - Lm) / Math.abs(dx || 1e-3), hy / Math.abs(dy || 1e-3));
       x = innerWidth / 2 + dx * s; y = cy + dy * s; rot = Math.atan2(dy, dx) * 180 / Math.PI - 45;
-      if (!m.classList.contains('arrow')) m.classList.add('arrow');
-    } else if (m.classList.contains('arrow')) m.classList.remove('arrow');
-    let showLbl = true;
+    }
+    let showLbl = !!label;
     if (Touch.enabled) { // no celular: rótulo curto e só perto da mira
       const parts = label.split(' · '); if (parts.length > 2) label = parts[0] + ' · ' + parts[parts.length - 1];
-      showLbl = !off && (cls === 'ship' || Math.hypot(x - innerWidth / 2, y - innerHeight / 2) < Math.min(innerWidth, innerHeight) * 0.3);
+      showLbl = showLbl && !off && (cls === 'ship' || cls === 'mis' || cls === 'tgt' || Math.hypot(x - innerWidth / 2, y - innerHeight / 2) < Math.min(innerWidth, innerHeight) * 0.3);
     }
-    if ((cls === 'ship' || cls === 'cap' || cls === 'sub') && off) showLbl = false;
-    if (m._sl !== showLbl) { m._sl = showLbl; m._s.style.display = showLbl ? '' : 'none'; }
-    m.style.transform = `translate(${x | 0}px,${y | 0}px)`; m._i.style.transform = `rotate(${rot | 0}deg)`;
-    if (m._t !== label) { m._s.textContent = label; m._t = label; }
-    if (m._c !== color) { m.style.setProperty('--c', color); m.style.color = color; m._c = color; }
+    if ((cls === 'ship' || cls === 'cap' || cls === 'sub' || cls === 'tgt') && off) showLbl = false;
+    m._x = x; m._y = y; m._rot = rot; m._off = off; m._lb = label; m._col = color; m._cls = cls; m._sl0 = showLbl;
+    m._pr = prio != null ? prio : MK_PRIO[cls] != null ? MK_PRIO[cls] : 2;
   },
-  end() { for (let i = this.used; i < this.pool.length; i++) if (this.pool[i].style.display !== 'none') this.pool[i].style.display = 'none'; },
+  end() {
+    const ex = this.exclusions(), n = this.used, ord = [], placed = this.placed; placed.length = 0;
+    for (let i = 0; i < n; i++) ord.push(i);
+    ord.sort((a, b) => this.pool[b]._pr - this.pool[a]._pr);
+    const hitR = (a, b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1], cw = Touch.enabled ? 6 : 6.8;
+    for (const i of ord) {
+      const m = this.pool[i], x = m._x, y = m._y;
+      let hide = false; for (const r of ex) if (x > r[0] && x < r[2] && y > r[1] && y < r[3]) { hide = true; break; }
+      if (hide) { if (m.style.display !== 'none') m.style.display = 'none'; continue; }
+      let showLbl = m._sl0;
+      if (showLbl) {
+        const w = m._lb.length * cw + 8, lr = m._cls === 'ship' || m._cls === 'tgt' ? [x - 14, y + 6, x - 14 + w, y + 20] : [x + 12, y - 8, x + 12 + w, y + 6];
+        for (const r of placed) if (hitR(lr, r)) { showLbl = false; break; }
+        if (showLbl) for (const r of ex) if (hitR(lr, r)) { showLbl = false; break; }
+        if (showLbl) placed.push(lr);
+      }
+      placed.push([x - 7, y - 7, x + 7, y + 7]);
+      if (m.style.display !== '') m.style.display = '';
+      const cls = m._cls; if (m._k !== cls) { if (m._k) m.classList.remove(m._k); if (cls) m.classList.add(cls); m._k = cls; }
+      if (m._off !== m._wasOff) { m.classList.toggle('arrow', m._off); m._wasOff = m._off; }
+      if (m._sl !== showLbl) { m._sl = showLbl; m._s.style.display = showLbl ? '' : 'none'; }
+      m.style.transform = `translate(${x | 0}px,${y | 0}px)`; m._i.style.transform = `rotate(${m._rot | 0}deg)`;
+      if (m._t !== m._lb) { m._s.textContent = m._lb; m._t = m._lb; }
+      if (m._c !== m._col) { m.style.setProperty('--c', m._col); m.style.color = m._col; m._c = m._col; }
+    }
+    for (let i = n; i < this.pool.length; i++) if (this.pool[i].style.display !== 'none') this.pool[i].style.display = 'none';
+  },
 };
 const Radar = {
   cv: null, g: null,
@@ -4898,9 +4938,33 @@ class SpaceMode {
   clear() {
     this.proj.clear();
     const sc = this.scene;
+    if (this.boarding && this.player && this.player.alive) G.msg('Abordagem cancelada: o salto cortou a acoplagem. A capital ficou para trás.', 'warn');
+    else if (this.reboot && this.player && this.player.alive) G.msg('Religamento cancelado: você deixou a nave abandonada para trás.', 'warn');
+    this.freeGPU();
     while (sc.children.length) { const o = sc.children[0]; sc.remove(o); }
     this.ships = []; this.pickups = []; this.planets = []; this.asteroids = []; this.astMeshes = []; this.wrecks = []; this.station = null; this.player = null;
     this.derelicts = []; this.boarding = null; this.reboot = null; this.leadPt = null;
+  }
+  // libera na GPU o que foi criado para o sistema que está sendo descarregado. Regra: só o que NÃO apareceu na carga
+  // anterior (o que se repete entre cargas é compartilhado/cacheado). Texturas de render target (caches do Visual) nunca.
+  // Geometria/textura comum liberada por engano é reenviada sozinha pelo three.js se voltar a ser usada.
+  freeGPU() {
+    const prevG = this._seenG || new WeakSet(), prevT = this._seenT || new WeakSet(), nowG = new WeakSet(), nowT = new WeakSet(), gs = [], ts = [], ims = [];
+    const env = this.scene.environment;
+    const tex = t => { if (t && t.isTexture && !t.isRenderTargetTexture && t !== env && !nowT.has(t)) { nowT.add(t); ts.push(t); } };
+    this.scene.traverse(o => {
+      if (o.isInstancedMesh) ims.push(o);
+      if (o.geometry && !nowG.has(o.geometry)) { nowG.add(o.geometry); gs.push(o.geometry); }
+      const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : null;
+      if (mats) for (const m of mats) {
+        tex(m.map); tex(m.emissiveMap); tex(m.normalMap); tex(m.alphaMap);
+        if (m.uniforms) for (const k in m.uniforms) { const v = m.uniforms[k] && m.uniforms[k].value; if (v && v.isTexture) tex(v); }
+      }
+    });
+    for (const im of ims) im.dispose();
+    for (const g of gs) if (!prevG.has(g)) g.dispose();
+    for (const t of ts) if (!prevT.has(t)) t.dispose();
+    this._seenG = nowG; this._seenT = nowT;
   }
   load(gi, si, arrival) {
     this.clear();
@@ -4918,9 +4982,13 @@ class SpaceMode {
     this.fill = new THREE.DirectionalLight(0x9aaad0, 1.2); sc.add(this.fill, this.fill.target);
     this.planets = D.planets.map(p => { const m = buildPlanet(p); sc.add(m); return Object.assign({}, p, { mesh: m }); });
     if (D.station) {
-      const st = buildStation(); st.g.position.copy(D.station.pos); st.g.lookAt(_v1.copy(D.station.pos).multiplyScalar(2)); sc.add(st.g);
+      // a baía (e a saída) aponta para longe da estrela e do planeta-hospedeiro, sem planeta no caminho
+      const sp = D.station.pos, host = this.planets[D.station.host], out = new V3().copy(sp).normalize();
+      if (host) out.add(_v2.subVectors(sp, host.pos).normalize()).normalize();
+      this.clearHeading(sp, out, 7000);
+      const st = buildStation(); st.g.position.copy(sp); st.g.lookAt(_v1.copy(sp).sub(out)); sc.add(st.g);
       st.g.updateMatrixWorld(true);
-      this.station = Object.assign({}, D.station, { mesh: st.g, ring: st.ring, beacons: st.beacons, bay: st.g.localToWorld(new V3(0, 0, -150)), out: new V3(0, 0, -1).applyQuaternion(st.g.quaternion) });
+      this.station = Object.assign({}, D.station, { mesh: st.g, ring: st.ring, beacons: st.beacons, bay: st.g.localToWorld(new V3(0, 0, -150)), out });
     }
     if (D.belt) this.buildBelt(D.belt);
     for (const w of D.wrecks) this.buildWreck(w);
@@ -4953,12 +5021,44 @@ class SpaceMode {
       p.pos.copy(this.station.bay); p.quat.setFromUnitVectors(_v2.set(0, 0, -1), this.station.out); p.vel.copy(this.station.out).multiplyScalar(40); p.throttle = 0.3;
       if (p.capital) { p.pos.addScaledVector(this.station.out, p.ext.z + 90); p.vel.multiplyScalar(0.5); }
     } else {
-      const anchor = this.station ? this.station.pos : this.planets[0].pos;
-      randDir(_v1); _v1.y *= 0.3; _v1.normalize();
-      p.pos.copy(anchor).addScaledVector(_v1, this.station ? 1500 : this.planets[0].radius * 3.2);
-      _v2.subVectors(anchor, p.pos).normalize(); p.quat.setFromUnitVectors(_v3.set(0, 0, -1), _v2); p.vel.copy(_v2).multiplyScalar(120); p.throttle = 0.6;
+      // chegada por salto/continuar: ponto livre (≥3R de todo planeta, ≥2,5× o raio da estrela), parado, olhando para algo seguro
+      p.pos.copy(this.safeArrival(p.radius));
+      const look = new V3();
+      if (this.station) look.subVectors(this.station.pos, p.pos).normalize(); else look.crossVectors(AX_Y, _v1.subVectors(this.planets[0].pos, p.pos)).normalize();
+      this.clearHeading(p.pos, look, 6000);
+      p.quat.setFromUnitVectors(_v3.set(0, 0, -1), look); p.vel.set(0, 0, 0); p.throttle = 0;
       if (arr.type === 'jump') { FX.ring(p.pos, 120, 0x9ad8ff, 1.2); FX.flash(p.pos, 30000, 0x9ad8ff); }
     }
+  }
+  arrivalOK(c, pad = 0) {
+    if (c.length() < this.sunR * 2.5 + pad) return false;
+    for (const q of this.planets) if (c.distanceTo(q.pos) < q.radius * 3 + pad) return false;
+    return true;
+  }
+  safeArrival(pad = 0) {
+    const anchor = this.station ? this.station.pos : this.planets.length ? this.planets[0].pos : _v4.set(0, 0, this.sunR * 4);
+    const base = this.station ? 1500 : (this.planets.length ? this.planets[0].radius * 3.4 : 2000), c = new V3();
+    for (let i = 0; i < 72; i++) {
+      randDir(_v1); _v1.y *= 0.3; _v1.normalize();
+      c.copy(anchor).addScaledVector(_v1, base * (1 + Math.floor(i / 12) * 0.4));
+      if (this.arrivalOK(c, pad)) return c;
+    }
+    let maxR = 0; for (const q of this.planets) maxR = Math.max(maxR, q.radius);
+    c.copy(anchor); c.y += maxR * 3.5 + 1500 + pad;
+    for (let i = 0; i < 20 && !this.arrivalOK(c, pad); i++) c.y += 1500;
+    return c;
+  }
+  // gira a direção até não apontar para um planeta (nem para a estrela) dentro de "range"
+  clearHeading(from, dir, range) {
+    const blocked = d => {
+      for (const q of this.planets) { _v5.subVectors(q.pos, from); const t = _v5.dot(d); if (t > 0 && t < range + q.radius && _v5.lengthSq() - t * t < (q.radius * 1.6) * (q.radius * 1.6)) return true; }
+      _v5.copy(from).negate(); const t = _v5.dot(d); if (t > 0 && _v5.lengthSq() - t * t < (this.sunR * 2.5) * (this.sunR * 2.5)) return true;
+      return false;
+    };
+    if (!blocked(dir)) return dir;
+    const base = dir.clone();
+    for (const a of [0.7, -0.7, 1.4, -1.4, 2.1, -2.1, Math.PI]) { dir.copy(base).applyAxisAngle(AX_Y, a); if (!blocked(dir)) return dir; }
+    dir.copy(base); dir.y += 1.2; dir.normalize(); return dir;
   }
   buildBelt(b) {
     const n = 270, per = Math.ceil(n / 3), r = new RNG(hash(Universe.seed, 'belt', this.gi, this.si));
@@ -5045,8 +5145,8 @@ class SpaceMode {
     if (D.station) for (let i = 0, n = 1 + Math.floor(rand(0, 2.5)); i < n; i++) { const r = Math.random(), s = this.makeNPC(r < 0.62 ? 'mula' : r < 0.82 ? 'andarilha' : 'corsario', 'mercante', far(900)); s.ai.wp.copy(this.lanePoint()); }
     if (sys.faction === 'patrulha' || (D.station && Math.random() < 0.4)) this.spawnGroup('patrulha', 2 + (Math.random() < 0.5 ? 1 : 0), (this.station ? this.station.pos : far(1500)).clone().add(randDir(_v2).multiplyScalar(900)));
     if (sys.faction === 'pirata') { this.spawnGroup('pirata', 1 + Math.floor(rand(0, 2.5)), far(2200)); if (sys.danger >= 3) this.spawnGroup('pirata', 2, far(2500)); }
-    else if (Math.random() < 0.45) this.spawnGroup('pirata', 1 + Math.floor(rand(0, 2)), far(2600));
-    if (this.belt && Math.random() < 0.5) { const a = rand(0, TAU); this.spawnGroup('pirata', 2, new V3(Math.cos(a) * this.belt.r, 0, Math.sin(a) * this.belt.r)); }
+    else if (!this.homeSys() && Math.random() < 0.45) this.spawnGroup('pirata', 1 + Math.floor(rand(0, 2)), far(2600));
+    if (this.belt && !this.homeSys() && Math.random() < 0.5) { const a = rand(0, TAU); this.spawnGroup('pirata', 2, new V3(Math.cos(a) * this.belt.r, 0, Math.sin(a) * this.belt.r)); }
     this.spawnCapitals(far);
   }
   // naves capitais do sistema: cruzadores coloniais, naves-mãe piratas, colossos mineradores
@@ -5100,9 +5200,11 @@ class SpaceMode {
     if (_v1.distanceToSquared(camera.position) < 3000 * 3000) { FX.flash(_v1, 6000, cap.faction === 'pirata' ? 0x9dff6a : 0x6fd0ff); FX.sparks(_v1, COL.spark, 8, 30, 1.2); }
     return f;
   }
+  homeSys() { return this.gi === 0 && this.si === 0; }
+  calmStart() { return this.homeSys() && G.d.playTime < 300; } // primeiros minutos no sistema inicial: sem caçadores nem saltos piratas
   events(dt) {
     const npcs = this.ships.length - 1, nt = G.d.notoriety;
-    this.hunterT -= dt * (nt > 0 ? 1 : 0);
+    this.hunterT -= dt * (nt > 0 && !this.calmStart() ? 1 : 0);
     if (this.hunterT <= 0) {
       this.hunterT = rand(80, 130) / (0.6 + nt * 0.35);
       if (npcs < 12 && !this.station_safe()) {
@@ -5118,6 +5220,7 @@ class SpaceMode {
       if (npcs >= 11) return;
       const roll = Math.random();
       if (roll < 0.45) { const s = this.makeNPC(Math.random() < 0.8 ? 'mula' : 'corsario', 'mercante', this.lanePoint().clone()); s.ai.wp.copy(this.lanePoint()); FX.ring(s.pos, 80, 0x9ad8ff, 1); G.msg(`Sinal de transponder: ${s.name} chegou ao sistema. Carga a bordo.`, 'info'); }
+      else if (roll < 0.75 && this.calmStart()) { /* começo tranquilo */ }
       else if (roll < 0.75) { this.player.fwd(_v1); const c = _v2.copy(this.player.pos).addScaledVector(_v1, 1600).add(randDir(_v3).multiplyScalar(500)).clone(); this.spawnGroup('pirata', 1 + Math.floor(rand(0, 2.2)), c, true); G.msg('Piratas rivais saltaram por perto. A concorrência é desleal.', 'warn'); }
       else if (this.station && nt >= 4 && Math.random() < 0.35 && !this.ships.some(o => o.capital && o.faction === 'patrulha')) {
         this.player.fwd(_v1); const c = _v2.copy(this.player.pos).addScaledVector(_v1, 2600).add(randDir(_v3).multiplyScalar(600)).clone();
@@ -5281,7 +5384,7 @@ class SpaceMode {
     c.fire1 = Input.l; c.fire2 = Input.rPressed;
     s.fwd(_v1); s.aimPoint = null;
     const t = s.target, ts = s.targetSub && s.targetSub.alive && s.targetSub.ship === t ? s.targetSub : null, tp = ts ? ts.pos : t && t.pos;
-    if (t && t.alive) {
+    if (t && t.alive && (hostile(t.faction, 'jogador') || t.crimeDone || t.aggressor === s || t.disabled)) { // mira assistida não trava em neutros
       const dist = tp.distanceTo(s.pos), tt = dist / PT.laser.speed;
       this.leadPt = (this.leadPt || new V3()).copy(tp).addScaledVector(_v2.subVectors(t.vel, s.vel), tt);
       _v3.subVectors(this.leadPt, s.pos).normalize();
@@ -5289,31 +5392,37 @@ class SpaceMode {
     }
     if (!s.aimPoint) { s.aimPt.copy(s.pos).addScaledVector(_v1, 700); s.aimPoint = s.aimPt; }
   }
+  // subsistemas que importam para o roubo: geradores → motores → torretas (as torretas contam como um item: a viva mais próxima)
+  stealSubs(t) {
+    const alive = t.subs.filter(x => x.alive), out = alive.filter(x => x.kind === 'escudo').concat(alive.filter(x => x.kind === 'motor'));
+    let tb = null, bd = 1e9; for (const x of alive) if (x.kind === 'torreta') { const d = x.pos.distanceToSquared(this.player.pos); if (d < bd) { bd = d; tb = x; } }
+    if (tb) out.push(tb); return out;
+  }
   selectTarget() {
-    const s = this.player;
-    // alvo é uma capital: T alterna entre os subsistemas vivos (e depois volta para a nave inteira)
-    if (s.target && s.target.alive && s.target.subs && !s.target.disabled && s.target.pos.distanceTo(s.pos) < 6000 && !this.subCycleDone) {
-      const subs = s.target.subs.filter(x => x.alive), cur = s.targetSub && s.targetSub.alive ? subs.indexOf(s.targetSub) : -1;
-      if (subs.length && cur < subs.length - 1) { s.targetSub = subs[cur + 1]; Sfx.ui(); return; }
-      if (subs.length) { s.targetSub = null; Sfx.ui(); this.subCycleDone = true; G.msg('Mirando o casco inteiro. T de novo troca de alvo.', 'info'); return; }
+    const s = this.player, t = s.target;
+    if (t !== this._cycT) { this.subCycleDone = false; this._cycT = t; }
+    if (t && t.alive && t.subs && !t.disabled && !t.boardable && t.pos.distanceTo(s.pos) < 6000 && !this.subCycleDone) {
+      const list = this.stealSubs(t), ts = s.targetSub && s.targetSub.alive && s.targetSub.ship === t ? s.targetSub : null;
+      const cur = !ts ? -1 : ts.kind === 'torreta' ? list.findIndex(x => x.kind === 'torreta') : list.indexOf(ts);
+      if (list.length && cur < list.length - 1) { s.targetSub = list[cur + 1]; Sfx.ui(); return; }
+      if (list.length) { s.targetSub = null; this.subCycleDone = true; Sfx.ui(); G.msg(`Mirando o casco inteiro. ${Touch.enabled ? 'ALVO' : 'T'} de novo troca de nave.`, 'info'); return; }
     }
-    this.subCycleDone = false; s.targetSub = null;
-    s.fwd(_v1); const cand = [];
+    s.targetSub = null;
+    // hostis primeiro (do mais próximo ao mais distante); neutros só quando não há hostis
+    const hos = [], neu = [];
     for (const o of this.ships) {
-      if (o === s || !o.alive) continue; _v2.subVectors(o.pos, s.pos); const d = _v2.length(); if (d > 5000) continue;
-      const dot = _v2.normalize().dot(_v1); if (dot < 0.2) continue;
-      cand.push({ o, sc: dot * 2 - d / 4000 + (hostile(o.faction, 'jogador') ? 0.5 : 0) + (o.disabled ? 0.3 : 0) });
+      if (o === s || !o.alive) continue; const d = o.pos.distanceTo(s.pos); if (d > 6000) continue;
+      ((!o.disabled && !o.boardable && (hostile(o.faction, 'jogador') || o.aggressor === s)) ? hos : neu).push({ o, d });
     }
-    cand.sort((a, b) => b.sc - a.sc);
-    if (!cand.length) {
-      let best = null, bd = 6000; for (const o of this.ships) { if (o === s || !o.alive || o.disabled || !hostile(o.faction, 'jogador')) continue; const d = o.pos.distanceTo(s.pos); if (d < bd) { bd = d; best = o; } }
-      s.target = best; if (best) { Sfx.ui(); G.msg(`Alvo mais próximo: ${best.name} (${fmtDist(bd)}).`, 'info'); } else G.msg('Nenhum alvo por perto.', 'info'); return;
-    }
-    let i = 0; const j = cand.findIndex(c => c.o === s.target); if (j >= 0 && cand.length > 1) i = (j + 1) % cand.length;
-    s.target = cand[i].o; Sfx.ui();
-    if (s.target.grande && s.target.subs && Sfx.gate('grandeHint', 30000)) G.msg(`${s.target.def.nome}: nave grande. Aperte ${Touch.enabled ? 'ALVO' : 'T'} de novo para mirar o BLOCO DE MOTORES: destruí-lo desativa a nave e você pode roubá-la.`, 'info');
-    else if (!s.target.capital && !s.target.grande && Sfx.gate('stealHint', 60000)) G.msg('Dica: abaixo de 15% de casco a nave fica DESATIVADA. Pare de atirar, encoste e aborde para roubá-la.', 'info');
-    if (s.target.capital && Sfx.gate('capHint', 20000)) G.msg(s.target.shield > 0 ? `Capital na mira: ${s.target.name}. Aperte T para mirar os SUBSISTEMAS. Comece pelos geradores de escudo.` : `Capital na mira: ${s.target.name}. T alterna entre os subsistemas.`, 'info');
+    const list = (hos.length ? hos : neu).sort((a, b) => a.d - b.d);
+    if (!list.length) { s.target = null; G.msg('Nenhuma nave por perto.', 'info'); return; }
+    const k = list.findIndex(c => c.o === t), nt = list[(k + 1) % list.length].o;
+    s.target = nt; this._cycT = nt; this.subCycleDone = false; Sfx.ui();
+    const key = Touch.enabled ? 'ALVO' : 'T';
+    if (!hos.length && !nt.disabled && !hostile(nt.faction, 'jogador')) { if (Sfx.gate('neutralHint', 30000)) G.msg(`${nt.name} é neutra: atacá-la é crime (★). A mira assistida não trava em neutros.`, 'warn'); }
+    else if (nt.grande && nt.subs && Sfx.gate('grandeHint', 30000)) G.msg(`${nt.def.nome}: nave grande. Aperte ${key} de novo para mirar o BLOCO DE MOTORES: destruí-lo desativa a nave e você pode roubá-la.`, 'info');
+    else if (!nt.capital && !nt.grande && Sfx.gate('stealHint', 60000)) G.msg('Dica: abaixo de 25% de casco a nave fica DESATIVADA. Pare de atirar, encoste e aborde para roubá-la.', 'info');
+    if (nt.capital && Sfx.gate('capHint', 20000)) G.msg(nt.shield > 0 ? `Capital na mira: ${nt.name}. Aperte ${key} para mirar os SUBSISTEMAS: geradores, depois motores e torretas.` : `Capital na mira: ${nt.name}. ${key} alterna entre os subsistemas.`, 'info');
   }
   cruiseBlock() {
     const s = this.player;
@@ -5335,7 +5444,7 @@ class SpaceMode {
       if (this.cruise && (G.time - s.lastHit < 0.5 || this.cruiseBlock() || s.throttle <= 0)) { this.cruise = false; G.msg('Cruzeiro interrompido.', 'warn'); s.vel.multiplyScalar(0.35); }
       if (hit('KeyJ')) {
         if (this.jump) { this.jump = null; G.msg('Salto cancelado.', 'info'); }
-        else { const err = G.canJump(this); if (err) { G.msg(err, 'warn'); Sfx.deny(); } else { const tt = G.d.route.g !== G.d.g ? 4 : 2.6; this.jump = { t: tt, total: tt }; Sfx.jumpCharge(tt); this.cruise = false; } }
+        else { const err = G.canJump(this); if (err) { G.msg(err, 'warn'); Sfx.deny(); } else { const tt = G.d.route.g !== G.d.g ? 4 : 2.6; this.jump = { t: tt, total: tt }; Sfx.jumpCharge(tt); this.cruise = false; if (this.boarding || this.reboot) G.msg(`Saltar agora cancela ${this.boarding ? 'a abordagem' : 'o religamento'}! J de novo aborta o salto.`, 'warn'); } }
       }
       if (hit('KeyF')) this.interact();
       if (hit('KeyL')) {
@@ -5466,9 +5575,10 @@ class SpaceMode {
     const ts = s.targetSub;
     if (t && t.alive) {
       const d = t.pos.distanceTo(s.pos), hos = hostile(t.faction, 'jogador') || (t.capital && t.aggressor === s);
-      const crit = !t.capital && !t.disabled && t.canDisable && t.hull < t.maxHull * 0.4;
-      const st = t.capital && t.boardable ? ' · NEUTRALIZADA' : t.disabled ? ' · DESATIVADA · ABORDE!' : crit ? ' · CASCO CRÍTICO' : hos ? ' · HOSTIL' : ' · neutro';
-      if (crit && !t._critMsg && d < 2500) { t._critMsg = true; G.msg(`Casco crítico na ${t.name}: desative sem destruir para roubar. ${t.grande && t.subs && t.subs[0].alive ? 'Mire o bloco de motores (' + (Touch.enabled ? 'ALVO' : 'T') + ').' : 'Mais um ou dois tiros leves e pare.'}`, 'warn'); }
+      const crit = !t.capital && !t.disabled && t.canDisable && t.hull < t.maxHull * 0.35;
+      const st = t.capital && t.boardable ? ' · NEUTRALIZADA' : t.disabled ? ' · DESATIVADA · ABORDE!' : crit ? ' · CASCO CRÍTICO — PARE DE ATIRAR' : hos ? ' · HOSTIL' : ' · neutro';
+      if (crit && !t._critMsg && d < 2500) { t._critMsg = true; t._critWarn = G.time + 2.5; G.msg(`Casco crítico na ${t.name}: abaixo de 25% ela fica desativada e dá para roubar. ${t.grande && t.subs && t.subs[0].alive ? 'Ou mire o bloco de motores (' + (Touch.enabled ? 'ALVO' : 'T') + ').' : 'Um tiro leve e pare.'}`, 'warn'); }
+      if (crit && t._critWarn > G.time) G.warn('CASCO CRÍTICO — PARE DE ATIRAR');
       H.target(ts ? `${t.def.nome} ▸ ${ts.nome}` : t.name, (FACTIONS[t.faction] ? FACTIONS[t.faction].nome : t.faction) + st, t.maxShield > 0 ? t.shield / t.maxShield : 0, Math.max(0, t.hull) / t.maxHull, fmtDist(ts ? ts.pos.distanceTo(s.pos) : d));
       const col = t.disabled || t.boardable ? '#8dff7a' : hos ? '#ff4d3a' : '#e8e0d0';
       if (ts) H.tbox(ts.pos, ts.r * 1.3, '#ffb454'); else H.tbox(t.pos, t.capital ? t.ext.z * 0.75 : t.radius, col);
@@ -5483,12 +5593,12 @@ class SpaceMode {
     let threats = 0;
     for (const o of this.ships) {
       if (o === s || !o.alive) continue; const d = o.pos.distanceTo(s.pos);
-      if (o.disabled) { Markers.add(o.pos, `ABORDAR · ${o.def.nome} · ${fmtDist(d)}`, '#8dff7a', d < 4000); continue; }
+      if (o.disabled) { Markers.add(o.pos, `ABORDAR · ${o.def.nome} · ${fmtDist(d)}`, '#8dff7a', d < 4000, '', 5); continue; }
       if (o === t && o.grande && o.subs && o.subs[0].alive && o.subs[0] !== ts && d < 2000) Markers.add(o.subs[0].pos, '', '#ffb454', false, 'sub');
       if (o.capital) {
-        if (o.boardable) { if (!this.boarding) Markers.add(o.airlockPos, `ECLUSA · ${o.def.nome} · ${fmtDist(o.airlockPos.distanceTo(s.pos))}`, '#8dff7a', true); continue; }
+        if (o.boardable) { if (!this.boarding) Markers.add(o.airlockPos, `ECLUSA · ${o.def.nome} · ${fmtDist(o.airlockPos.distanceTo(s.pos))}`, '#8dff7a', true, '', 5); continue; }
         const hos = hostile(o.faction, 'jogador') || o.aggressor === s;
-        if (d < 9000) Markers.add(o.pos, `${o.def.nome.toUpperCase()} · ${fmtDist(d)}`, o === t ? '#ffffff' : hos ? '#ff7a5a' : '#e8e0d0', d < 6000, 'cap');
+        if (d < 9000) Markers.add(o.pos, `${o.def.nome.toUpperCase()} · ${fmtDist(d)}`, o === t ? '#ffffff' : hos ? '#ff7a5a' : '#e8e0d0', d < 6000, 'cap', o === t ? 7 : hos ? 4 : 2);
         if (hos && d < 2500) threats += 2;
         if (o === t && d < 3000) for (const sb of o.subs) if (sb.alive && sb !== ts) Markers.add(sb.pos, '', sb.kind === 'escudo' ? '#6fe3ff' : '#ffb454', false, 'sub');
         continue;
@@ -5496,9 +5606,9 @@ class SpaceMode {
       const hos = hostile(o.faction, 'jogador');
       if (hos && d < 3500) {
         if (d < 2500) threats++;
-        Markers.add(o.pos, fmtDist(d), o === s.target ? '#ffffff' : '#ff4d3a', true, 'ship');
+        Markers.add(o.pos, fmtDist(d), o === s.target ? '#ffffff' : '#ff4d3a', true, 'ship', o === s.target ? 7 : 4);
         if (!o._seen && d < 2200) { o._seen = true; Sfx.contact(); if (Sfx.gate('contactMsg', 5000)) G.msg(`Contato hostil: ${o.name} a ${fmtDist(d)}.`, 'warn'); }
-      } else if (!hos && d < 1600 && (o.faction === 'mercante' || o.faction === 'jogador')) Markers.add(o.pos, fmtDist(d), o.faction === 'jogador' ? '#ffb454' : '#e8e0d0', false, 'ship');
+      } else if (!hos && d < 1600 && (o.faction === 'mercante' || o.faction === 'jogador')) Markers.add(o.pos, fmtDist(d), o.faction === 'jogador' ? '#ffb454' : '#e8e0d0', false, 'ship', 2);
     }
     HUD.txt('threat', threats ? `⚠ ${threats} HOSTI${threats > 1 ? 'S' : 'L'} POR PERTO` : '');
     if (this.fleetMarkers) this.fleetMarkers(s);
@@ -8695,8 +8805,8 @@ const CORPO = (() => {
     r.add(B.chest, rbox(0.05, 0.012, 0.01, 0.004), 'glow', -0.07, 0.205, -0.144, 0, 0, 0);
     coatBand(r, B.chest, 0.208, 0.19, 0.34, 0.11);
     r.add(B.chest, sph(0.208, 20, 6, 0, TAU, 0, 0.44 * Math.PI), 'coat', 0, 0.272, 0, 0, 0, 0, 1, 0.42, 0.8, { uv: 0.6 });
-    r.add(B.chest, cyl(0.118, 0.09, 0.14, 16, true, Math.PI + 0.55, TAU - 1.1), 'coat', 0, 0.355, 0.012, -0.14, 0, 0, 1, 1, 0.92);
-    r.add(B.chest, cyl(0.112, 0.084, 0.14, 16, true, Math.PI + 0.55, TAU - 1.1), 'cloth', 0, 0.355, 0.012, -0.14, 0, 0, 1, 1, 0.92, { flip: true });
+    r.add(B.neck, cyl(0.118, 0.09, 0.14, 16, true, Math.PI + 0.55, TAU - 1.1), 'coat', 0, 0.085, 0.012, -0.14, 0, 0, 1, 1, 0.92);
+    r.add(B.neck, cyl(0.112, 0.084, 0.14, 16, true, Math.PI + 0.55, TAU - 1.1), 'cloth', 0, 0.085, 0.012, -0.14, 0, 0, 1, 1, 0.92, { flip: true });
     for (const s of [-1, 1]) {
       r.add(B.chest, rbox(0.055, 0.26, 0.014, 0.006), 'coat', s * 0.083, 0.16, -0.157, 0, -s * 0.38, s * 0.17);
       r.add(B.chest, rbox(0.006, 0.25, 0.016, 0.002), 'gold', s * 0.106, 0.16, -0.15, 0, -s * 0.38, s * 0.17);
@@ -9081,7 +9191,7 @@ const CORPO = (() => {
     const hk = S.hitT / 0.3, sumYaw = S.hipYaw + twist;
     B.hips.position.set(0, hipsY, 0);
     B.hips.rotation.set(-0.06 * run * S.gaitW, sumYaw, 0.035 * Math.sin(TAU * S.phase) * S.gaitW, 'YXZ');
-    const pA = 0.1 + 0.12 * aw, pB = 0.22 + 0.3 * aw, pC = 0.2;
+    const fpk = smooth(0.5, 0.7, S.vk), pA = (0.1 + 0.12 * aw) * (1 - 0.8 * fpk), pB = (0.22 + 0.3 * aw) * (1 - 0.8 * fpk), pC = 0.2;
     B.spine.rotation.set(lookP * pA - 0.05 * rw + 0.012 * breath - S.landY * 0.6 - S.hitZ * 0.15 * hk, -sumYaw * 0.5 + lookYaw * 0.22, S.hitX * 0.1 * hk, 'YXZ');
     B.chest.rotation.set(lookP * pB - 0.06 * rw + 0.02 * breath - S.landY * 0.4 - S.hitZ * 0.3 * hk, -sumYaw * 0.5 + lookYaw * 0.3, S.hitX * 0.22 * hk, 'YXZ');
     const rest = 1 - pA - pB - pC, lc = -S.leanX - B.hips.rotation.x;
@@ -9164,7 +9274,14 @@ const CORPO = (() => {
     T.vx += ((tgx - T.x) * 90 - T.vx * 8) * dt; T.x += T.vx * dt; T.vz += ((tgz - T.z) * 90 - T.vz * 8) * dt; T.z += T.vz * dt;
     T.vx2 += ((T.vx * 0.06 + 0.1 + Math.sin(G.time * 13) * 0.08 * run - T.x2) * 120 - T.vx2 * 9) * dt; T.x2 += T.vx2 * dt;
     B.tail1.rotation.set(T.x, 0, T.z); B.tail2.rotation.set(clamp(T.x2, -0.5, 1), 0, T.z * 0.3);
+    // 1ª pessoa "de verdade": quadril, abdômen, cinto, abas laterais/traseiras do casaco e pernas continuam lá
+    // (olhando para baixo você vê a passada); o peito (com cabeça, braços e jetpack) e as abas da frente
+    // colapsam porque tapariam a visão; os braços da 1ª pessoa são o viewmodel preso à câmera
+    const hide = S.vk > 0.6 ? 1e-3 : 1;
+    if (B.chest.scale.x !== hide) { B.chest.scale.setScalar(hide); P.flaps[0].scale.setScalar(hide); P.flaps[1].scale.setScalar(hide); }
     P.root.updateMatrixWorld(true);
+    TV.a.set(0, 0.27, 0).applyQuaternion(TQ.chest); TV.b.setFromMatrixPosition(B.chest.matrixWorld); TV.a.add(TV.b).sub(P.root.position);
+    S.eyeX = TV.a.x * cy - TV.a.z * sy; S.eyeY = TV.a.y; S.eyeZ = TV.a.x * sy + TV.a.z * cy; S.eyeOk = true;
   }
 
   // a nave pousada é sólida: empurra o capitão para fora do casco (elipsoide no espaço da nave)
@@ -9177,9 +9294,22 @@ const CORPO = (() => {
     if (d >= 1 || d < 1e-4) return;
     TV.oc.x /= d; TV.oc.z /= d; TV.oc.applyQuaternion(TQ.c.invert()).add(s.pos); p.x = TV.oc.x; p.z = TV.oc.z;
   }
+  // criaturas são sólidas: empurra o capitão para fora da esfera (no plano), se houver sobreposição na altura
+  function creaturePush(m, f) {
+    for (const c of m.creatures) {
+      if (!c.alive || c.members) continue;
+      const R = c.radius + 0.45, dy = f.pos.y + 0.9 - c.c.y; if (Math.abs(dy) > R + 0.9) continue;
+      const dx = f.pos.x - c.c.x, dz = f.pos.z - c.c.z, d = Math.hypot(dx, dz), need = Math.sqrt(Math.max(0, R * R - Math.max(0, Math.abs(dy) - 0.9) ** 2));
+      if (d >= need) continue;
+      if (d < 1e-3) { f.pos.x += need; continue; }
+      const k = need / d; f.pos.x = c.c.x + dx * k; f.pos.z = c.c.z + dz * k;
+      const vn = (f.vel.x * dx + f.vel.z * dz) / d; if (vn < 0) { f.vel.x -= vn * dx / d; f.vel.z -= vn * dz / d; }
+    }
+  }
   // ---------- pose de morte (cinemática direta) ----------
   function animateDeath(m, dt) {
     const S = m.body, P = m.pirate, B = P.B, f = m.foot;
+    if (B.chest.scale.x !== 1) { B.chest.scale.setScalar(1); P.flaps[0].scale.setScalar(1); P.flaps[1].scale.setScalar(1); }
     S.deathT += dt; const t = S.deathT;
     const k = smooth(0.08, 0.85, t), th = (Math.PI / 2 - 0.06) * Math.pow(clamp((t - 0.12) / 0.72, 0, 1), 2);
     const bounce = t > 0.84 ? Math.sin(Math.min(1, (t - 0.84) / 0.25) * Math.PI) * 0.06 : 0;
@@ -9203,6 +9333,10 @@ const CORPO = (() => {
   // ---------- câmera ----------
   function camBlocked(m, x, y, z) {
     if (y < m.groundAt(x, z) + 0.3) return true;
+    for (const c of m.creatures) {
+      if (!c.alive || c.members) continue; const r = c.radius + 0.35, dx = x - c.c.x, dy = y - c.c.y, dz = z - c.c.z;
+      if (dx * dx + dy * dy + dz * dz < r * r) return true;
+    }
     for (const b of m.boxes) if (Math.abs(x - b.x) < b.hw + 0.28 && Math.abs(z - b.z) < b.hd + 0.28 && y < b.top + 0.28) return true;
     const s = m.ship;
     if (s && s.radius) {
@@ -9234,7 +9368,10 @@ const CORPO = (() => {
     TV.ct.lerpVectors(TV.piv, TV.cd, S.camK);
     // primeira pessoa
     const mvK = f.onGround ? smooth(1, 6, Math.hypot(f.vel.x, f.vel.z)) : 0;
-    TV.fp.set(f.pos.x, f.pos.y + 1.64 + Math.sin(S.fpBob * 2) * 0.04 * mvK + S.landY * 0.6, f.pos.z);
+    if (S.eyeOk && !deadMode) {
+      const c = Math.cos(S.yaw), sn = Math.sin(S.yaw), dn = Math.max(0, -sp), fw = 0.1 + 0.1 * dn;
+      TV.fp.set(f.pos.x + S.eyeX * c + S.eyeZ * sn - syw * fw, f.pos.y + S.eyeY + 0.17 - 0.05 * dn, f.pos.z - S.eyeX * sn + S.eyeZ * c - cyw * fw);
+    } else TV.fp.set(f.pos.x, f.pos.y + 1.64 + Math.sin(S.fpBob * 2) * 0.04 * mvK + S.landY * 0.6, f.pos.z);
     // espaço apertado atrás (parede, rocha): vira 1ª pessoa sozinho em vez de atravessar o corpo
     const vk = S.vk = deadMode ? 0 : Math.max(smooth(0, 1, S.viewK), smooth(1.15, 0.75, S.camK * dist));
     camera.position.lerpVectors(TV.ct, TV.fp, vk);
@@ -9243,7 +9380,7 @@ const CORPO = (() => {
     const base = innerHeight > innerWidth ? 86 : 70;
     const fov = base + 10 * S.runW * (1 - S.aimW) + 4 * S.jetW - 4 * S.aimW * (1 - vk);
     if (Math.abs(camera.fov - fov) > 0.01) { camera.fov = damp(camera.fov, fov, 5, dt); camera.updateProjectionMatrix(); }
-    P.root.visible = vk < 0.6 || deadMode;
+    P.root.visible = true;
     m.viewmodel.visible = !deadMode && vk >= 0.6 && !S.exit && !S.board;
   }
   // ---------- raio de mira: terreno (marcha + bisseção), prédios e alvos ----------
@@ -9309,8 +9446,10 @@ const CORPO = (() => {
     S.swayX = damp(S.swayX, clamp(-Input.dx * 0.0007, -0.04, 0.04), 9, dt); S.swayY = damp(S.swayY, clamp(Input.dy * 0.0007, -0.04, 0.04), 9, dt);
     const bx = Math.cos(S.fpBob) * 0.014 * mv, by = -Math.abs(Math.sin(S.fpBob)) * 0.016 * mv;
     TV.a.set(0.215 + bx + S.swayX - 0.03 * runK, -0.225 + by + S.swayY - 0.05 * runK + S.landY * 0.25 - 0.015 * S.jetW, -0.56 + 0.06 * S.recoil + 0.03 * runK);
+    // olhando para baixo, a arma desce e abre espaço para ver o próprio corpo e a passada
+    const dn = smooth(-0.3, -1.1, f.pitch); TV.a.y -= 0.12 * dn; TV.a.x += 0.05 * dn; TV.a.z += 0.04 * dn;
     vm.position.copy(TV.a).multiplyScalar(0.5); vm.scale.setScalar(0.5);
-    vm.rotation.set(0.03 + 0.14 * S.recoil - 0.5 * runK + S.swayY * 1.5, 0.08 + 0.55 * runK + S.swayX * 2, -0.05 + 0.3 * runK - S.swayX, 'YXZ');
+    vm.rotation.set(0.03 + 0.15 * dn + 0.14 * S.recoil - 0.5 * runK + S.swayY * 1.5, 0.08 + 0.55 * runK + S.swayX * 2, -0.05 + 0.3 * runK - S.swayX, 'YXZ');
   }
 
   // ---------- jetpack: chamas, fumaça e poeira ----------
@@ -9322,8 +9461,9 @@ const CORPO = (() => {
     }
     if (!S.jetOn) return;
     for (let i = 0; i < 2; i++) {
-      TV.a.copy(NOZ[i]).applyMatrix4(P.B.chest.matrixWorld);
-      TV.b.set(0, -1, 0).transformDirection(P.B.chest.matrixWorld);
+      const cb = P.B.chest.scale.x < 0.5 ? P.B.spine : P.B.chest; // peito colapsado na 1ª pessoa: usa o abdômen
+      TV.a.copy(NOZ[i]); if (cb !== P.B.chest) TV.a.y += 0.2; TV.a.applyMatrix4(cb.matrixWorld);
+      TV.b.set(0, -1, 0).transformDirection(cb.matrixWorld);
       FX.add.emit(TV.a.x, TV.a.y, TV.a.z, TV.b.x * 9 + f.vel.x * 0.5 + rand(-0.6, 0.6), TV.b.y * 9 + f.vel.y * 0.5, TV.b.z * 9 + f.vel.z * 0.5 + rand(-0.6, 0.6), COL.fire[1 + (Math.random() * 2 | 0)], rand(0.18, 0.32), rand(0.12, 0.22), 0.8, 1);
       if (Math.random() < 0.5) FX.smoke.emit(TV.a.x, TV.a.y - 0.2, TV.a.z, TV.b.x * 3 + rand(-0.5, 0.5), TV.b.y * 3, TV.b.z * 3 + rand(-0.5, 0.5), _c1.setRGB(0.42, 0.4, 0.38), rand(0.3, 0.5), rand(0.7, 1.2), 3, 1.5, -0.6, 0.45);
     }
@@ -9495,7 +9635,7 @@ const CORPO = (() => {
       if (wet) { f.vel.y += (g * 1.08 + (this.sea - 0.9 - f.pos.y) * 5) * dt; f.vel.y *= 1 - 2 * dt; if (key('Space')) f.vel.y = 3; }
       const vy0 = f.vel.y;
       f.pos.addScaledVector(f.vel, dt);
-      const roof = this.pushOut(f.pos, 0.55); shipPush(this, f.pos);
+      const roof = this.pushOut(f.pos, 0.55); shipPush(this, f.pos); creaturePush(this, f);
       let gh = this.groundAt(f.pos.x, f.pos.z); if (roof !== null) gh = Math.max(gh, roof);
       const was = f.onGround;
       if (f.pos.y <= gh) {
@@ -9564,6 +9704,7 @@ body:not(.touch) #tinfo{top:230px}
 #tiSubs em.ok{color:#8dff7a;font-weight:bold}
 #tiSubs em.sel{color:#ffb454}
 #fleetBar{position:absolute;left:50%;top:21%;transform:translateX(-50%);width:380px;display:none;text-align:center}
+#fleetBar.stacked{position:static;transform:none;left:auto;top:auto}
 #fleetBar .fbT{color:var(--amber);letter-spacing:3px;font-size:13px;font-weight:bold}
 #fleetBar .track{height:10px;margin:6px 0 4px}
 #fleetBar .fill{background:linear-gradient(90deg,#8dff7a,#e0ffb0);transition:width .2s linear}
@@ -9576,6 +9717,7 @@ body:not(.touch) #tinfo{top:230px}
 .mk.sos i{border-radius:50%;animation:sosP 1.1s infinite}
 @keyframes sosP{0%{box-shadow:0 0 0 0 currentColor}70%{box-shadow:0 0 0 9px rgba(0,0,0,0)}100%{box-shadow:0 0 0 0 rgba(0,0,0,0)}}
 .shipcard .tg{display:inline-block;font-size:10px;padding:0 5px;border-radius:3px;margin-left:4px;vertical-align:middle;font-weight:normal}
+.shipcard .tg.neg{background:rgba(255,77,58,.18);color:#ffaa98}
 .shipcard .tg.cap{background:rgba(111,227,255,.18);color:#9fe8ff}.shipcard .tg.rel{background:rgba(200,140,255,.22);color:#e0c0ff}
 .shipcard .ln{font-size:10.5px;opacity:.6;font-weight:normal}
 body.touch #tiSubs{display:flex;flex-wrap:wrap;justify-content:center;gap:2px 7px;border-top:none;margin-top:2px;padding-top:0}
@@ -9585,12 +9727,15 @@ body.touch #tiSubs .sr i{flex:none;gap:1px}
 body.touch #tiSubs .sr b{flex:none;width:8px;height:5px}
 body.touch #tiSubs em{flex-basis:100%;text-align:center;font-size:9px;margin-top:0;text-shadow:0 0 3px #000}
 body.touch #fleetBar{top:auto;bottom:62px;width:270px;padding:4px 8px}
+body.touch #fleetBar.stacked{bottom:auto}
 body.touch #fleetBar .fbT{font-size:11px}
 body.touch #fleetBar .fbS,body.touch #fleetBar .fbW{font-size:10px}
 `;
   const st = document.createElement('style'); st.textContent = css; document.head.appendChild(st);
   const ti = $('tinfo'); if (ti) { const d = document.createElement('div'); d.id = 'tiSubs'; d.style.display = 'none'; ti.appendChild(d); }
-  const hud = $('hud'); if (hud) { const b = document.createElement('div'); b.id = 'fleetBar'; b.className = 'panel'; b.innerHTML = '<div class="fbT"></div><div class="track"><div class="fill"></div></div><div class="fbS"></div><div class="fbW"></div>'; hud.appendChild(b); }
+  // a barra de abordagem/religamento entra na pilha de alertas central (#alertStack) para não sobrepor os avisos do Combate
+  const hud = $('hud'), stack = $('alertStack');
+  if (hud) { const b = document.createElement('div'); b.id = 'fleetBar'; b.className = 'panel'; b.innerHTML = '<div class="fbT"></div><div class="track"><div class="fill"></div></div><div class="fbS"></div><div class="fbW"></div>'; (stack || hud).appendChild(b); if (stack) b.classList.add('stacked'); }
 })();
 const FleetUI = {
   bar: null, k: '',
@@ -9657,6 +9802,7 @@ SpaceMode.prototype.spawnDerelict = function (type, pos, opts = {}) {
 };
 SpaceMode.prototype.removeDerelict = function (o) {
   o.alive = false; o.state = 'done'; if (o.root.parent) o.root.parent.remove(o.root);
+  o.root.traverse(c => { if (c.geometry) c.geometry.dispose(); }); // malhas assadas só desta nave
   const i = this.derelicts.indexOf(o); if (i >= 0) this.derelicts.splice(i, 1);
 };
 SpaceMode.prototype.derelictNear = function () {
@@ -9877,7 +10023,7 @@ SpaceMode.prototype.fleetMarkers = function (s) {
     Markers.add(o.pos, `${lbl} · ${fmtDist(d)}`, alien ? '#c89aff' : '#ffcf5a', true, 'sos');
   }
   if (this.cemetery) { const d = this.cemetery.pos.distanceTo(s.pos); if (d > 1200) Markers.add(this.cemetery.pos, `CEMITÉRIO DE NAVES · ${fmtDist(d)}`, '#b8b0c8', d < 16000); }
-  if (this.boarding) { const c = this.boarding.ship; Markers.add(c.airlockPos, `ECLUSA · ${fmtDist(c.airlockPos.distanceTo(s.pos))}`, '#8dff7a', true); }
+  if (this.boarding) { const c = this.boarding.ship; Markers.add(c.airlockPos, `ECLUSA · ${fmtDist(c.airlockPos.distanceTo(s.pos))}`, '#8dff7a', true, '', 6); }
 };
 SpaceMode.prototype.fleetBlips = function (blips, f, r, u, range) {
   const s = this.player;
@@ -9913,7 +10059,7 @@ Object.assign(G, {
     const type = o.type, def = SHIP_TYPES[type];
     return this.fade('#000000', () => {
       const old = this.ship();
-      this.d.hangar.push({ type, upg: {}, hull: clamp(opts.hull != null ? opts.hull : 0.35, 0.1, 1), missiles: opts.missiles != null ? opts.missiles : Math.max(2, o.missiles || 0), name: opts.name || `${def.nome} "${pickR(SHIP_NICK)}"` });
+      this.d.hangar.push({ type, upg: {}, hull: clamp(opts.hull != null ? opts.hull : 0.35, 0.1, 1), missiles: opts.missiles != null ? opts.missiles : Math.max(2, o.missiles || 0), name: opts.name || `${def.nome} "${pickR(SHIP_NICK)}"`, roubada: true });
       this.d.active = this.d.hangar.length - 1;
       const pos = o.pos.clone(), quat = o.quat.clone();
       if (o.derelict) m.removeDerelict(o); else m.despawn(o);
@@ -9937,13 +10083,20 @@ Bus.on('save:ready', d => { d.found = d.found || {}; });
 if (G.playerSignature == null) G.playerSignature = 1; // contrato com Combate (0..1)
 
 // ---------- Porto Livre: hangar com capitais e relíquias ----------
+// naves roubadas/achadas não têm documentos: só vendem no mercado negro (~12% do valor; capitais um pouco mais, teto de ₡30 mil)
+function sellValue(h) {
+  if (!h.roubada) return shipValue(h);
+  const t = SHIP_TYPES[h.type] || SHIP_TYPES.corsario, k = t.capital ? 0.15 : 0.12;
+  let v = t.preco * k * (0.5 + h.hull * 0.5); for (const u in h.upg) for (let l = 0; l < h.upg[u]; l++) v += upgCost(h.type, u, l) * 0.3;
+  return Math.round(Math.min(t.capital ? 30000 : 1e9, v));
+}
 Station.hangar = function () {
   const d = G.d; let h = `<h3>SUAS NAVES (${d.hangar.length}/${HANGAR_MAX})</h3>`;
   const tag = t => t.capital ? '<span class="tg cap">CAPITAL</span>' : t.alien ? '<span class="tg rel">RELÍQUIA</span>' : '';
   d.hangar.forEach((s, i) => {
     const t = SHIP_TYPES[s.type], st = shipStats(s.type, s.upg), act = i === d.active;
-    h += `<div class="shipcard"><div class="nm">${s.name}${tag(t)}<br><span class="dim" style="font-size:11px;font-weight:normal">${t.papel}</span> <span class="ln">· ${t.len} m</span></div><div class="st">Casco ${Math.round(st.hull)} (${Math.round(s.hull * 100)}%) · Escudo ${Math.round(st.shield)} · Vel. ${Math.round(st.speed)} · Carga ${st.cargo} · Salto ${st.jump} al${t.capital ? ' · não pousa em planetas' : ''}</div>`;
-    h += act ? '<span class="tag" style="color:var(--amber)">PILOTANDO</span>' : `<span class="btn sm" data-a="fly:${i}">Pilotar</span><span class="btn sm red" data-a="sellship:${i}">Vender ₡${fmt(shipValue(s))}</span>`;
+    h += `<div class="shipcard"><div class="nm">${s.name}${tag(t)}${s.roubada ? '<span class="tg neg">ROUBADA</span>' : ''}<br><span class="dim" style="font-size:11px;font-weight:normal">${t.papel}</span> <span class="ln">· ${t.len} m</span></div><div class="st">Casco ${Math.round(st.hull)} (${Math.round(s.hull * 100)}%) · Escudo ${Math.round(st.shield)} · Vel. ${Math.round(st.speed)} · Carga ${st.cargo} · Salto ${st.jump} al${t.capital ? ' · não pousa em planetas' : ''}</div>`;
+    h += act ? '<span class="tag" style="color:var(--amber)">PILOTANDO</span>' : `<span class="btn sm" data-a="fly:${i}">Pilotar</span><span class="btn sm red" data-a="sellship:${i}">${s.roubada ? 'Mercado negro' : 'Vender'} ₡${fmt(sellValue(s))}</span>`;
     h += '</div>';
   });
   h += '<h3>NAVES À VENDA</h3>';
@@ -9952,12 +10105,18 @@ Station.hangar = function () {
     const st = shipStats(k, {}), extra = t.stealth ? ' · furtiva' : t.scan ? ' · sensores de longo alcance' : '';
     h += `<div class="shipcard"><div class="nm">${t.nome}<br><span class="dim" style="font-size:11px;font-weight:normal">${t.papel}</span> <span class="ln">· ${t.len} m</span></div><div class="st">Casco ${st.hull} · Escudo ${st.shield} · Vel. ${st.speed} · Manobra ${t.turn} · Carga ${st.cargo} · Mísseis ${st.missiles} · Salto ${st.jump} al${extra}</div><span class="btn sm ${d.credits < t.preco || d.hangar.length >= HANGAR_MAX ? 'dis' : ''}" data-a="buy:${k}">Comprar ₡${fmt(t.preco)}</span></div>`;
   }
-  return h + `<p class="dim" style="font-size:12px">Máximo de ${HANGAR_MAX} naves no hangar. Capitais e relíquias não se compram: se tomam. Neutralize escudos, motores e torretas e aborde pela eclusa. Naves à deriva (sinal de socorro no radar) podem ser religadas com F.</p>`;
+  return h + `<p class="dim" style="font-size:12px">Naves roubadas ou achadas não têm documentos: só saem pelo mercado negro, a preço de banana. Pilotá-las é outra história. Máximo de ${HANGAR_MAX} naves no hangar. Capitais e relíquias não se compram: se tomam. Neutralize escudos, motores e torretas e aborde pela eclusa. Naves à deriva (sinal de socorro no radar) podem ser religadas com F.</p>`;
 };
 {
   const _act = Station.act;
   Station.act = function (a) {
     const [cmd, x] = a.split(':'), d = G.d;
+    if (cmd === 'sellship') {
+      const i = +x, h = d.hangar[i]; if (!h || i === d.active) { Sfx.deny(); this.render(); return; }
+      const v = sellValue(h); d.credits += v; d.hangar.splice(i, 1); if (d.active > i) d.active--; Sfx.coin();
+      if (h.roubada) G.msg(`${h.name} vendida no mercado negro por ₡${fmt(v)}. Sem documentos, sem choro.`, 'info');
+      G.save(); this.render(); return;
+    }
     if (cmd === 'buy') {
       const t = SHIP_TYPES[x];
       if (!t || t.vendavel === false || d.hangar.length >= HANGAR_MAX) { Sfx.deny(); this.render(); return; }
