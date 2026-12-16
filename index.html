@@ -16991,19 +16991,36 @@ const Nav = {
     const next = NavRoute.next(sys), hops = NavRoute.hops(sys);
     return { src, head, col, ico, name, why, T: null, here: false, sys: { g: sys.g, s: sys.s }, next, hops };
   },
+  // posições dos alvos da missão: G.missions.targets(m) quando existir; reserva: os marcadores ◆ capturados neste quadro
+  misTargets(mode, m, col, out) {
+    out.length = 0; const M = G.missions;
+    if (M && typeof M.targets === 'function') {
+      let L = null; try { L = M.targets(m); } catch (e) { L = null; }
+      if (Array.isArray(L)) {
+        for (const t of L) {
+          if (!t) continue; const p = t.isVector3 ? t : (t.pos && t.pos.isVector3 ? t.pos : t.p && t.p.isVector3 ? t.p : null); if (!p) continue;
+          const ref = t.isVector3 ? null : (t.ref || t.ship || t.obj || null);
+          out.push({ p, ref: ref && ref.pos ? ref.pos : p, lb: t.label || t.name || t.nome || (ref && ref.name) || '', col, obj: ref });
+        }
+        return out;
+      }
+    }
+    for (let i = 0; i < nvMisN; i++) { const r = NV_MIS[i]; if (r.col === col) out.push(r); }
+    return out;
+  },
   misDest(mode) {
     const M = G.missions; if (!M || !M.d || typeof M.trackedM !== 'function') return null;
-    let m, L, K;
-    try { m = M.trackedM(); if (!m) return null; L = M.locOf(m); K = M.kindOf(m); } catch (e) { return null; }
+    let m, L, K, ob = { o: '' };
+    try { m = M.trackedM(); if (!m) return null; L = M.locOf(m); K = M.kindOf(m); ob = M.objText(m) || ob; } catch (e) { return null; }
     const col = m.story ? '#ffd36a' : '#ff5ad8', head = `${K.ico} ${m.story ? 'HISTÓRIA' : K.nome}`;
-    if (L && !nvHere(L)) { let ob = ''; try { ob = M.objText(m).o; } catch (e) { /* texto opcional */ } return this.far('mis', head, col, '◆', L, nvSysN(L.g, L.s), ob); }
-    // no sistema: o marcador ◆ da missão rastreada mais perto
-    const P = mode.player.pos; let best = null, bd = 1e18;
-    for (let i = 0; i < nvMisN; i++) { const r = NV_MIS[i]; if (r.col !== col) continue; const d = r.p.distanceToSquared(P); if (d < bd) { bd = d; best = r; } }
-    if (!best) return null;
-    const T = this.tFromMark(mode, best); let why = '';
-    try { why = M.objText(m).o; } catch (e) { /* texto opcional */ }
-    return { src: 'mis', head, col, ico: '◆', name: T.name, why, T, here: true, mis: m };
+    if (L && !nvHere(L)) return this.far('mis', head, col, '◆', L, nvSysN(L.g, L.s), ob.o);
+    // no sistema: o alvo da missão rastreada mais perto
+    const P = mode.player.pos, list = this.misTargets(mode, m, col, this._mt || (this._mt = [])); let best = null, bd = 1e18;
+    for (const r of list) { const d = r.p.distanceToSquared(P); if (d < bd) { bd = d; best = r; } }
+    // sem posição ainda (inimigos chegando em salto, aguardando transmissão…): mostra o objetivo em texto, nunca uma sugestão
+    if (!best) return { src: 'mis', head, col, ico: '◆', name: ob.o || 'Aguardando a missão', why: ob.h || 'sem posição no radar ainda', T: null, here: true, txt: true, mis: m };
+    const T = best.obj && best.obj.alive !== undefined && best.obj.pos ? (best.obj.derelict ? this.derT(best.obj) : { k: 'ship', ref: best.obj, name: nvLbl(best.lb) || best.obj.name }) : this.tFromMark(mode, best);
+    return { src: 'mis', head, col, ico: '◆', name: T.name, why: ob.o, T, here: true, mis: m };
   },
   tFromMark(mode, r) {
     const p = r.p, nm = nvLbl(r.lb);
@@ -17114,6 +17131,7 @@ const Nav = {
     const D = this.dest;
     if (!D) { G.msg(`Sem destino no momento. ${Touch.enabled ? 'Toque em MAPA' : 'Aperte Tab'} e escolha um lugar no mapa do sistema.`, 'info'); Sfx.deny(); return; }
     if (!D.here) { this.goSystem(mode, D); return; }
+    if (!D.T) { G.msg(`Objetivo: ${D.name}. Ainda sem posição para o piloto automático.`, 'info'); Sfx.deny(); return; }
     if (this.atTarget(D.T, mode)) { G.msg(`Você já está em ${D.T.name}.`, 'info'); return; }
     this.go(D.T, 'go');
   },
@@ -17210,10 +17228,13 @@ const Nav = {
     if (ang > 0.65) vDes = Math.min(vDes, vmax * 0.3); else if (ang > 0.22) vDes = Math.min(vDes, vmax * 0.95);
     if (mode.cruise) vDes = Math.min(vDes, vmax + Math.sqrt(2 * ac * 2.3 * Math.max(0, zone - 140)));
     // dentro do cinturão (destino lá ou chegando perto dele): devagar, sem cruzeiro
-    const inBelt = mode.belt && mode.inBelt(P, 120 + v * 0.6); if (inBelt) vDes = Math.min(vDes, vmax * 0.5);
+    const bl = mode.belt, inBelt = !!bl && Math.abs(Math.hypot(P.x, P.z) - bl.r) < bl.w + 100 + v * 0.5 && Math.abs(P.y) < bl.w * 0.3 + 80; // por cima do cinturão (desvio) não conta
+    if (inBelt) vDes = Math.min(vDes, vmax * 0.5);
     if (mode.cruise) { if (vDes <= vmax * 1.08 && v <= vmax * 1.3) { mode.cruise = false; ap.dropT = ap.t; } }
     else if (dRem > 1500 && ang < 0.12 && zone > 900 && !inBelt && ap.t - ap.dropT > 1.5 && !mode.cruiseBlock()) mode.cruise = true;
     s.throttle = mode.cruise ? clamp(vDes / (vmax * 6), 0.12, 1) : clamp(vDes / vmax, 0, 1);
+    // sem cruzeiro (saindo da estação, hostis, desvio): impulso nos trechos longos enquanto houver energia de sobra
+    c.boost = !mode.cruise && !inBelt && ang < 0.25 && vDes > vmax * 1.6 && s.energy > s.st.energy * 0.45;
     ap.phase = mode.cruise ? 'cruise' : ang > 0.65 ? 'align' : dRem < 1600 ? 'approach' : 'travel';
   },
   // distância (ao longo do rumo) até a primeira zona que bloqueia o cruzeiro: planetas, estação, hostis
@@ -17221,7 +17242,7 @@ const Nav = {
     const vd = NV.d.copy(vel); const vl = vd.length(); if (vl > 1) vd.divideScalar(vl); else mode.player.fwd(vd);
     let best = 1e9;
     const z = (C, Rz) => {
-      const e = NV.e.subVectors(C, P), d = e.length(); if (d <= Rz) { best = 0; return; }
+      const e = NV.e.subVectors(C, P), d = e.length(); if (d <= Rz) { if (e.dot(vd) > 0) best = 0; return; } // saindo da zona não conta
       const t = e.dot(vd); if (t <= 0) return; const h2 = d * d - t * t; if (h2 > Rz * Rz) return;
       best = Math.min(best, t - Math.sqrt(Rz * Rz - h2));
     };
@@ -17276,10 +17297,26 @@ const Nav = {
     this.resT = 0; Bus.emit('nav:arrive', T); Bus.emit('nav:autopilot', false, ap, 'arrive');
   },
   // ---------------- HUD ----------------
+  // combate por perto (4×/s): hostis a < 3 km, alvo de combate selecionado
+  scan(mode) {
+    const s = mode.player; let near = false;
+    for (const o of mode.ships) if (o !== s && o.alive && !o.disabled && !o.boardable && (hostile(o.faction, 'jogador') || o.aggressor === s) && o.pos.distanceToSquared(s.pos) < 9e6) { near = true; break; }
+    const t = s.target; this.hostNear = near;
+    this.combat = near || !!(t && t.alive && !t.disabled && (hostile(t.faction, 'jogador') || t.aggressor === s));
+  },
+  // o objetivo atual é combate (alvo hostil, ou inimigos ainda chegando)? o guia espera ele acabar
+  combatGoal() { const D = this.dest; if (!D || D.src !== 'mis') return false; if (D.txt) return true; const T = D.T; return !!(T && T.k === 'ship' && T.ref && T.ref.alive && (hostile(T.ref.faction, 'jogador') || T.ref.aggressor)); },
+  // dá para mostrar um balão? (nada de aula com hostis perto, míssil, alerta no meio da tela ou rádio falando)
+  calm() {
+    if (this.hostNear || (G.missileWarn && G.missileWarn.life > 0) || G.threat() > 0.3) return false;
+    const a = $('alertStack'); if (a) for (const c of a.children) if (c.id !== 'navChip' && c.offsetParent && c.offsetHeight > 4 && getComputedStyle(c).opacity !== '0') return false;
+    const w = $('warnmsg'); if (w && w.textContent) return false;
+    return true;
+  },
   chip(text, cls) { const e = this.el.chip; if (!e) return; e.textContent = text; e.className = 'on ' + (cls || ''); this.chipT = 2.2; },
   hud(mode, dt) {
     this.resT -= dt; this.sugT -= dt;
-    if (this.resT <= 0) { this.resT = 0.25; this.dest = this.resolve(mode); }
+    if (this.resT <= 0) { this.resT = 0.25; this.dest = this.resolve(mode); this.scan(mode); }
     this.parent();
     const rad = this.radioOn(); if (rad !== this._rad) { this._rad = rad; this.uiT = 0; } // o rádio abriu/fechou: reposiciona já
     this.card(mode, dt);
@@ -17319,9 +17356,11 @@ const Nav = {
       apCls = true; btn = 'stop'; head = 'POUSO AUTOMÁTICO'; ico = '⤓'; nm = mode.autoLand.nome; ln = mode.entry ? 'entrando na atmosfera' : 'mergulho pelo lado iluminado';
     } else if (D) {
       head = D.head; ico = D.ico; nm = D.name; col = D.col;
-      if (D.here) {
+      if (D.here && !D.T) { ln = nvEsc(D.why || ''); }
+      else if (D.here) {
         const dist = this.distTo(D.T, mode), at = this.atTarget(D.T, mode);
-        if (at) ln = `<b>Você chegou.</b> ${nvEsc(D.why || '')}`;
+        if (at && D.T.k === 'ship') ln = `<b>${fmtDist(this.showDist(D.T, mode))}</b>${D.why ? ' · ' + nvEsc(D.why) : ''}`;
+        else if (at) ln = `<b>Você chegou.</b> ${nvEsc(D.why || '')}`;
         else { ln = `<b>${fmtDist(this.showDist(D.T, mode))}</b>${D.why ? ' · ' + nvEsc(D.why) : ''}`; eta = '≈ ' + nvClock(this.eta(dist, s)); btn = 'go'; }
       } else {
         const r = G.d.route, n = D.next, ready = n && !n.err && r && r.g === n.g && r.s === n.s && !G.canJump(mode);
@@ -17331,7 +17370,8 @@ const Nav = {
     }
     const on = !!(head && G.state === 'space');
     this.set('on', E.card, 'cls', on ? 'on' + (apCls ? ' ap' : '') + (this.cmp ? ' cmp' : '') : '');
-    if (!on) return;
+    if (!on) { this.cardR = null; return; }
+    { const r = E.card.getBoundingClientRect(); const R = this.cardR || (this.cardR = [0, 0, 0, 0]); R[0] = r.left - 4; R[1] = r.top - 4; R[2] = r.right + 4; R[3] = Math.max(r.bottom + 4, r.top + 52); }
     this.set('nc', E.card, '--nc', col);
     this.set('nx', E.nx, 'text', this.cmp ? ' · ' + (ln.replace(/<[^>]+>/g, '').split(' · ')[0] || '') : '');
     this.set('h', E.h, 'text', head); this.set('eta', E.eta, 'text', eta); this.set('ico', E.ico, 'text', ico); this.set('nm', E.nm, 'text', nm); this.set('ln', E.ln, 'html', ln);
@@ -17357,9 +17397,11 @@ const Nav = {
     const behind = NV.a.z > 1, w = innerWidth, h = innerHeight;
     let x = (NV.a.x * 0.5 + 0.5) * w, y = (-NV.a.y * 0.5 + 0.5) * h;
     let off = behind || x < 30 || x > w - 30 || y < 70 || y > h - 50;
-    const ex = this.arrowEx();
+    const ex = this.arrowEx(), cr = this.cardR;
+    if (cr && ex[ex.length - 1] !== cr) { const i = ex.indexOf(cr); if (i >= 0) ex.splice(i, 1); ex.push(cr); } // cartão sempre com a posição atual
     if (!off) for (const r of ex) if (x > r[0] - 10 && x < r[2] + 10 && y > r[1] - 10 && y < r[3] + 10) { off = true; break; }
     const etaS = nvClock(this.eta(dist, s));
+    if (!off && this.combat) { this.set('mk', mk, 'display', 'none'); return; }
     if (!off) {
       const misLbl = D && D.src === 'mis' && !ap; // o ◆ da missão já tem rótulo
       const lb = misLbl || T.k === 'planet' || T.k === 'station' ? `≈ ${etaS}` : `${T.name} · ${fmtDist(this.showDist(T, mode))}`;
@@ -17409,11 +17451,10 @@ const Nav = {
   },
   // ---------------- dicas dos primeiros minutos ----------------
   TIPS: {
-    card: { t: () => Touch.enabled ? '<b>Próximo destino.</b> Toque em <b>IR</b> e o piloto automático leva você até lá.' : '<b>Próximo destino.</b> Aperte <b>I</b> e o piloto automático leva você até lá.', at: 'card' },
+    card: { t: () => Touch.enabled ? '<b>Próximo destino.</b> Toque em <b>IR</b> e o piloto automático leva você até lá. <b>MAPA</b>, no topo, mostra o sistema inteiro.' : '<b>Próximo destino.</b> Aperte <b>I</b> e o piloto automático leva você até lá. <b>Tab</b> abre o mapa do sistema.', at: 'card' },
     ap: { t: () => Touch.enabled ? 'Mexer no manche, no acelerador ou atirar devolve o controle na hora.' : 'Qualquer comando (manche, W/S, tiro) devolve o controle na hora.', at: 'card' },
     jump: { t: () => Touch.enabled ? 'Destino em outro sistema: <b>IR</b> traça a rota, afasta você dos planetas e salta.' : 'Destino em outro sistema: <b>I</b> traça a rota, afasta você dos planetas e salta.', at: 'card' },
     arrive: { t: () => Touch.enabled ? 'Chegou! Toque em <b>POUSAR</b> para descer.' : 'Chegou! Aperte <b>L</b> para pousar.', at: 'act' },
-    map: { t: () => Touch.enabled ? '<b>MAPA</b> mostra o sistema inteiro: toque num lugar e escolha <b>IR</b>.' : '<b>Tab</b> abre o mapa do sistema: clique num lugar e escolha <b>IR</b>, <b>POUSAR</b> ou <b>MARCAR</b>. <b>M</b> abre a galáxia.', at: 'map' },
   },
   // guia dos primeiros minutos: começa quando o diálogo de abertura das Missões fecha (jogo novo)
   guideTick(dt, st) {
@@ -17424,17 +17465,17 @@ const Nav = {
     const g = this.guide; if (!g || st !== 'space' || open || G.transitioning) return;
     if (this.tip) return; g.t -= dt; if (g.t > 0) return;
     const touch = Touch.enabled;
-    if (g.step === 0) { if (!this.el.card.classList.contains('on')) { g.t = 0.5; return; } T.card = 0; this.tipOnce('card', true); g.step = 1; g.t = 1.2; }
-    else if (g.step === 1) { if (!T.usedTab) this.tipOnce('map', true); else T.map = 1; g.step = 2; g.t = 1.5; }
+    if (!this.calm() || (g.step <= 1 && this.combatGoal())) { g.t = 1; return; } // primeiro o combate (emboscada do cap. 1); a aula vem depois
+    if (g.step <= 1) { if (!this.el.card.classList.contains('on') || this.el.card.classList.contains('cmp')) { g.t = 0.5; return; } T.card = 0; this.tipOnce('card', true); g.step = 2; g.t = 2.5; }
     else if (g.step === 2) { G.msg('Dica: mercantes (brancos no radar) carregam carga valiosa. Atacá-los aumenta sua notoriedade ★.', 'info'); g.step = 3; g.t = 7; }
     else { G.msg(touch ? 'Dica: os botões POUSAR e ATRACAR aparecem embaixo quando você chega perto. ALVO escolhe quem levar tiro.' : 'Dica: T seleciona alvos, F atraca na estação, L pousa perto de planetas.', 'info'); this.guide = null; }
   },
   tipOnce(id, force) {
     const T = this.d && this.d.tips; if (!T || T[id] || this.tip) return;
     if (G.state !== 'space' || G.dialogOpen || G.transitioning) return;
+    if (!this.calm() || ((id === 'card' || id === 'jump') && this.combatGoal())) return; // fica para depois do combate (não marca como vista)
     if (!force) {
       if (this.guide || G.d.playTime < 4) return;
-      if (id !== 'ap' && G.threat() > 0.4) return; // nada de aula no meio do tiroteio
       if (id !== 'ap' && id !== 'arrive' && performance.now() - (this.tipEnd || 0) < 4000) return;
     }
     if (id === 'arrive' && !Touch.enabled) { T[id] = 1; return; }
@@ -17444,11 +17485,6 @@ const Nav = {
   placeTip() {
     const e = this.el.tip, id = this.tip; if (!id) return;
     const hud = $('hud').getBoundingClientRect();
-    if (this.TIPS[id].at === 'map' && Touch.enabled) {
-      const b = document.querySelector('#tTop [data-k="KeyM"]'), r = b && b.getBoundingClientRect();
-      if (!r || r.width < 4) { e.className = ''; this.tip = null; return; }
-      this.set('tipc', e, 'cls', 'on up'); e.style.bottom = 'auto'; e.style.left = Math.round(r.left - hud.left) + 'px'; e.style.top = Math.round(r.bottom - hud.top + 10) + 'px'; return;
-    }
     if (this.TIPS[id].at === 'act') {
       const a = $('tAct'), r = a && a.getBoundingClientRect();
       if (!r || r.width < 4) { e.className = ''; this.tip = null; return; }
@@ -17462,7 +17498,7 @@ const Nav = {
     if (this.chipT > 0) { this.chipT -= dt; if (this.chipT <= 0 && this.el.chip) this.el.chip.className = ''; }
     if (!this.tip) return;
     this.tipT -= dt;
-    if (this.tipT <= 0 || G.state !== 'space' || (this.tip === 'map' && this.d.tips.usedTab)) { this.el.tip.className = ''; this.c.tipc = ''; this.tip = null; this.tipEnd = performance.now(); return; }
+    if (this.tipT <= 0 || G.state !== 'space' || this.hostNear || (G.missileWarn && G.missileWarn.life > 0)) { this.el.tip.className = ''; this.c.tipc = ''; this.tip = null; this.tipEnd = performance.now(); return; }
     this.placeTip();
   },
 };
@@ -17632,9 +17668,10 @@ const NavMap = {
     for (const w of M.wrecks) if (!w.looted && !(String(w.id)[0] === 'c' && M.cemetery)) add('wr:' + w.key, { k: 'wreck', ref: w, name: 'Destroço' }, 'wreck', w.pos.x, w.pos.z, 5);
     for (const o of M.ships) if (o.capital && o.alive && o !== M.player && o.pos.distanceTo(P) < 30000) add('sh:' + o.name, { k: 'ship', ref: o, name: o.name }, 'cap', o.pos.x, o.pos.z, 8, { o });
     // objetivos de missão (◆) que não são planeta/estação
-    const seen = new Set();
-    for (let i = 0; i < nvMisN; i++) {
-      const r = NV_MIS[i], T = Nav.tFromMark(M, r); if (T.k === 'planet' || T.k === 'station' || T.k === 'derelict') continue;
+    const seen = new Set(), MS = G.missions, tr = MS && MS.d && typeof MS.trackedM === 'function' ? MS.trackedM() : null;
+    const mlist = tr && typeof MS.targets === 'function' ? Nav.misTargets(M, tr, tr.story ? '#ffd36a' : '#ff5ad8', []) : NV_MIS.slice(0, nvMisN);
+    for (const r of mlist) {
+      const T = Nav.tFromMark(M, r); if (T.k === 'planet' || T.k === 'station' || T.k === 'derelict') continue;
       const k = 'mis:' + Math.round(r.p.x / 50) + ':' + Math.round(r.p.z / 50); if (seen.has(k)) continue; seen.add(k);
       add(k, T, 'mis', r.p.x, r.p.z, 8, { col: r.col });
     }
@@ -17813,9 +17850,9 @@ const NavMap = {
       const D = Nav.dest;
       if (Nav.ap) h += `<div class="nvd" style="--nc:#6fe3ff"><b>➤ PILOTO AUTOMÁTICO</b><div>${nvEsc(Nav.ap.kind === 'jump' && G.d.route ? nvSysN(G.d.route.g, G.d.route.s) : Nav.ap.T.name)}</div><small>${fmtDist(Nav.ap.dRem || 0)}</small></div><div class="nvb"><span class="btn" data-n="stop">PARAR</span></div>`;
       else if (D) {
-        const sub = D.here ? `${fmtDist(Nav.distTo(D.T, M))} · ≈ ${nvClock(Nav.eta(Nav.distTo(D.T, M), s))}` : D.next && !D.next.err ? `Salte para ${nvSysN(D.next.g, D.next.s)}${D.hops > 1 ? ` · ${D.hops} saltos` : ''}` : (D.next && D.next.err) || '';
-        h += `<div class="nvd" style="--nc:${D.col}"><b>PRÓXIMO DESTINO · ${nvEsc(D.head)}</b><div>${nvEsc(D.ico)} ${nvEsc(D.name)}</div><small>${nvEsc(sub)}</small>${D.why ? `<small>${nvEsc(D.why)}</small>` : ''}</div>`;
-        h += `<div class="nvb">${D.here ? (Nav.atTarget(D.T, M) ? '' : `<span class="btn go" data-n="godest">IR ▸</span>`) + `<span class="btn" data-n="seldest">VER NO MAPA</span>` : (D.next && !D.next.err ? '<span class="btn go" data-n="godest">IR ▸ (SALTAR)</span>' : '')}${D.src === 'wp' ? '<span class="btn" data-n="unmark">DESMARCAR</span>' : ''}</div>`;
+        const sub = D.here && !D.T ? (D.why || '') : D.here ? `${fmtDist(Nav.distTo(D.T, M))} · ≈ ${nvClock(Nav.eta(Nav.distTo(D.T, M), s))}` : D.next && !D.next.err ? `Salte para ${nvSysN(D.next.g, D.next.s)}${D.hops > 1 ? ` · ${D.hops} saltos` : ''}` : (D.next && D.next.err) || '';
+        h += `<div class="nvd" style="--nc:${D.col}"><b>PRÓXIMO DESTINO · ${nvEsc(D.head)}</b><div>${nvEsc(D.ico)} ${nvEsc(D.name)}</div><small>${nvEsc(sub)}</small>${D.why && D.T ? `<small>${nvEsc(D.why)}</small>` : ''}</div>`;
+        h += `<div class="nvb">${D.here && !D.T ? '' : D.here ? (Nav.atTarget(D.T, M) ? '' : `<span class="btn go" data-n="godest">IR ▸</span>`) + `<span class="btn" data-n="seldest">VER NO MAPA</span>` : (D.next && !D.next.err ? '<span class="btn go" data-n="godest">IR ▸ (SALTAR)</span>' : '')}${D.src === 'wp' ? '<span class="btn" data-n="unmark">DESMARCAR</span>' : ''}</div>`;
       } else h += '<p class="dim">Nenhum destino sugerido agora. Escolha um lugar no mapa.</p>';
       h += '<h3>LOCAIS</h3>';
       const list = this.items.filter(i => i.kind !== 'star' && i.kind !== 'wreck' && i.key !== 'ptsel').sort((a, b) => a.d - b.d);
