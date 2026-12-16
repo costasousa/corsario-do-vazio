@@ -6922,80 +6922,821 @@ if (typeof FX === 'object' && FX.rings && FX.rings.length && VIS_GL2) {
 G.post = Post; // atalho de depuração (CORSARIO.G.post)
 
 // =====================================================================
-//  ATMOSFERA: reentrada, saída e transições entre espaço e superfície
+//  ATMOSFERA: descida e subida contínuas entre o espaço e a superfície
+// ---------------------------------------------------------------------
+//  As duas cenas ficam vivas durante a troca. A superfície é preparada aos
+//  poucos enquanto a nave se aproxima do planeta (carga sem chunks, terreno
+//  distante fatiado por quadros, shaders pré-compilados). Na troca, nave,
+//  velocidade e câmera são mapeadas de um referencial para o outro (a nave
+//  fica no mesmo lugar da tela) e as imagens se misturam (Post.renderBlend).
+//  Na superfície: terreno distante em anéis (LOD com curvatura), camada de
+//  nuvens que você atravessa e céu que escurece com estrelas no alto.
+//  A altitude h na superfície corresponde à distância d = R·(1 + h/Rc(h))
+//  no espaço, então o horizonte curva igual nas duas cenas na hora da troca.
 // =====================================================================
+{ // bloco próprio: nomes internos da Atmosfera não vazam para o módulo (único compartilhado por todos)
+const ATM = {
+  H0: 3000,      // altitude (m) em que a descida troca de cena
+  HX: 3200,      // altitude (m) em que a subida troca de cena
+  DSW: 1.2,      // distância (× raio) da troca no espaço (fora da casca da atmosfera)
+  XF: 1.5,       // duração do crossfade (s)
+  TMIN: 1.1,     // plasma mínimo antes da troca (s)
+  PREP: 3.0,     // começa a preparar a superfície a esta distância (× raio)
+  ARR: 2600,     // a chegada fica a 2,6 km da zona de pouso, voando na direção dela
+  S0: 36, NL: 5, NG: 64, // terreno distante: espaçamento do anel 0, nº de anéis, células por lado
+  CLOUD: 1500,   // base da camada de nuvens (m acima do nível de referência)
+};
+const ATM_SPACE = new THREE.Color(0x05070f);
+const atmRc = h => h <= 3000 ? lerp(60000, 15000, smooth(400, 3000, h)) : 45e6 / h; // raio "visual" do planeta
+const atmRatio = h => 1 + h / atmRc(h);
+function atmAlt(r) { // inverso de atmRatio: d/R → altitude
+  if (r >= 1.2) return Math.sqrt(45e6 * (r - 1));
+  let a = 0, b = 3000; for (let i = 0; i < 24; i++) { const m = (a + b) / 2; if (atmRatio(m) < r) a = m; else b = m; }
+  return (a + b) / 2;
+}
+const _ta = new V3(), _tb = new V3(), _tc = new V3(), _td = new V3(), _te = new V3();
+const _tq = new Q4(), _tq2 = new Q4(), _tq3 = new Q4(), _tm = new THREE.Matrix4(), _tm2 = new THREE.Matrix4(), _tcol = new THREE.Color();
+
+// ---------------------------------------------------------------------
+//  Recursos globais (gerados uma vez)
+// ---------------------------------------------------------------------
+let _atmCloudTex = null, _atmCloudData = null;
+const ATM_CN = 256;
+function atmCloudTex() { // ruído de valor periódico (sem emenda), 5 oitavas
+  if (_atmCloudTex) return _atmCloudTex;
+  const N = ATM_CN, r = mulberry32(0xc10d), oct = []; let norm = 0;
+  for (let o = 0, P = 4; o < 5; o++, P *= 2) { const a = new Float32Array(P * P); for (let i = 0; i < a.length; i++) a[i] = r(); const amp = Math.pow(0.52, o); norm += amp; oct.push({ P, a, amp }); }
+  const d = new Uint8Array(N * N * 4);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    let v = 0;
+    for (const o of oct) {
+      const P = o.P, fx = x / N * P, fy = y / N * P, ix = fx | 0, iy = fy | 0; let tx = fx - ix, ty = fy - iy;
+      tx = tx * tx * (3 - 2 * tx); ty = ty * ty * (3 - 2 * ty);
+      const x1 = (ix + 1) % P, y1 = (iy + 1) % P, a = o.a;
+      v += o.amp * lerp(lerp(a[iy * P + ix], a[iy * P + x1], tx), lerp(a[y1 * P + ix], a[y1 * P + x1], tx), ty);
+    }
+    const k = (y * N + x) * 4, b = clamp((v / norm - 0.22) / 0.56, 0, 1) * 255; d[k] = d[k + 1] = d[k + 2] = b; d[k + 3] = 255;
+  }
+  const t = new THREE.DataTexture(d, N, N); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.magFilter = THREE.LinearFilter;
+  t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; t.needsUpdate = true;
+  _atmCloudData = d; return (_atmCloudTex = t);
+}
+function atmTexAt(u, v) { const N = ATM_CN, x = ((Math.floor(u * N) % N) + N) % N, y = ((Math.floor(v * N) % N) + N) % N; return _atmCloudData[(y * N + x) * 4] / 255; }
+let _atmStarGeo = null;
+function atmStarGeo() {
+  if (_atmStarGeo) return _atmStarGeo;
+  const n = 1600, r = mulberry32(0x57a5), pos = new Float32Array(n * 3), col = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const u = r() * 1.15 - 0.15, t = r() * TAU, s = Math.sqrt(1 - u * u);
+    pos[i * 3] = s * Math.cos(t) * 1500; pos[i * 3 + 1] = u * 1500; pos[i * 3 + 2] = s * Math.sin(t) * 1500;
+    _tcol.setHSL(r() < 0.55 ? 0.6 : 0.1, r() * 0.45, 0.6 + r() * 0.4).multiplyScalar(r() < 0.08 ? 1.6 : 1);
+    col[i * 3] = _tcol.r; col[i * 3 + 1] = _tcol.g; col[i * 3 + 2] = _tcol.b;
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return (_atmStarGeo = g);
+}
+
+// ---------------------------------------------------------------------
+//  Céu da superfície (gradiente que vira "borda do espaço" no alto)
+// ---------------------------------------------------------------------
+const ATM_SKY_FS = `uniform vec3 top;uniform vec3 hor;uniform vec3 sunDir;uniform vec3 sunC;uniform float uSpace;uniform float uDip;varying vec3 vDir;
+void main(){vec3 d=normalize(vDir);float e=d.y+uDip;float h=clamp(e/(1.0+uDip),0.0,1.0);
+vec3 low=mix(hor,top,pow(h,0.55));
+float band=exp(-max(e,0.0)*mix(5.0,11.0,uSpace));
+vec3 high=top+hor*band*0.92+hor*0.05*exp(-max(e,0.0)*2.0);
+vec3 c=mix(low,high,uSpace);
+float s=max(dot(d,normalize(sunDir)),0.0);
+c+=sunC*(pow(s,mix(700.0,1600.0,uSpace))*mix(3.0,5.0,uSpace)+pow(s,10.0)*mix(0.22,0.07,uSpace)+pow(s,90.0)*0.25*uSpace);
+if(e<0.0)c=mix(c,hor,clamp(-e*25.0,0.0,1.0));
+gl_FragColor=vec4(c,1.0);
+#include <colorspace_fragment>
+}`;
+function atmSkyMat() {
+  return new THREE.ShaderMaterial({
+    uniforms: { top: { value: new THREE.Color() }, hor: { value: new THREE.Color() }, sunDir: { value: new V3(0, 1, 0) }, sunC: { value: new THREE.Color(1, 1, 1) }, uSpace: { value: 0 }, uDip: { value: 0 } },
+    vertexShader: SKY_VS, fragmentShader: ATM_SKY_FS, side: THREE.BackSide, depthWrite: false,
+  });
+}
+
+// ---------------------------------------------------------------------
+//  Terreno distante: 6 anéis encaixados (36 m → 1,15 km por célula), cada
+//  um numa grade fixa do mundo (não "nada" quando o jogador anda); o anel
+//  fino recorta o grosso no shader, e os chunks de verdade recortam o
+//  anel 0 por uma máscara. Curvatura aplicada no vértice (distância²).
+// ---------------------------------------------------------------------
+function atmFarMat(shared) {
+  const m = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
+  // dentro do anel mais fino, este anel afunda (vira um "piso" escondido que tapa frestas) e só é descartado uma célula adiante
+  const u = Object.assign({ uHole: { value: new THREE.Vector4(1, 1, -1, -1) }, uCell: { value: 36 } }, shared);
+  m.userData.u = u;
+  m.onBeforeCompile = sh => {
+    Object.assign(sh.uniforms, u);
+    sh.vertexShader = 'uniform float uCurv;uniform float uC0;uniform vec4 uHole;uniform float uCell;varying vec2 vFW;\n' + sh.vertexShader.replace('#include <begin_vertex>',
+      '#include <begin_vertex>\nvec4 fw0=modelMatrix*vec4(transformed,1.0);vFW=fw0.xz;vec2 fdd=fw0.xz-cameraPosition.xz;float fdl=max(length(fdd)-uC0,0.0);transformed.y-=fdl*fdl*uCurv;\nif(fw0.x>uHole.x&&fw0.x<uHole.z&&fw0.z>uHole.y&&fw0.z<uHole.w)transformed.y-=3.0+uCell*0.3;');
+    sh.fragmentShader = 'uniform vec4 uHole;uniform float uCell;uniform vec4 uMaskR;uniform sampler2D uMask;varying vec2 vFW;\n' + sh.fragmentShader.replace('void main() {',
+      'void main() {\nif(vFW.x>uHole.x+uCell&&vFW.x<uHole.z-uCell&&vFW.y>uHole.y+uCell&&vFW.y<uHole.w-uCell)discard;\nvec2 fmu=(vFW-uMaskR.xy)*uMaskR.zw;if(fmu.x>0.0&&fmu.x<1.0&&fmu.y>0.0&&fmu.y<1.0&&texture2D(uMask,fmu).r>0.5)discard;');
+  };
+  m.customProgramCacheKey = () => 'atmFar2';
+  return m;
+}
+class AtmFar {
+  constructor() {
+    const N = ATM.NG, W = N + 1, idx = [];
+    for (let z = 0; z < N; z++) for (let x = 0; x < N; x++) { const a = z * W + x, b = a + 1, c = a + W, d = c + 1; idx.push(a, c, b, b, c, d); }
+    // saia: o contorno é repetido mais baixo e ligado por uma faixa vertical (tapa as frestas entre anéis)
+    this.rim = []; for (let i = 0; i < N; i++) this.rim.push(i); for (let i = 0; i < N; i++) this.rim.push(N + i * W); for (let i = 0; i < N; i++) this.rim.push(W * W - 1 - i); for (let i = 0; i < N; i++) this.rim.push(N * W - i * W);
+    const R = this.rim.length;
+    for (let i = 0; i < R; i++) { const a = this.rim[i], b = this.rim[(i + 1) % R], a2 = W * W + i, b2 = W * W + (i + 1) % R; idx.push(a, a2, b, b, a2, b2); }
+    const index = new THREE.BufferAttribute(new Uint16Array(idx), 1);
+    this.maskData = new Uint8Array(16 * 16 * 4); this.mask = new THREE.DataTexture(this.maskData, 16, 16);
+    this.mask.magFilter = this.mask.minFilter = THREE.NearestFilter; this.mask.needsUpdate = true;
+    this.shared = { uCurv: { value: 0 }, uC0: { value: 400 }, uMask: { value: this.mask }, uMaskR: { value: new THREE.Vector4(0, 0, 0, 0) } };
+    this.levels = [];
+    for (let i = 0; i < ATM.NL; i++) {
+      const g = new THREE.BufferGeometry(); g.setIndex(index);
+      const NV = W * W + 4 * N, pos = new Float32Array(NV * 3), col = new Float32Array(NV * 3);
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      g.boundingSphere = new THREE.Sphere(new V3(), 1e6);
+      const mesh = new THREE.Mesh(g, atmFarMat(this.shared)); mesh.frustumCulled = false; mesh.visible = false; mesh.material.userData.u.uCell.value = ATM.S0 * Math.pow(2, i);
+      // alturas guardadas por ponto da grade do mundo (endereço toroidal): andar só calcula as fileiras novas
+      this.levels.push({ i, s: ATM.S0 * Math.pow(2, i), mesh, g, pos, col, H: new Float32Array(W * W), kx: new Int32Array(W * W), kz: new Int32Array(W * W), cx: NaN, cz: NaN, wx: NaN, wz: NaN, job: null });
+    }
+    this.mcx = null; this.mcz = null; this.maskDirty = true;
+  }
+  reset(S) {
+    for (const L of this.levels) { L.cx = L.cz = L.wx = L.wz = NaN; L.job = null; L.kx.fill(-2147483648); L.mesh.visible = false; L.mesh.material.userData.u.uHole.value.set(1, 1, -1, -1); S.scene.add(L.mesh); }
+    this.mcx = this.mcz = null; this.maskDirty = true;
+  }
+  follow(x, z) { for (const L of this.levels) { const q = 2 * L.s; L.wx = Math.round(x / q) * q; L.wz = Math.round(z / q) * q; } }
+  done() { for (const L of this.levels) if (L.job || L.cx !== L.wx || L.cz !== L.wz) return false; return true; }
+  tick(S, budget) {
+    let left = budget; const N = ATM.NG, W = N + 1, n = W * W;
+    for (const L of this.levels) {
+      if (!L.job) { if ((L.cx === L.wx && L.cz === L.wz) || isNaN(L.wx)) continue; L.job = { x: L.wx, z: L.wz, ox: Math.round(L.wx / L.s) - N / 2, oz: Math.round(L.wz / L.s) - N / 2, k: 0 }; }
+      const J = L.job, s = L.s, H = L.H, KX = L.kx, KZ = L.kz;
+      while (J.k < n && left > 0) {
+        const ix = J.ox + J.k % W, iz = J.oz + ((J.k / W) | 0), sl = ((ix % W) + W) % W + (((iz % W) + W) % W) * W; J.k++;
+        if (KX[sl] === ix && KZ[sl] === iz) { left -= 0.02; continue; }
+        H[sl] = S.heightAt(ix * s, iz * s); KX[sl] = ix; KZ[sl] = iz; left--;
+      }
+      if (J.k < n) return;
+      this.commit(S, L); left -= n * 0.25;
+      if (left <= 0) return;
+    }
+  }
+  commit(S, L) {
+    const J = L.job, N = ATM.NG, W = N + 1, s = L.s, H = L.H, P = L.pos, Cc = L.col;
+    const sl = (a, b) => ((((J.ox + a) % W) + W) % W) + ((((J.oz + b) % W) + W) % W) * W;
+    for (let iz = 0; iz < W; iz++) for (let ix = 0; ix < W; ix++) {
+      const k = iz * W + ix, h = H[sl(ix, iz)], x = (J.ox + ix) * s, z = (J.oz + iz) * s;
+      const hx = H[sl(Math.min(ix + 1, N), iz)] - H[sl(Math.max(ix - 1, 0), iz)], hz = H[sl(ix, Math.min(iz + 1, N))] - H[sl(ix, Math.max(iz - 1, 0))];
+      S.colorAt(x, z, h, Math.sqrt(hx * hx + hz * hz) / (2 * s), _tcol);
+      P[k * 3] = (ix - N / 2) * s; P[k * 3 + 1] = h; P[k * 3 + 2] = (iz - N / 2) * s;
+      Cc[k * 3] = _tcol.r; Cc[k * 3 + 1] = _tcol.g; Cc[k * 3 + 2] = _tcol.b;
+    }
+    const dep = 2 + s * 0.45, R = this.rim;
+    for (let i = 0; i < R.length; i++) { const a = R[i] * 3, b = (W * W + i) * 3; P[b] = P[a]; P[b + 1] = P[a + 1] - dep; P[b + 2] = P[a + 2]; Cc[b] = Cc[a] * 0.9; Cc[b + 1] = Cc[a + 1] * 0.9; Cc[b + 2] = Cc[a + 2] * 0.9; }
+    L.g.attributes.position.needsUpdate = true; L.g.attributes.color.needsUpdate = true;
+    L.mesh.position.set(J.x, 0, J.z); L.cx = J.x; L.cz = J.z; L.job = null;
+    const nx = this.levels[L.i + 1];
+    if (nx) { const hs = N / 2 * s - 0.5; nx.mesh.material.userData.u.uHole.value.set(J.x - hs, J.z - hs, J.x + hs, J.z + hs); }
+  }
+  updateMask(S, px, pz) {
+    const CH = S.CH, pcx = Math.floor(px / CH), pcz = Math.floor(pz / CH);
+    if (this.mcx === null || Math.abs(pcx - this.mcx) > 3 || Math.abs(pcz - this.mcz) > 3) { this.mcx = pcx; this.mcz = pcz; this.maskDirty = true; }
+    if (!this.maskDirty) return;
+    this.maskDirty = false; const M = 16, ox = this.mcx - 8, oz = this.mcz - 8, d = this.maskData; d.fill(0);
+    for (const ch of S.chunks.values()) { const ix = ch.cx - ox, iz = ch.cz - oz; if (ix >= 0 && ix < M && iz >= 0 && iz < M) d[(iz * M + ix) * 4] = 255; }
+    this.mask.needsUpdate = true; this.shared.uMaskR.value.set(ox * CH, oz * CH, 1 / (M * CH), 1 / (M * CH));
+  }
+  vis(fogFar) { // anéis inteiros dentro da névoa não precisam ser desenhados
+    for (const L of this.levels) { const inner = L.i ? ATM.NG / 2 * this.levels[L.i - 1].s : 0; L.mesh.visible = !isNaN(L.cx) && inner < fogFar * 1.05; }
+  }
+}
+
+// ---------------------------------------------------------------------
+//  Nuvens: 3 camadas empilhadas numa malha só (1 draw call), padrão fixo
+//  no mundo, curvatura igual à do terreno, somem perto da câmera.
+// ---------------------------------------------------------------------
+const ATM_CLOUD_VS = `attribute float aL;uniform float uCurv;uniform float uC0;varying vec3 vW;varying float vL;
+void main(){vec4 wp=modelMatrix*vec4(position,1.0);vec2 dd=wp.xz-cameraPosition.xz;float dl=max(length(dd)-uC0,0.0);wp.y-=dl*dl*uCurv;vW=wp.xyz;vL=aL;gl_Position=projectionMatrix*viewMatrix*wp;}`;
+const ATM_CLOUD_FS = `uniform sampler2D uTex;uniform vec3 uLit;uniform vec3 uShade;uniform vec3 uFogC;uniform float uA;uniform float uCov;uniform vec2 uFade;uniform vec2 uOff;uniform float uScale;varying vec3 vW;varying float vL;
+void main(){float dist=distance(vW,cameraPosition);
+vec2 uv=vW.xz*uScale*(1.0+vL*0.07)+uOff+vec2(vL*0.31,vL*0.17);
+float n=texture2D(uTex,uv).r*0.72+texture2D(uTex,uv*3.7+0.37).r*0.28;
+float cov=uCov+vL*0.04;float a=smoothstep(cov,cov+0.16,n);
+a*=smoothstep(30.0,260.0,dist)*(1.0-smoothstep(uFade.x,uFade.y,dist))*uA*(0.62+vL*0.16);
+if(a<0.004)discard;
+float top=step(vW.y,cameraPosition.y);
+vec3 c=mix(uShade,uLit,clamp(mix(0.3,0.95,top)*smoothstep(cov,cov+0.5,n)+vL*0.12,0.0,1.0));
+c=mix(c,uFogC,smoothstep(uFade.x*0.2,uFade.y,dist)*0.6);
+gl_FragColor=vec4(c,a);
+#include <tonemapping_fragment>
+#include <colorspace_fragment>
+}`;
+function atmClouds() {
+  const N = 40, S = 46000, W = N + 1, pos = [], lay = [], idx = [];
+  for (let L = 0; L < 3; L++) {
+    const base = L * W * W;
+    for (let z = 0; z < W; z++) for (let x = 0; x < W; x++) { pos.push((x / N - 0.5) * S, L * 85, (z / N - 0.5) * S); lay.push(L); }
+    for (let z = 0; z < N; z++) for (let x = 0; x < N; x++) { const a = base + z * W + x, b = a + 1, c = a + W, d = c + 1; idx.push(a, c, b, b, c, d); }
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('aL', new THREE.Float32BufferAttribute(lay, 1)); g.setIndex(idx);
+  const m = new THREE.ShaderMaterial({
+    uniforms: { uTex: { value: atmCloudTex() }, uLit: { value: new THREE.Color(1, 1, 1) }, uShade: { value: new THREE.Color(0.6, 0.62, 0.68) }, uFogC: { value: new THREE.Color() }, uA: { value: 0.95 }, uCov: { value: 0.5 }, uFade: { value: new THREE.Vector2(9000, 20000) }, uOff: { value: new THREE.Vector2() }, uScale: { value: 1 / 5200 }, uCurv: { value: 0 }, uC0: { value: 400 } },
+    vertexShader: ATM_CLOUD_VS, fragmentShader: ATM_CLOUD_FS, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  });
+  const mesh = new THREE.Mesh(g, m); mesh.frustumCulled = false; mesh.renderOrder = 3; return mesh;
+}
+
+// ---------------------------------------------------------------------
+//  Plasma de reentrada: onda de choque (paraboloide) + brilho na proa
+// ---------------------------------------------------------------------
+const ATM_PL_VS = `varying vec3 vN;varying vec3 vV;varying vec3 vP;void main(){vec4 wp=modelMatrix*vec4(position,1.0);vN=normalize(mat3(modelMatrix)*normal);vV=normalize(cameraPosition-wp.xyz);vP=position;gl_Position=projectionMatrix*viewMatrix*wp;}`;
+const ATM_PL_FS = `uniform float uT;uniform float uA;varying vec3 vN;varying vec3 vV;varying vec3 vP;
+void main(){float along=clamp((vP.z+0.55)/2.0,0.0,1.0);float fr=pow(1.0-abs(dot(normalize(vN),normalize(vV))),2.0);
+float ang=atan(vP.y,vP.x);float fl=0.75+0.25*sin(vP.z*11.0-uT*38.0+sin(ang*3.0+uT*5.0)*1.5);
+float st=0.55+0.45*sin(ang*13.0+sin(uT*2.1+vP.z*2.0)*0.6);
+vec3 c=mix(vec3(1.0,0.9,0.7),vec3(1.0,0.45,0.12),smoothstep(0.0,0.35,along));c=mix(c,vec3(0.8,0.12,0.04),smoothstep(0.5,1.0,along));
+float a=(0.16+fr*1.7)*fl*mix(1.0,st,smoothstep(0.1,0.6,along))*smoothstep(1.0,0.72,along)*uA;
+gl_FragColor=vec4(c*a,1.0);}`;
+const ATM_PL_GEO = (() => {
+  const pts = []; for (let i = 0; i <= 12; i++) { const r = i / 12 * 1.45; pts.push(new THREE.Vector2(r, -0.55 + r * r * 0.95)); }
+  return new THREE.LatheGeometry(pts, 32).rotateX(Math.PI / 2);
+})();
+function atmPlasma() {
+  const g = new THREE.Group();
+  const m = new THREE.Mesh(ATM_PL_GEO, new THREE.ShaderMaterial({ uniforms: { uT: { value: 0 }, uA: { value: 0 } }, vertexShader: ATM_PL_VS, fragmentShader: ATM_PL_FS, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }));
+  m.renderOrder = 7; g.add(m);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: GLOW, color: 0xff7a30, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
+  s.renderOrder = 7; g.add(s); g.userData = { m, s }; g.visible = false; return g;
+}
+
+// =====================================================================
+//  ESTADO DA ATMOSFERA (preparação, transição, ponte visual)
+// =====================================================================
+const Atm = {
+  prep: null, x: null, keepTouch: 0, envs: { space: null, surface: null }, camB: new THREE.PerspectiveCamera(70, 1, 0.5, 60000),
+  warmRT: null, warmPost: false, heat: 0,
+  // ---------- referencial: espaço ⇄ superfície ----------
+  // link = { C, R, u0, Q (espaço→superfície no ponto u0), Qi, X (x,z da troca), gref (chão de referência), Rc }
+  surfaceToSpace(L, P, out, minR) {
+    const dx = P.x - L.X.x, dz = P.z - L.X.z, D = Math.hypot(dx, dz), h = Math.max(0, P.y - L.gref);
+    const r = Math.max(minR || 0, atmRatio(h)), th = D / L.Rc;
+    if (D > 1e-3) { _ta.set(dx / D, 0, dz / D).applyQuaternion(L.Qi); _tb.copy(L.u0).multiplyScalar(Math.cos(th)).addScaledVector(_ta, Math.sin(th)); }
+    else _tb.copy(L.u0);
+    return out.copy(L.C).addScaledVector(_tb, r * L.R);
+  },
+  spaceToSurface(L, S, out) {
+    _ta.subVectors(S, L.C); const d = _ta.length(); _ta.divideScalar(d);
+    const c = clamp(_ta.dot(L.u0), -1, 1), th = Math.acos(c);
+    _tb.copy(_ta).addScaledVector(L.u0, -c); const tl = _tb.length();
+    out.set(L.X.x, L.gref + atmAlt(Math.max(1, d / L.R)), L.X.z);
+    if (tl > 1e-6) { _tb.divideScalar(tl).applyQuaternion(L.Q); out.x += _tb.x * th * L.Rc; out.z += _tb.z * th * L.Rc; }
+    return out;
+  },
+  // rotação espaço→superfície na posição espacial S (transporte paralelo a partir de u0)
+  rotAt(L, S, out) { _ta.subVectors(S, L.C).normalize(); _tq3.setFromUnitVectors(L.u0, _ta).invert(); return out.copy(L.Q).multiply(_tq3); },
+  // ---------- preparação da superfície durante a aproximação ----------
+  prepTarget(sp) {
+    const s = sp.player; if (sp.autoLand) return sp.autoLand;
+    let best = null, bd = ATM.PREP; for (const p of sp.planets) { const d = p.pos.distanceTo(s.pos) / p.radius; if (d < bd) { bd = d; best = p; } }
+    return best;
+  },
+  reusable(S, p) { return !!(S._atmReuse && S.planet && S.planet.seed === p.seed && S.pi === p.idx && S.gi === G.d.g && S.si === G.d.s); },
+  prepTick(sp) {
+    if (this.x) return;
+    const p = this.prepTarget(sp); if (!p) return;
+    const S = G.surface, key = p.seed + ':' + p.idx;
+    if (this.prepFail === key) return;
+    let P = this.prep;
+    if (!P || P.key !== key) P = this.prep = { key, p, step: 0, t: 0 };
+    P.t += 1;
+    try {
+      switch (P.step) {
+        case 0: atmCloudTex(); atmStarGeo(); P.step = 1; break; // ~poucos ms, num quadro só
+        case 1: if (!this.reusable(S, p)) this.lazyLoad(S, p); P.step = 2; break;
+        case 2: {
+          const A = S.atm, X = this.arrival(S); A.far.follow(X.x, X.z); A.far.tick(S, 2000);
+          if (A.far.done()) { // um chunk de verdade (com flora) sob a chegada, para os materiais dele já irem compilados
+            const cx = Math.floor(X.x / S.CH), cz = Math.floor(X.z / S.CH), k = cx + ',' + cz;
+            if (!S.chunks.has(k)) { const ch = S.buildChunk(cx, cz); S.chunks.set(k, ch); if (S.addFlora) S.addFlora(ch); }
+            A.far.updateMask(S, X.x, X.z); P.step = 3;
+          }
+          break;
+        }
+        case 3: this.plasma(S, null, 0); this.plasma(sp, null, 0); this.flashLights();
+          this.warm = this.warmJobs(S.scene, sp.scene, 'down'); this.warmPost = true; P.step = 4; break;
+        case 4: if (this.warmTick(1)) { P.step = 5; P.ready = true; } break;
+      }
+    } catch (e) { console.error('[atmosfera] preparo falhou', e); this.prepFail = key; this.prep = null; }
+  },
+  ready(p) { const P = this.prep; return !!(P && P.ready && P.key === p.seed + ':' + p.idx && G.surface.planet && G.surface.planet.seed === p.seed); },
+  forceReady(sp, p) { let n = 0; while (!this.ready(p) && n++ < 400) { if (this.prep && this.prep.step === 2) G.surface.atm.far.tick(G.surface, 1e9); if (this.prep && this.prep.step === 4) this.warmTick(99); this.prepTick(sp); } },
+  // ---------- aquecimento de shaders ----------
+  // three.js põe a contagem de luzes na chave de todo programa: as duas luzes de flash do FX ficam numa
+  // cena e um par de luzes "mudas" fica na outra, para nenhuma cena mudar de contagem na troca
+  flashLights() {
+    if (!this.dummies) this.dummies = [0, 1].map(() => { const l = new THREE.PointLight(0xffaa55, 0, 1, 2); l.position.set(0, -1e5, 0); return l; });
+    const fs = FX.lights[0].parent;
+    for (const m of [G.space, G.surface]) if (m && m.scene !== fs) { for (const l of this.dummies) if (l.parent !== m.scene) m.scene.add(l); }
+  },
+  warmJob(scene, rt) { return { scene, rt, list: null, i: 0 }; },
+  // quais variantes compilar: o Post com bloom desenha tudo num alvo HDR (só variante de alvo); o Post simples desenha na
+  // tela e só mistura em alvos; o Post sem suporte a alvo desenha direto (só variante de tela)
+  postPath() { if (typeof Post.supported !== 'function') return 'both'; return Post.supported() && !Post.off ? 'rt' : 'screen'; },
+  warmJobs(surf, space, dir) {
+    const k = this.postPath(), J = [];
+    if (k === 'screen') J.push(this.warmJob(dir === 'down' ? surf : space, false));
+    else { if (k === 'both' && dir === 'down') J.push(this.warmJob(surf, false)); J.push(this.warmJob(surf, true), this.warmJob(space, true)); }
+    return J;
+  },
+  // chave aproximada do programa (materiais iguais em tudo que muda o shader contam uma vez só)
+  progKey(o) {
+    const m = o.material;
+    return [m.type, m.isShaderMaterial ? m.vertexShader.length + ':' + m.fragmentShader.length + ':' + JSON.stringify(m.defines || {}) : '', m.customProgramCacheKey ? m.customProgramCacheKey() : '',
+      !!m.map, !!m.vertexColors, !!m.flatShading, !!m.envMap, !!m.emissiveMap, !!m.normalMap, !!m.alphaMap, m.side, m.fog, m.blending, m.transparent, !!m.sizeAttenuation, o.isInstancedMesh ? 'I' + !!o.instanceColor : '', o.isSprite ? 'S' : '', o.isPoints ? 'P' : ''].join('|');
+  },
+  // desenha poucos materiais novos por quadro num alvo minúsculo (ou 1 pixel da tela): o driver compila aos poucos;
+  // com KHR_parallel_shader_compile, compila tudo de uma vez em segundo plano
+  warmTick(maxNew, maxDraws = 8) {
+    const W = this.warm; if (!W || !W.length) return true;
+    const J = W[0], progs = renderer.info.programs;
+    if (!J.list) {
+      J.list = []; const seen = new Set();
+      J.scene.traverse(o => { const m = o.material; if (!m || Array.isArray(m) || !(o.isMesh || o.isPoints || o.isSprite || o.isLine)) return; const key = this.progKey(o); if (!seen.has(key)) { seen.add(key); J.list.push(o); } });
+      const pr = o => (o.renderOrder < 0 || o.frustumCulled === false ? 0 : 1) + (o.isSprite ? 1 : 0); J.list.sort((a, b) => pr(a) - pr(b));
+      if (this.parallel()) { this.compileAll(J.scene, J.rt); J.i = J.list.length; }
+    }
+    let made = 0, draws = 0;
+    while (J.i < J.list.length && made < maxNew && draws < maxDraws) { // desenhar um material já compilado é barato: segue até compilar um novo
+      const n0 = progs ? progs.length : 0; this.warmDraw(J.scene, J.rt, [J.list[J.i++]]); draws++;
+      if (!progs || progs.length !== n0) made++;
+    }
+    if (J.i >= J.list.length) W.shift();
+    return !W.length;
+  },
+  parallel() { return !!(renderer.compileAsync && renderer.extensions && renderer.extensions.has && renderer.extensions.has('KHR_parallel_shader_compile')); },
+  compileAll(scene, rt) {
+    try { if (rt) renderer.setRenderTarget(this.warmTarget()); renderer.compileAsync(scene, camera).catch(() => { }); }
+    finally { if (rt) renderer.setRenderTarget(null); }
+  },
+  warmTarget() { return this.warmRT || (this.warmRT = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType })); },
+  warmDraw(scene, rt, objs) {
+    const saved = [], on = new Set();
+    for (const o of objs) for (let a = o; a; a = a.parent) on.add(a);
+    scene.traverse(o => { if (o === scene) return; saved.push(o, o.visible, o.frustumCulled); o.visible = on.has(o) || o.isLight; o.frustumCulled = false; });
+    const cam = this.camB; cam.position.set(0, 0, 0); cam.near = 0.5; cam.far = 1e6; cam.updateProjectionMatrix(); cam.updateMatrixWorld();
+    try {
+      if (rt) renderer.setRenderTarget(this.warmTarget()); else { renderer.setScissorTest(true); renderer.setScissor(0, 0, 1, 1); }
+      renderer.render(scene, cam);
+    } catch (e) { console.error('[atmosfera] aquecimento', e); }
+    finally {
+      if (rt) renderer.setRenderTarget(null); else renderer.setScissorTest(false);
+      for (let i = 0; i < saved.length; i += 3) { saved[i].visible = saved[i + 1]; saved[i].frustumCulled = saved[i + 2]; }
+    }
+  },
+  arrival(S) { return _te.set(S.landing.x, 0, S.landing.z + ATM.ARR); },
+  // carrega a superfície sem roubar câmera/partículas do espaço; o evento surface:load sai aqui mesmo, com G.mode = superfície
+  // (como no fluxo original), e o custo dos ouvintes fica na aproximação, não no quadro da troca
+  lazyLoad(S, p) {
+    const fa = FX.attach, mode = G.mode;
+    FX.attach = () => { }; S._atmLazy = true; G.mode = S;
+    try { S.load(G.d.g, G.d.s, p.idx, { prep: true }); }
+    finally { FX.attach = fa; S._atmLazy = false; G.mode = mode; mode.scene.add(camera); }
+    S._atmReuse = true;
+  },
+  // ---------- troca de cena ----------
+  touchKeep() {
+    if (!Touch._atmWrap) { const ra = Touch.resetAll; Touch.resetAll = function () { if (Atm.keepTouch > 0) return; return ra.call(this); }; Touch._atmWrap = true; }
+    this.keepTouch = 1;
+  },
+  copyShip(a, b) {
+    b.hull = clamp(a.hull / a.maxHull, 0, 1) * b.maxHull; b.shield = clamp(a.shield / Math.max(1, a.maxShield), 0, 1) * b.maxShield;
+    b.energy = Math.min(a.energy, b.st.energy); b.missiles = a.missiles; b.throttle = a.throttle; b.assist = a.assist; b.angVel.copy(a.angVel);
+    b.bank = a.bank; b.visual.rotation.z = a.visual.rotation.z; b.lastHit = a.lastHit; b.ctrl.boost = a.ctrl.boost; b.boosting = a.boosting; b.target = null;
+  },
+  moveFX(scene, Rq, a, b) { // leva as partículas para a outra cena: p' = b + Rq·(p − a)
+    for (const Pt of [FX.add, FX.smoke]) {
+      const p = Pt.p, v = Pt.v, L = Pt.life;
+      for (let i = 0; i < Pt.max; i++) {
+        if (L[i] <= 0) continue; const k = i * 3;
+        _ta.set(p[k] - a.x, p[k + 1] - a.y, p[k + 2] - a.z).applyQuaternion(Rq).add(b); p[k] = _ta.x; p[k + 1] = _ta.y; p[k + 2] = _ta.z;
+        _ta.set(v[k], v[k + 1], v[k + 2]).applyQuaternion(Rq); v[k] = _ta.x; v[k + 1] = _ta.y; v[k + 2] = _ta.z;
+      }
+      Pt.dirty = true; scene.add(Pt.obj);
+    }
+    const old = FX.lights[0].parent;
+    for (const o of FX.rings.concat(FX.lights)) { o.position.sub(a).applyQuaternion(Rq).add(b); scene.add(o); }
+    FX.scene = scene; if (old && old !== scene && this.dummies) for (const l of this.dummies) old.add(l);
+    this.flashLights();
+  },
+  proxies() {
+    if (!this.px) this.px = [FX.add.obj, FX.smoke.obj].map(o => { const q = new THREE.Points(o.geometry, o.material); q.frustumCulled = false; q.renderOrder = o.renderOrder; return q; });
+    return this.px;
+  },
+  begin(dir, master, slave, link, R0) {
+    this.x = { dir, t: 0, dur: ATM.XF, master, slave, link, Rms: new Q4().copy(R0) };
+    for (const q of this.proxies()) slave.scene.add(q);
+    this.touchKeep();
+  },
+  // descida: espaço (1,2 R) → superfície (3 km)
+  descend(sp, e) {
+    const S = G.surface, p = e.p, s = sp.player, idx = p.idx;
+    G.syncShip(); sp.updateCamera(0, false);
+    // referencial: u0 = vertical local; a proa (ou o "alto" da nave, se ela mergulha reto) aponta para a zona de pouso (−Z)
+    const C = p.pos, d = s.pos.distanceTo(C), u0 = new V3().subVectors(s.pos, C).divideScalar(d);
+    s.fwd(_ta); _tb.copy(_ta).addScaledVector(u0, -_ta.dot(u0));
+    if (_tb.lengthSq() < 0.06) { s.up(_ta); if (_ta.dot(u0) > 0.2) s.up(_ta).negate(); _tb.copy(_ta).addScaledVector(u0, -_ta.dot(u0)); } // mergulho reto: o "alto" da tela vira a proa
+    if (_tb.lengthSq() < 1e-6) _tb.set(1, 0, 0).addScaledVector(u0, -u0.x);
+    _tb.normalize(); _tc.copy(_tb).negate(); _td.crossVectors(u0, _tc); // base: X = Y×Z, Y = u0, Z = −proa
+    _tm.makeBasis(_td, u0, _tc); const Qi = new Q4().setFromRotationMatrix(_tm), Q = Qi.clone().invert();
+    const X = this.arrival(S).clone(), gref = Math.max(S.groundAt(X.x, X.z), S.hasWater ? S.sea : -1e9);
+    const h0 = atmAlt(d / p.radius), link = { C: C.clone(), R: p.radius, u0, Q, Qi, X, gref, Rc: atmRc(h0) };
+    // nave da superfície herda tudo da nave do espaço
+    if (!S.ship || !S.ship.alive || S.ship.root.parent !== S.scene || S.ship.type !== G.ship().type || S.ship.name !== G.ship().name) {
+      if (S.ship) S.ship.dispose(); S.ship = S.player = G.makePlayerShip(); S.scene.add(S.ship.root);
+    }
+    const ms = S.ship; this.copyShip(s, ms); ms.physics = atmShipPhysics;
+    ms.pos.set(X.x, gref + h0, X.z); ms.quat.copy(Q).multiply(s.quat); ms.vel.copy(s.vel).applyQuaternion(Q); ms.angVel.copy(s.angVel);
+    S.camQ.copy(Q).multiply(sp.camQ); S.camPos.copy(sp.camPos).sub(s.pos).applyQuaternion(Q).add(ms.pos);
+    S.vc.x = sp.vc.x; S.vc.y = sp.vc.y; S.onFoot = false; S.viewmodel.visible = false; S.autoClimb = false; S.autoDescend = !!sp.autoLand; S.exitT = null;
+    S.entryT = 2.8; S.entryHeat = Math.max(0.55, this.heat); S.pcx = S.pcz = null;
+    // sol da superfície na mesma direção da estrela vista dali
+    _ta.copy(C).negate().normalize().applyQuaternion(Q); const el = clamp(Math.asin(clamp(_ta.y, -1, 1)), 0.3, 1.15), hl = Math.hypot(_ta.x, _ta.z);
+    if (hl > 1e-3) { S.sunDir.set(_ta.x / hl * Math.cos(el), Math.sin(el), _ta.z / hl * Math.cos(el)); const A = S.atm; if (A && A.sun) A.sun.position.copy(S.sunDir).multiplyScalar(100); }
+    // câmera e partículas vão para a cena da superfície
+    this.moveFX(S.scene, Q, s.pos, ms.pos); S.scene.add(camera);
+    camera.position.copy(S.camPos); camera.quaternion.copy(S.camQ);
+    const fov = camera.fov;
+    S.load = function () { }; // já carregada durante a aproximação
+    try { G.enterSurface(idx, { entry: true, live: true, speed: s.vel.length() }); } finally { delete S.load; }
+    camera.fov = fov; camera.updateProjectionMatrix();
+    sp.entry = null; sp.autoLand = null; Sfx.rumble(0.8);
+    this.begin('down', S, sp, link, Qi); if (S.atm) S.atm.warmed = true;
+    this.surfVis(S, camera.position, 0, true);
+    G.save();
+  },
+  // subida: superfície (3,2 km) → espaço (≈1,23 R), retomando a cena do espaço já carregada
+  ascend(S) {
+    const sp = G.space, s = S.ship, pl = sp.planets && sp.planets[S.pi];
+    G.syncShip(); SpaceMode.prototype.updateCamera.call(S, 0, false);
+    const gref = Math.max(S.groundAt(s.pos.x, s.pos.z), S.hasWater ? S.sea : -1e9), h = s.pos.y - gref, speed = s.vel.length();
+    const fov = camera.fov, arr = { type: 'planet', idx: S.pi, speed, live: true };
+    const same = !!(pl && sp.gi === G.d.g && sp.si === G.d.s && sp.player && sp.sky);
+    sp.load = function (gi, si, a) {
+      if (same) { this.scene.add(camera); this.replacePlayer(a); this.entry = null; this.autoLand = null; this.jump = null; this.cruise = false; Bus.emit('space:resume', this, a); }
+      else Object.getPrototypeOf(this).load.call(this, gi, si, a);
+    };
+    try { G.enterSpace(arr); } finally { delete sp.load; }
+    camera.fov = fov; camera.updateProjectionMatrix();
+    const p = sp.planets[S.pi], C = p.pos, R = p.radius;
+    // ponto de saída: onde a estrela está na mesma elevação do sol da superfície (luz coerente)
+    const star = _ta.copy(C).negate().normalize(), el = Math.asin(clamp(S.sunDir.y, -1, 1));
+    _tb.set(0, 1, 0); if (Math.abs(star.y) > 0.9) _tb.set(1, 0, 0); _tc.crossVectors(star, _tb).normalize().applyAxisAngle(star, rand(0, TAU));
+    const u0 = star.clone().applyAxisAngle(_tc, Math.PI / 2 - el).normalize();
+    _tb.copy(star).addScaledVector(u0, -star.dot(u0)); if (_tb.lengthSq() < 1e-6) _tb.copy(_tc); _tb.normalize(); // direção da estrela no plano local
+    _td.set(S.sunDir.x, 0, S.sunDir.z); if (_td.lengthSq() < 1e-6) _td.set(0, 0, -1); _td.normalize();
+    _tm.makeBasis(_tc.crossVectors(u0, _tb), u0, _tb); _tm2.makeBasis(_ta.crossVectors(AX_Y, _td), AX_Y, _td);
+    _tq.setFromRotationMatrix(_tm); _tq2.setFromRotationMatrix(_tm2);
+    const Q = _tq2.clone().multiply(_tq.clone().invert()), Qi = Q.clone().invert(); // espaço→superfície
+    const link = { C: C.clone(), R, u0, Q, Qi, X: new V3(s.pos.x, 0, s.pos.z), gref, Rc: atmRc(h) };
+    const ns = sp.player; this.copyShip(s, ns);
+    ns.pos.copy(C).addScaledVector(u0, atmRatio(h) * R); ns.quat.copy(Qi).multiply(s.quat); ns.vel.copy(s.vel).applyQuaternion(Qi); ns.throttle = Math.max(ns.throttle, 0.6);
+    sp.camQ.copy(Qi).multiply(S.camQ); sp.camPos.copy(S.camPos).sub(s.pos).applyQuaternion(Qi).add(ns.pos);
+    sp.vc.x = S.vc.x; sp.vc.y = S.vc.y;
+    this.moveFX(sp.scene, Qi, s.pos, ns.pos);
+    camera.position.copy(sp.camPos); camera.quaternion.copy(sp.camQ);
+    S.autoClimb = false; S.autoDescend = false; S.entryT = 0; S.entry = null; S._atmReuse = true;
+    this.begin('up', sp, S, link, Q);
+    G.msg('Rompendo a atmosfera…', 'info');
+    if (this.prep && this.prep.key === p.seed + ':' + p.idx) this.prep.ready = false, this.prep.step = 2;
+  },
+  // ---------- quadro a quadro ----------
+  frame(dt, st) {
+    if (this.keepTouch > 0) this.keepTouch--;
+    const x = this.x; if (!x) return;
+    if (G.mode !== x.master || st === 'title') { this.end(); return; }
+    if (st === 'space' || st === 'surface' || st === 'dead') x.t += dt / x.dur;
+    this.updateSlave(x, dt);
+    if (x.t >= 1) { const up = x.dir === 'up'; this.end(); if (up) { G.msg('Órbita alcançada.', 'info'); G.save(); } }
+  },
+  updateSlave(x, dt) {
+    const L = x.link, cB = this.camB;
+    if (x.dir === 'down') { // mestre: superfície; escrava: espaço
+      const S = x.master, sp = x.slave, ms = S.ship, ss = sp.player; if (!ms || !ss) return;
+      this.surfaceToSpace(L, ms.pos, ss.pos, 1.17);
+      this.rotAt(L, ss.pos, _tq2).invert(); x.Rms.copy(_tq2); // superfície → espaço
+      ss.quat.copy(_tq2).multiply(ms.quat); ss.vel.copy(ms.vel).applyQuaternion(_tq2); this.mirror(ms, ss);
+      this.slaveCam(x, ms.pos, ss.pos, 0.5, 60000);
+      sp.sky.position.copy(cB.position); sp.fill.position.set(0.5, 0.9, 1).applyQuaternion(cB.quaternion).add(cB.position); sp.fill.target.position.copy(cB.position);
+      sp.dust.material.uniforms.uCam.value.copy(cB.position);
+      this.plasma(sp, ss, this.heat);
+    } else { // mestre: espaço; escrava: superfície
+      const sp = x.master, S = x.slave, ms = sp.player, ss = S.ship; if (!ms || !ss) return;
+      this.spaceToSurface(L, ms.pos, ss.pos);
+      this.rotAt(L, ms.pos, _tq2); x.Rms.copy(_tq2); // espaço → superfície
+      ss.quat.copy(_tq2).multiply(ms.quat); ss.vel.copy(ms.vel).applyQuaternion(_tq2); this.mirror(ms, ss);
+      const h = ss.pos.y - L.gref;
+      this.slaveCam(x, ms.pos, ss.pos, clamp(h * 0.0012, 0.5, 8), 60000);
+      S.skyDome.position.copy(cB.position); S.dust.material.uniforms.uCam.value.copy(cB.position);
+      this.surfVis(S, cB.position, dt, false);
+    }
+  },
+  mirror(a, b) {
+    b.visual.rotation.z = a.visual.rotation.z;
+    if (a.glows.length === b.glows.length) for (let i = 0; i < a.glows.length; i++) b.glows[i].scale.copy(a.glows[i].scale);
+  },
+  slaveCam(x, mPos, sPos, near, far) {
+    const cB = this.camB, R = x.Rms;
+    cB.position.copy(camera.position).sub(mPos).applyQuaternion(R).add(sPos); cB.quaternion.copy(R).multiply(camera.quaternion);
+    cB.fov = camera.fov; cB.aspect = camera.aspect; cB.near = near; cB.far = far; cB.updateProjectionMatrix(); cB.updateMatrixWorld();
+    for (const q of this.px) { q.quaternion.copy(R); q.position.copy(mPos).applyQuaternion(R).negate().add(sPos); }
+  },
+  end() {
+    const x = this.x; if (!x) return; this.x = null;
+    for (const q of this.px || []) q.removeFromParent();
+    const pl = x.slave.atmPlasma; if (pl) pl.visible = false;
+  },
+  render() {
+    const x = this.x, t = x.t * x.t * (3 - 2 * x.t);
+    Post.renderBlend(x.slave.scene, this.camB, x.master.scene, camera, clamp(t, 0, 1));
+  },
+  // ---------- plasma ----------
+  plasma(mode, ship, heat) {
+    let g = mode.atmPlasma; if (!g) g = mode.atmPlasma = atmPlasma();
+    if (g.parent !== mode.scene) mode.scene.add(g);
+    if (heat < 0.01 || !ship || !ship.alive) { g.visible = false; return g; }
+    g.visible = true; const r = ship.radius, sp = ship.vel.length();
+    if (sp > 1) _ta.copy(ship.vel).divideScalar(sp); else ship.fwd(_ta);
+    g.position.copy(ship.pos).addScaledVector(_ta, r * 0.75); g.quaternion.setFromUnitVectors(_tb.set(0, 0, -1), _ta);
+    g.scale.setScalar(r * 1.15);
+    const U = g.userData.m.material.uniforms; U.uT.value = G.time; U.uA.value = heat * (0.75 + Math.random() * 0.25);
+    g.userData.s.material.opacity = Math.min(0.8, heat * 0.9); g.userData.s.scale.setScalar(1.7 * (0.8 + heat * 0.4)); g.userData.s.position.set(0, 0, -0.45);
+  },
+  sparks(ship, heat, n) { // línguas de plasma na borda da bainha: vivem pouco e somem antes de chegar à câmera
+    const r = ship.radius, sp = Math.max(1, ship.vel.length()); _ta.copy(ship.vel).divideScalar(sp);
+    if (ship.vel.lengthSq() < 1) ship.fwd(_ta);
+    for (let i = 0; i < n; i++) {
+      randDir(_tb); _tb.addScaledVector(_ta, -_tb.dot(_ta)).normalize();
+      const rr = r * rand(0.95, 1.5); _tc.copy(ship.pos).addScaledVector(_ta, r * rand(0.1, 0.7)).addScaledVector(_tb, rr);
+      const back = rand(45, 80), out = rand(4, 12), c = Math.random() < 0.3 ? COL.fire[0] : COL.fire[1 + (i & 1)];
+      FX.add.emit(_tc.x, _tc.y, _tc.z, ship.vel.x - _ta.x * back + _tb.x * out, ship.vel.y - _ta.y * back + _tb.y * out, ship.vel.z - _ta.z * back + _tb.z * out, c, r * rand(0.16, 0.32) * (0.6 + heat), rand(0.1, 0.2), 1.2, 0.2);
+    }
+    if (Math.random() < heat * 0.5) { randDir(_tb).multiplyScalar(r * 0.6); _tc.copy(ship.pos).addScaledVector(_ta, -r * 1.2).add(_tb); FX.smoke.emit(_tc.x, _tc.y, _tc.z, ship.vel.x * 0.92, ship.vel.y * 0.92, ship.vel.z * 0.92, COL.smoke, r * rand(0.5, 0.9), rand(0.5, 0.9), 2.2, 0.5, 0, 0.3 * heat); }
+  },
+  // ---------- ponte visual na superfície (céu, névoa, estrelas, nuvens, terreno distante) ----------
+  setupSurface(S, opts) {
+    const A = S.atm || (S.atm = { far: new AtmFar(), clouds: atmClouds(), stars: null, sky: atmSkyMat(), sun: null, dustA: 0.5, cloudY: 0, cin: 0, h: 0, warmed: false });
+    if (!A.stars) { A.stars = new THREE.Points(atmStarGeo(), new THREE.PointsMaterial({ size: 1.9, sizeAttenuation: false, vertexColors: true, fog: false, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false })); A.stars.renderOrder = -9; A.stars.frustumCulled = false; }
+    const old = S.skyDome.material, U = A.sky.uniforms;
+    U.top.value.copy(S.C.sky); U.hor.value.copy(S.C.hor); U.sunDir.value = S.sunDir; if (old.uniforms && old.uniforms.sunC) U.sunC.value.copy(old.uniforms.sunC.value);
+    if (old !== A.sky) { S.skyDome.material = A.sky; old.dispose(); }
+    A.sun = S.scene.children.find(o => o.isDirectionalLight) || null;
+    A.far.reset(S); S.scene.add(A.stars);
+    if (S.water) { // a água vira um plano de 40 km que acompanha a curvatura (sem quadrado de água diferente visto do alto)
+      if (!this.waterGeo) this.waterGeo = new THREE.PlaneGeometry(40000, 40000, 80, 80).rotateX(-Math.PI / 2);
+      S.water.geometry.dispose(); S.water.geometry = this.waterGeo; S.water.frustumCulled = false;
+      const wm = S.water.material, sh0 = A.far.shared;
+      wm.onBeforeCompile = sh => {
+        sh.uniforms.uCurv = sh0.uCurv; sh.uniforms.uC0 = sh0.uC0;
+        sh.vertexShader = 'uniform float uCurv;uniform float uC0;\n' + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvec4 ww0=modelMatrix*vec4(transformed,1.0);vec2 wdd=ww0.xz-cameraPosition.xz;float wdl=max(length(wdd)-uC0,0.0);transformed.y-=wdl*wdl*uCurv;');
+      };
+      wm.customProgramCacheKey = () => 'atmWater1'; wm.needsUpdate = true;
+    }
+    const B = S.B, cl = A.clouds, cu = cl.material.uniforms; cl.visible = !!B.clouds; S.scene.add(cl);
+    A.cloudY = (S.hasWater ? Math.max(S.sea, 0) : 0) + ATM.CLOUD;
+    cu.uCov.value = { selva: 0.53, oceano: 0.55, gelo: 0.6, exotico: 0.56 }[S.planet.biome] ?? 0.56;
+    cu.uLit.value.setRGB(1, 1, 1).lerp(S.C.hor, S.planet.biome === 'exotico' ? 0.35 : 0.08);
+    cu.uShade.value.copy(S.C.hor).multiplyScalar(0.62).lerp(_tcol.setRGB(0.55, 0.57, 0.62), 0.5);
+    cu.uOff.value.set((S.planet.seed % 977) / 977, (S.planet.seed % 613) / 613);
+    A.dustA = S.dust.material.uniforms.uA.value; A.warmed = false; A.cin = 0;
+    S.autoDescend = false; S.entryHeat = 0; S.entry = null;
+    if (opts.entry && !opts.live) { // entrada direta sem transição (reserva): alto e mergulhando rumo à zona de pouso
+      const X = this.arrival(S), g = Math.max(S.groundAt(X.x, X.z), S.hasWater ? S.sea : -1e9), s = S.ship;
+      s.pos.set(X.x, g + ATM.H0, X.z); s.quat.setFromEuler(_e1.set(-0.5, 0, 0)); s.fwd(s.vel).multiplyScalar(clamp(opts.speed || 120, 80, 260));
+      S.camQ.copy(s.quat); S.camPos.copy(s.pos); S.entryT = 2.4; S.entryHeat = 0.6;
+    }
+    if (!S._atmLazy) { const P = S.playerPos(); A.far.follow(P.x, P.z); A.far.tick(S, 1e9); A.far.updateMask(S, P.x, P.z); }
+  },
+  cloudAt(S, cp) {
+    const A = S.atm; if (!A.clouds.visible || !_atmCloudData) return 0;
+    const dy = cp.y - (A.cloudY + 85); if (Math.abs(dy) > 150) return 0;
+    const cu = A.clouds.material.uniforms, sc = cu.uScale.value * 1.07;
+    const u = cp.x * sc + cu.uOff.value.x + 0.31, v = cp.z * sc + cu.uOff.value.y + 0.17;
+    const n = atmTexAt(u, v) * 0.72 + atmTexAt(u * 3.7 + 0.37, v * 3.7 + 0.37) * 0.28, cov = cu.uCov.value + 0.04;
+    return smooth(cov, cov + 0.16, n) * (1 - smooth(70, 150, Math.abs(dy)));
+  },
+  surfVis(S, cp, dt, master) {
+    const A = S.atm; if (!A) return;
+    const gh = Math.max(S.groundAt(cp.x, cp.z), S.hasWater ? S.sea : -1e9), h = Math.max(0, cp.y - gh); A.h = h;
+    const Rc = atmRc(Math.max(h, 1)), curv = 1 / (2 * Rc), c0 = (S.view + 1.5) * S.CH;
+    A.far.shared.uCurv.value = curv; A.far.shared.uC0.value = c0;
+    const cu = A.clouds.material.uniforms; cu.uCurv.value = curv; cu.uC0.value = c0;
+    // céu: azul do bioma embaixo, quase preto com uma faixa luminosa no horizonte no alto
+    const ks = smooth(700, 3000, h), U = A.sky.uniforms;
+    U.top.value.copy(S.C.sky).lerp(ATM_SPACE, ks); U.uSpace.value = ks; U.uDip.value = Math.sin(Math.min(1.3, Math.acos(Rc / (Rc + h))));
+    const sk = Math.pow(smooth(1000, 2900, h), 1.3); A.stars.visible = sk > 0.01; A.stars.material.color.setScalar(sk); A.stars.position.copy(cp);
+    // névoa: abre com a altitude; dentro de uma nuvem ela fecha (a nave continua visível)
+    const f = Math.pow(clamp((h - 25) / 2700, 0, 1), 0.7);
+    let far = S.fogFar + (30000 - S.fogFar) * f, near = lerp(S.fogNear, far * 0.05, Math.min(1, f * 3));
+    const cin = this.cloudAt(S, cp); A.cin = cin;
+    if (cin > 0) { far = lerp(far, 380, cin); near = lerp(near, 0, cin); }
+    const fog = S.scene.fog; fog.near = near; fog.far = far; fog.color.copy(S.C.hor).lerp(COL.white, cin * 0.45); S.scene.background.copy(fog.color);
+    if (master && !S.onFoot) {
+      const nr = h > 150 ? clamp(h * 0.0012, 0.1, 3.5) : 0.1, fr = Math.max(5000, far * 1.15);
+      if (camera.near !== nr || camera.far !== fr) { camera.near = nr; camera.far = fr; camera.updateProjectionMatrix(); }
+    }
+    if (A.clouds.visible) {
+      A.clouds.position.set(cp.x, A.cloudY, cp.z); cu.uOff.value.x += dt * 0.0016; cu.uOff.value.y += dt * 0.0007;
+      cu.uFade.value.set(lerp(6000, 14000, f), lerp(11000, 26000, f)); cu.uFogC.value.copy(S.C.hor);
+    }
+    S.dust.material.uniforms.uA.value = A.dustA * (1 - smooth(120, 500, h));
+    const P = master ? S.playerPos() : cp;
+    A.far.follow(cp.x, cp.z); A.far.updateMask(S, P.x, P.z); A.far.tick(S, QUALITY === 'alta' ? 900 : 650); A.far.vis(far);
+    // pré-compila as variantes de alvo de renderização antes de subir (evita engasgo na troca)
+    if (master && !A.warmed && h > 1400 && !S.onFoot && S.ship.vel.y > 0) { A.warmed = true; this.flashLights(); this.plasma(G.space, null, 0); this.warm = this.warmJobs(S.scene, G.space.scene, 'up'); this.warmPost = true; }
+    if (master && this.warm && this.warm.length && !this.x) this.warmTick(1);
+  },
+};
+
+// =====================================================================
+//  ENCAIXES NO NÚCLEO
+// =====================================================================
+// cada cena guarda seu próprio mapa de ambiente (a outra continua viva durante a troca)
+const _atmSpaceLoad = SpaceMode.prototype.load;
+SpaceMode.prototype.load = function (...a) {
+  _envRT = Atm.envs.space; G.surface && (G.surface._atmReuse = false);
+  try { return _atmSpaceLoad.apply(this, a); } finally { Atm.envs.space = _envRT; }
+};
+const _atmSurfLoad = SurfaceMode.prototype.load;
+SurfaceMode.prototype.load = function (gi, si, pi, opts = {}) {
+  _envRT = Atm.envs.surface; this._atmReuse = false;
+  try { _atmSurfLoad.call(this, gi, si, pi, opts); } finally { Atm.envs.surface = _envRT; }
+  Atm.setupSurface(this, opts);
+};
+// durante o preparo, os chunks são construídos depois, aos poucos (o terreno distante cobre)
+const _atmUpdChunks = SurfaceMode.prototype.updateChunks;
+SurfaceMode.prototype.updateChunks = function (px, pz, force) { if (this._atmLazy) { this.pcx = this.pcz = null; this.queue = []; return; } return _atmUpdChunks.call(this, px, pz, force); };
+const _atmBuildChunk = SurfaceMode.prototype.buildChunk, _atmDispChunk = SurfaceMode.prototype.disposeChunk;
+SurfaceMode.prototype.buildChunk = function (...a) { if (this.atm) this.atm.far.maskDirty = true; return _atmBuildChunk.apply(this, a); };
+SurfaceMode.prototype.disposeChunk = function (...a) { if (this.atm) this.atm.far.maskDirty = true; return _atmDispChunk.apply(this, a); };
+
+// física da nave na superfície: ar rarefeito no alto deixa voar mais rápido; piloto automático de descida
+function atmShipPhysics(dt, env) {
+  const S = G.surface;
+  if (S && S.ship === this && G.mode === S && !S.onFoot && env) {
+    const alt = this.pos.y - Math.max(S.groundAt(this.pos.x, this.pos.z), S.hasWater ? S.sea : -1e9);
+    const base = this.st.speed * env.speedMul, k = smooth(450, 2800, alt);
+    env.speedMul *= lerp(1, Math.max(2.4, 300 / Math.max(base, 1)), k);
+    if (S.autoDescend) Atm.autoDescend(S, this, alt);
+  }
+  return Object.getPrototypeOf(this).physics.call(this, dt, env);
+}
+Atm.autoDescend = function (S, s, alt) {
+  const cancel = hit('KeyS') || hit('KeyX') || hit('KeyL') || (Touch.enabled && Touch.stick.active) || (Input.locked && Math.hypot(Input.dx, Input.dy) > 30);
+  if (cancel) { Input.pressed.delete('KeyL'); S.autoDescend = false; G.msg('Descida automática cancelada. A nave é sua.', 'info'); return; }
+  const tx = S.landing.x - s.pos.x, tz = S.landing.z - s.pos.z, hd = Math.max(1, Math.hypot(tx, tz));
+  const want = hd > 500 ? -clamp((alt - 180) / hd, 0.08, 0.75) : clamp((170 - alt) / 220, -0.5, 0.25);
+  _td.set(tx / hd, want, tz / hd).normalize(); AI.prototype.steer.call({ s }, _td, 2);
+  s.throttle = alt > 700 ? 1 : 0.5; s.ctrl.boost = false;
+  if (alt < 300 && hd < 650) { S.autoDescend = false; s.throttle = 0.3; G.msg('Piloto automático: zona de pouso à vista. Controle devolvido, capitão.', 'good'); Sfx.ui(); }
+};
+// física da nave no espaço durante a reentrada: piloto automático e nivelamento suave das asas
+function atmSpacePhysics(dt, env) {
+  const sp = G.space;
+  if (sp && sp.player === this && G.mode === sp && sp.entry && this.alive) Atm.entrySteer(sp, this);
+  return Object.getPrototypeOf(this).physics.call(this, dt, env);
+}
+const _tf = new V3(), _tr = new V3(), _tu = new V3(), _tv = new V3();
+Atm.entrySteer = function (sp, s) {
+  const p = sp.entry.p; _tv.subVectors(s.pos, p.pos).normalize();
+  if (sp.autoLand) {
+    if (hit('KeyS') || hit('KeyX') || (Touch.enabled && Touch.stick.active) || (Input.locked && Math.hypot(Input.dx, Input.dy) > 30)) { sp.autoLand = null; G.msg('Piloto automático desligado. Mergulho manual.', 'info'); }
+    else { _tf.copy(_tv).negate(); AI.prototype.steer.call({ s }, _tf, 2); s.throttle = 1; s.ctrl.boost = s.energy > 40; }
+  }
+  // o ar "segura" a nave: a asa direita tende à horizontal local, sem brigar com quem está rolando (Q/E)
+  if (!key('KeyQ') && !key('KeyE')) {
+    s.right(_tr); s.up(_tu); s.fwd(_tf);
+    const phi = Math.atan2(_tr.dot(_tv), _tu.dot(_tv)), w = 1 - Math.abs(_tf.dot(_tv));
+    s.ctrl.roll = clamp(s.ctrl.roll - phi * 1.6 * w, -1, 1);
+  }
+};
+const _atmShipUpdate = SurfaceMode.prototype.shipUpdate;
+SurfaceMode.prototype.shipUpdate = function (dt) {
+  const s = this.ship; if (s && s.physics !== atmShipPhysics) s.physics = atmShipPhysics;
+  return _atmShipUpdate.call(this, dt);
+};
+// HUD: altitude em km no alto, prompt da descida automática, aviso de reentrada
+const _atmSurfHUD = SurfaceMode.prototype.updateHUD;
+SurfaceMode.prototype.updateHUD = function (dt) {
+  if (this.onFoot || !this.ship) return _atmSurfHUD.call(this, dt);
+  const H = HUD, sp = H.speed, pr = H.prompt, cm = H.cmsg, s = this.ship, self = this, alt = s.pos.y - Math.max(this.groundAt(s.pos.x, s.pos.z), this.hasWater ? this.sea : -1e9);
+  if (alt > 650) H.speed = function (v, u, m, thr) { return sp.call(H, v, u, `ALTA ATMOSFERA · ALT ${(alt / 1000).toFixed(1).replace('.', ',')} km`, thr); };
+  if (this.autoDescend) H.prompt = function () { return pr.call(H, 'Descida automática · [L] Assumir o controle'); };
+  H.cmsg = function (t) { return cm.call(H, self.entryT > 1.2 ? 'REENTRADA' : t); };
+  try { return _atmSurfHUD.call(this, dt); } finally { H.speed = sp; H.prompt = pr; H.cmsg = cm; }
+};
+
+// reentrada no espaço: plasma, tremor e troca contínua de cena
 SpaceMode.prototype.updateEntry = function (dt) {
-  const s = this.player; if (!s.alive) { Sfx.rumble(0); return; }
+  const s = this.player;
+  Atm.prepTick(this);
+  if (!s.alive) { if (this.entry) this.entry = null; Atm.heat = 0; Atm.plasma(this, s, 0); Sfx.rumble(0); return; }
   if (!this.entry) {
-    Sfx.rumble(0);
+    Atm.heat = Math.max(0, Atm.heat - dt * 2); Atm.plasma(this, s, Atm.x ? 0 : Atm.heat * 0.5);
+    if (Atm.heat <= 0 && !Atm.x) Sfx.rumble(0);
+    if (Atm.x) return;
     for (const p of this.planets) {
-      _v1.subVectors(s.pos, p.pos); const d = _v1.length();
-      if (d < p.radius * 1.3 && s.vel.dot(_v1) / d < -8) {
-        this.entry = { p, t: 0, dur: 2.4, abort: 0, col: '#' + planetColors(p).hor.getHexString() }; this.cruise = false; this.jump = null; this.autoLand = null;
+      _ta.subVectors(s.pos, p.pos); const d = _ta.length();
+      const rad = s.vel.dot(_ta) / d, lead = Math.max(p.radius * 0.12, -rad * ATM.TMIN * 1.06);
+      if (rad < -8 && d < Math.min(p.radius * 2, p.radius * ATM.DSW + lead)) { // o plasma começa ~1 s antes do ponto de troca, na velocidade atual
+        this.entry = { p, t: 0, abort: 0, heat: 0, d0: d }; this.cruise = false; this.jump = null; if (this.autoLand && this.autoLand !== p) this.autoLand = null;
         G.msg(`Entrando na atmosfera de ${p.nome}…`, 'info'); break;
       }
     }
     return;
   }
   const e = this.entry, p = e.p; e.t += dt;
-  _v1.subVectors(s.pos, p.pos); const d = _v1.length(); _v1.divideScalar(d);
-  const radial = s.vel.dot(_v1);
+  _ta.subVectors(s.pos, p.pos); const d = _ta.length(); _ta.divideScalar(d);
+  const radial = s.vel.dot(_ta), dsw = p.radius * ATM.DSW;
+  if (s.physics !== atmSpacePhysics) s.physics = atmSpacePhysics;
   if (radial > 10) e.abort += dt; else e.abort = Math.max(0, e.abort - dt);
-  if (e.abort > 0.7 || d > p.radius * 1.42) { this.entry = null; G.atmoFadeOut(e.col, 0.6, G.atmo.a); G.msg('Entrada abortada. De volta ao espaço.', 'info'); return; }
-  const left = Math.max(0.15, e.dur - e.t), maxIn = Math.max(0, (d - p.radius * 1.08) / left);
-  if (-radial > maxIn) s.vel.addScaledVector(_v1, -radial - maxIn);
-  const k = clamp(e.t / e.dur, 0, 1), heat = Math.sin(Math.min(1, k * 1.15) * Math.PI) * 0.85 + 0.15 * k;
-  e.heat = heat; G.atmoSet(e.col, Math.pow(k, 1.7)); G.heat = Math.max(G.heat, heat);
-  G.shake(dt * 1.6 * heat); Sfx.rumble(heat);
-  s.fwd(_v2);
-  for (let i = 0; i < 4; i++) {
-    randDir(_v3).multiplyScalar(s.radius * 0.7); _v3.addScaledVector(_v2, s.radius * 1.1).add(s.pos);
-    FX.add.emit(_v3.x, _v3.y, _v3.z, s.vel.x * 0.7 - _v2.x * 30, s.vel.y * 0.7 - _v2.y * 30, s.vel.z * 0.7 - _v2.z * 30, Math.random() < 0.4 ? COL.white : COL.fire[i % 2], s.radius * rand(0.5, 1.1) * heat, rand(0.25, 0.5), 1.2, 1);
+  if (e.abort > 0.7 || d > e.d0 + p.radius * 0.12) { this.entry = null; G.msg('Entrada abortada. De volta ao vácuo.', 'info'); return; }
+  // a atmosfera só freia se o mergulho chegaria ao ponto de troca antes do tempo mínimo de plasma (ou se a superfície não está pronta)
+  let ok = Atm.ready(p); const floor = p.radius * 1.165;
+  if (!ok && Atm.prepFail === p.seed + ':' + p.idx && e.t >= ATM.TMIN) { this.entry = null; G.enterAtmosphere(p.idx, s.vel.length()); return; } // reserva: entrada direta
+  if (!ok && (e.t > 3.5 || (e.t >= ATM.TMIN && d < floor + p.radius * 0.01))) { Atm.forceReady(this, p); ok = Atm.ready(p); }
+  const left = ATM.TMIN - e.t;
+  if (left > 0) { const maxIn = Math.max(0, d - dsw) / Math.max(0.15, left); if (-radial > maxIn) s.vel.addScaledVector(_ta, -radial - maxIn); }
+  else if (!ok) { const maxIn = Math.max(0, d - floor) * 3; if (-radial > maxIn) s.vel.addScaledVector(_ta, -radial - maxIn); }
+  if (d < floor) s.pos.copy(p.pos).addScaledVector(_ta, floor);
+  const sp = s.vel.length(), heat = smooth(0, ATM.TMIN, e.t) * clamp(0.55 + sp / 300, 0.6, 1);
+  e.heat = heat; Atm.heat = heat; G.heat = Math.max(G.heat, heat * 0.55);
+  G.shake(dt * 1.5 * heat); Sfx.rumble(heat);
+  Atm.plasma(this, s, heat); Atm.sparks(s, heat, 3 + Math.round(heat * 5));
+  if (ok && !Atm.x && e.t >= ATM.TMIN && d <= Math.max(dsw + Math.max(0, -radial) * dt * 1.2 + p.radius * 0.002, floor + p.radius * 0.012)) {
+    try { Atm.descend(this, e); }
+    catch (err) { console.error('[atmosfera] troca falhou', err); Atm.end(); this.entry = null; G.enterAtmosphere(p.idx, s.vel.length()); }
   }
-  if (e.t >= e.dur) { this.entry = null; G.enterAtmosphere(p.idx, s.vel.length()); }
 };
 
+// na superfície: plasma residual, nuvens passando, saída para a órbita ao subir
 SurfaceMode.prototype.atmosphere = function (dt, s, gh) {
-  const alt = s.pos.y - gh, ka = Math.round(smooth(220, 620, alt) * 100) / 100;
-  if (ka !== this.ka) {
-    this.ka = ka; const SP = _c2.setHex(0x04060c), u = this.skyDome.material.uniforms;
-    u.top.value.copy(this.C.sky).lerp(SP, ka); u.hor.value.copy(this.C.hor).lerp(SP, ka * 0.85);
-    this.scene.background.copy(u.hor.value); this.scene.fog.color.copy(u.hor.value);
-  }
-  if (this.entryT > 0) { // nuvens e plasma residual da reentrada
-    this.entryT = Math.max(0, this.entryT - dt); const k = this.entryT / 2.4;
-    G.heat = Math.max(G.heat, k * 0.55); Sfx.rumble(k * 0.7);
-    camera.getWorldDirection(_v3);
+  const alt = s.pos.y - gh, A = this.atm;
+  if (this.entryT > 0) {
+    this.entryT = Math.max(0, this.entryT - dt); const k = Math.pow(this.entryT / 2.8, 1.3) * (this.entryHeat || 0.6);
+    Atm.heat = k; (this.entry || (this.entry = { heat: 0 })).heat = k; G.heat = Math.max(G.heat, k * 0.5); G.shake(dt * 1.3 * k); Sfx.rumble(k);
+    Atm.plasma(this, s, k); if (k > 0.05) Atm.sparks(s, k, 2 + Math.round(k * 5));
+    if (this.entryT <= 0) { this.entry = null; Atm.heat = 0; Sfx.rumble(0); Atm.plasma(this, s, 0); }
+  } else if (this.atmPlasma && this.atmPlasma.visible && !Atm.x) Atm.plasma(this, s, 0);
+  if (alt > 380) this.spawnT = Math.max(this.spawnT, 0.6); // fauna não nasce lá embaixo enquanto você está no alto
+  if (A && A.cin > 0.15 && s.vel.lengthSq() > 400) { // atravessando nuvens
+    camera.getWorldDirection(_tc);
     for (let i = 0; i < 2; i++) {
-      _v1.copy(camera.position).addScaledVector(_v3, rand(18, 70)).add(randDir(_v2).multiplyScalar(rand(6, 22)));
-      FX.smoke.emit(_v1.x, _v1.y, _v1.z, s.vel.x * 0.15, s.vel.y * 0.15, s.vel.z * 0.15, COL.white, rand(10, 22), rand(0.8, 1.4), 1.2, 0.5, 0, 0.55 * k);
+      _ta.copy(camera.position).addScaledVector(_tc, rand(25, 90)).add(randDir(_tb).multiplyScalar(rand(8, 30)));
+      FX.smoke.emit(_ta.x, _ta.y, _ta.z, s.vel.x * 0.1, s.vel.y * 0.1, s.vel.z * 0.1, COL.white, rand(14, 30), rand(0.7, 1.3), 1.3, 0.4, 0, 0.5 * A.cin);
     }
-    s.fwd(_v2); _v1.copy(s.pos).addScaledVector(_v2, s.radius);
-    FX.add.emit(_v1.x + rand(-1, 1), _v1.y + rand(-1, 1), _v1.z + rand(-1, 1), s.vel.x * 0.6, s.vel.y * 0.6, s.vel.z * 0.6, COL.fire[1], s.radius * 0.7 * k, 0.3, 1, 1);
-    this.scene.fog.near = this.fogNear * (1 - 0.85 * k); this.scene.fog.far = this.fogFar * (1 - 0.7 * k);
-  } else if (this.scene.fog.far !== this.fogFar) { this.scene.fog.near = this.fogNear; this.scene.fog.far = this.fogFar; Sfx.rumble(0); }
-  if (this.exitT == null && alt > 600) this.exitT = 0;
-  if (this.exitT != null) {
-    if (alt < 560) { this.exitT = null; G.atmoFadeOut('#04060c', 0.4, G.atmo.a); return false; }
-    this.exitT += dt; G.atmoSet('#04060c', Math.min(1, this.exitT / 0.55));
-    if (this.exitT >= 0.55) { G.leaveAtmosphere(s.vel.length()); return true; }
+  }
+  if (!Atm.x && s.alive && alt > ATM.HX && s.vel.y > 12) {
+    try { Atm.ascend(this); return true; }
+    catch (err) { console.error('[atmosfera] subida falhou', err); Atm.end(); G.leaveAtmosphereInstant(s.vel.length()); return true; }
   }
   return false;
 };
 
+Bus.on('surface:update', (m, dt) => {
+  if (G.mode !== m) return;
+  if (!m.onFoot && m.ship && m.ship.physics !== atmShipPhysics) m.ship.physics = atmShipPhysics;
+  Atm.surfVis(m, camera.position, dt, true);
+});
+Bus.on('frame', (dt, st) => Atm.frame(dt, st));
+Bus.on('player:died', () => { Atm.heat = 0; Sfx.rumble(0); });
+
+const _atmRender = G.render;
 Object.assign(G, {
+  atmosfera: Atm, // estado da atmosfera (depuração/testes)
+  render() {
+    if (Atm.x && this.mode === Atm.x.master) { Atm.render(); return; }
+    if (Atm.warmPost) { // aquece render targets e o shader de mistura (o quadro normal é desenhado por cima)
+      Atm.warmPost = false; if (!Atm.emptyScene) Atm.emptyScene = new THREE.Scene();
+      try { Post.renderBlend(Atm.emptyScene, camera, Atm.emptyScene, camera, 0); } catch (e) { console.error(e); }
+    }
+    _atmRender.call(this);
+  },
   atmoSet(color, a) { this.atmo.color = color; this.atmo.a = a; this.atmo.fade = 0; },
   atmoFadeOut(color, dur, from = 1) { this.atmo.color = color; this.atmo.a = from; this.atmo.fade = dur; },
-  enterAtmosphere(pi, speed) {
-    this.syncShip(); const col = this.atmo.color;
-    this.enterSurface(pi, { entry: true, speed }); this.atmoFadeOut(col, 1.8, 1); this.save();
-  },
+  // reserva: entrada sem transição (só se a troca contínua falhar)
+  enterAtmosphere(pi, speed) { this.syncShip(); this.enterSurface(pi, { entry: true, speed }); this.save(); },
+  // subida contínua a partir da superfície (ou direta, se não estiver voando lá)
   leaveAtmosphere(speed) {
-    this.syncShip(); const pi = this.surface.pi;
-    this.enterSpace({ type: 'planet', idx: pi, speed }); this.atmoFadeOut('#04060c', 1.0, 1);
-    this.msg('Órbita alcançada.', 'info'); this.save();
+    const S = this.surface;
+    if (this.mode === S && !S.onFoot && S.ship && S.ship.alive && !Atm.x) { Atm.ascend(S); return; }
+    this.leaveAtmosphereInstant(speed);
   },
+  leaveAtmosphereInstant(speed) { this.syncShip(); this.enterSpace({ type: 'planet', idx: this.surface.pi, speed }); this.msg('Órbita alcançada.', 'info'); this.save(); },
 });
+} // fim do bloco da Atmosfera
 
 // =====================================================================
 //  FAUNA E FLORA NA SUPERFÍCIE (espalhamento, comportamento, animação)
@@ -9112,58 +9853,810 @@ window.CORSARIO_FROTA = { Bus, SHIP_TYPES, Ship, FleetUI, HANGAR_MAX, isCemetery
   };
 }
 // =====================================================================
-//  CONTRAMEDIDAS: iscas (flares) que enganam mísseis travados no jogador
+//  COMBATE · CONTRAMEDIDAS E FUGA (dono: agente Combate)
+//  Iscas [G] · pulso ECM [H] · esquiva [ESPAÇO] (ou A/D duas vezes) · defesa de ponto
+//  abater mísseis com lasers/canhões · esconder-se (linha de visada + assinatura) · aviso de trava
+//  Contratos: ship.jammedT (Combate atribui, Naves decrementa e a IA respeita) · G.playerSignature
+//  (Combate calcula a cada quadro no espaço) · ship.locking/lockT/lockNeed (Naves) → aviso TRAVANDO.
 // =====================================================================
-const Flares = {
-  n: 4, max: 4, regenT: 0, cool: 0, list: [], btn: null,
-  fire(mode) {
-    const P = mode.player; if (!P || !P.alive || this.cool > 0) return;
-    if (this.n <= 0) { Sfx.deny(); G.msg('Sem iscas. Elas recarregam com o tempo, ou na hora numa estação.', 'warn'); this.cool = 0.6; return; }
-    this.n--; this.cool = 0.9;
-    const made = [];
-    for (let i = 0; i < 6; i++) {
-      const d = { pos: P.pos.clone(), vel: P.vel.clone().multiplyScalar(0.35), alive: true, life: 3.2 + Math.random(), isDecoy: true, faction: P.faction };
-      d.vel.x += rand(-70, 70); d.vel.y += rand(-70, 70); d.vel.z += rand(-70, 70);
-      this.list.push(d); made.push(d);
-    }
-    let fooled = 0;
-    for (const p of mode.proj.list) if (p.d.homing && p.target === P && Math.random() < 0.9) { p.target = made[fooled++ % made.length]; }
-    if (G.missileWarn && G.missileWarn.target !== P) G.missileWarn = null;
-    Sfx.missile(0.55); G.shake(0.08);
-    G.msg(fooled ? `Iscas lançadas: ${fooled} míssil${fooled > 1 ? 'eis enganados' : ' enganado'}!` : `Iscas lançadas (${this.n} restantes).`, fooled ? 'good' : 'info');
+{ // bloco: nada daqui vaza para o escopo do módulo (acesso externo: G.combat)
+const CM_MISSILE_HP = 18;            // 2 tiros de laser ou 1 de canhão derrubam um míssil
+const CM_SUN = { isSun: true }, ZERO_V = new V3();
+const _k1 = new V3(), _k2 = new V3(), _k3 = new V3(), _k4 = new V3(), _g1 = new V3(), _g2 = new V3(), _g3 = new V3();
+const _kc = new THREE.Color();
+
+// segmento a→b cruza a esfera (c, r)? (não mexe nos temporários globais)
+function cmSegSphere(a, b, c, r) {
+  const abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z, acx = c.x - a.x, acy = c.y - a.y, acz = c.z - a.z;
+  const l2 = abx * abx + aby * aby + abz * abz; let t = l2 > 0 ? (acx * abx + acy * aby + acz * abz) / l2 : 0; t = t < 0 ? 0 : t > 1 ? 1 : t;
+  const dx = acx - abx * t, dy = acy - aby * t, dz = acz - abz * t; return dx * dx + dy * dy + dz * dz < r * r;
+}
+// dois pontos andando em linha reta no mesmo quadro passam a menos de r um do outro?
+function cmRel(p, m, r) {
+  const ax = p.prev.x - m.prev.x, ay = p.prev.y - m.prev.y, az = p.prev.z - m.prev.z;
+  const dx = p.pos.x - m.pos.x - ax, dy = p.pos.y - m.pos.y - ay, dz = p.pos.z - m.pos.z - az;
+  const l2 = dx * dx + dy * dy + dz * dz; let t = l2 > 1e-6 ? -(ax * dx + ay * dy + az * dz) / l2 : 0; t = t < 0 ? 0 : t > 1 ? 1 : t;
+  const cx = ax + dx * t, cy = ay + dy * t, cz = az + dz * t; return cx * cx + cy * cy + cz * cz < r * r;
+}
+const cmSet = (el, k, v) => { if (el['_' + k] === v) return; el['_' + k] = v; if (k === 'html') el.innerHTML = v; else if (k === 'text') el.textContent = v; else if (k === 'cls') el.className = v; else el.style[k] = v; };
+const cmEase = k => 1 - Math.pow(1 - clamp(k, 0, 1), 3);
+const cmSec = t => t.toFixed(1).replace('.', ',') + ' s';
+
+// ---------- equipamentos vendidos no Porto Livre ----------
+const CM_ITEMS = [
+  { k: 'lancador', nome: 'Lançador de iscas ampliado', max: 3, cost: [900, 2200, 4500], desc: l => `Capacidade: ${4 + 2 * l} iscas${l < 3 ? ` → ${6 + 2 * l}` : ''}. Mais salvas para mísseis em fila.` },
+  { k: 'magnesio', nome: 'Iscas de magnésio militar', max: 2, cost: [1400, 3600], desc: l => `Mais quentes e duradouras: brilho ×${[1, 1.35, 1.7][l].toFixed(2).replace('.', ',')}${l < 2 ? ` → ×${[1.35, 1.7][l].toFixed(2).replace('.', ',')}` : ''}, recarga ${[25, 20, 16][l]} s${l < 2 ? ` → ${[20, 16][l]} s` : ''}.` },
+  { k: 'ecm', nome: 'Pulso de interferência (ECM)', max: 2, cost: [2500, 6000], desc: l => `Cega mísseis e trava radares. Recarga ${[30, 24, 18][l]} s${l < 2 ? ` → ${[24, 18][l]} s` : ''}, alcance ${['1,2', '1,6', '2'][l]} km, inimigos cegos por ${[4, 6, 8][l]} s.` },
+  { k: 'esquiva', nome: 'Propulsores de esquiva', max: 2, cost: [1200, 3000], desc: l => `Tonneau lateral: custa ${[35, 26, 18][l]} de energia, recarga ${String([2.4, 1.8, 1.2][l]).replace('.', ',')} s, janela de esquiva perfeita ${String([0.55, 0.65, 0.75][l]).replace('.', ',')} s.` },
+  { k: 'pd', nome: 'Defesa de ponto automática', max: 2, cost: [3800, 8000], desc: l => l ? `Torreta que derruba mísseis sozinha: alcance ${[0, 320, 480][l]} m${l < 2 ? ' → 480 m, cadência dobrada e mira fina' : ', cadência máxima'}.` : 'Uma torreta que caça mísseis sozinha (alcance 320 m, acerta mais ou menos metade). Não acerta naves, nem mercantes inocentes.' },
+  { k: 'furtivo', nome: 'Revestimento antirradar', max: 1, cost: [2600], desc: () => 'Assinatura −25%: inimigos detectam e travam mais tarde, e suas iscas enganam mais.' },
+];
+
+const CM_CSS = `
+#cmWarn{position:absolute;left:50%;top:23%;transform:translateX(-50%);width:360px;text-align:center;display:none;pointer-events:none}
+#cmWarn.on{display:block}
+#cmWarn .t{font-size:17px;letter-spacing:3px;font-weight:bold;color:#ff4d3a;text-shadow:0 0 8px rgba(255,60,40,.85),0 0 2px #000}
+#cmWarn.lock .t{color:#ffb454;text-shadow:0 0 8px rgba(255,160,60,.75),0 0 2px #000}
+#cmWarn.blink .t{animation:cmBlink .3s steps(2) infinite}
+#cmWarn .bar{position:relative;height:9px;margin:5px auto 3px;width:236px;background:rgba(8,12,20,.6);border:1px solid rgba(255,90,60,.55);border-radius:5px;overflow:hidden}
+#cmWarn.lock .bar{border-color:rgba(255,180,84,.6)}
+#cmWarn .bar i{position:absolute;top:0;bottom:0;display:none}
+#cmWarn .zf{background:rgba(120,255,110,.38)}
+#cmWarn .zd{background:rgba(255,215,60,.5)}
+#cmWarn .lf{left:0;background:linear-gradient(90deg,#ffb454,#ff4d3a)}
+#cmWarn.msl .zf,#cmWarn.msl .zd,#cmWarn.lock .lf{display:block}
+#cmWarn .k{position:absolute;top:-1px;bottom:-1px;width:4px;margin-left:-2px;background:#fff;box-shadow:0 0 6px #fff;display:none}
+#cmWarn.msl .k{display:block}
+#cmWarn .s{font-size:12px;color:#ffd8cc;letter-spacing:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#cmWarn .h{font-size:13px;letter-spacing:2px;margin-top:3px;font-weight:bold;color:#ffb454}
+#cmWarn .h.fl{color:#8dff7a;text-shadow:0 0 8px rgba(120,255,110,.7)}
+#cmWarn .h.dg{color:#ffe14a;text-shadow:0 0 8px rgba(255,220,60,.75);animation:cmBlink .25s steps(2) infinite}
+#cmWarn .h.ecm{color:#6fe3ff;text-shadow:0 0 8px rgba(110,220,255,.7)}
+#cmWarn .h small{display:block;white-space:nowrap;font-size:10.5px;letter-spacing:1px;font-weight:normal;opacity:.75;color:#efe6d6;text-shadow:0 0 3px #000;animation:none}
+@keyframes cmBlink{50%{opacity:.35}}
+#cmDir{position:fixed;left:0;top:0;width:0;height:0;pointer-events:none}
+#cmDir i{position:absolute;left:0;top:0;width:0;height:0;margin:-10px 0 0 -11px;border-left:11px solid transparent;border-right:11px solid transparent;border-bottom:19px solid #ff4d3a;filter:drop-shadow(0 0 5px #ff4d3a);display:none;will-change:transform}
+#cmDir i.lk{border-bottom-color:#ffb454;filter:drop-shadow(0 0 5px #ffb454)}
+#cmPop{position:absolute;left:50%;top:calc(50% - 46px);transform:translate(-50%,-50%);font-size:22px;letter-spacing:4px;font-weight:bold;color:#8dff7a;text-shadow:0 0 12px rgba(120,255,110,.85),0 0 2px #000;opacity:0;white-space:nowrap;pointer-events:none}
+#cmPop.ecm{color:#8fe9ff;text-shadow:0 0 12px rgba(110,220,255,.9),0 0 2px #000}
+#cmPop.bad{color:#ffb454;text-shadow:0 0 12px rgba(255,160,60,.8),0 0 2px #000}
+#cmPop.go{animation:cmPop 1.35s ease-out forwards}
+@keyframes cmPop{0%{opacity:0;transform:translate(-50%,-50%) scale(1.6)}12%{opacity:1;transform:translate(-50%,-50%) scale(1)}70%{opacity:1}100%{opacity:0;transform:translate(-50%,-80%) scale(1)}}
+#cmStrip{position:absolute;left:16px;bottom:136px;font-size:11px;letter-spacing:1px;color:rgba(239,230,214,.82);white-space:nowrap;pointer-events:none}
+#cmStrip span{margin-right:10px}
+#cmStrip b{font-weight:normal;color:#ffb454}
+#cmStrip .ok{color:#8dff7a}
+#cmStrip .cd{color:rgba(239,230,214,.5)}
+#cmStrip .st{color:#6fe3ff}
+#cmStrip u{text-decoration:none;opacity:.55;font-size:10px}
+#cmFlash{position:fixed;inset:0;pointer-events:none;z-index:2;opacity:0;background:radial-gradient(ellipse at 50% 50%,rgba(110,220,255,0) 25%,rgba(80,190,255,.4) 72%,rgba(170,240,255,.85) 100%),repeating-linear-gradient(0deg,rgba(150,235,255,.16) 0 2px,transparent 2px 6px)}
+#cmFlash.go{animation:cmFl .75s ease-out}
+@keyframes cmFl{0%{opacity:1}30%{opacity:.75}100%{opacity:0}}
+#hud.cmGlitch{animation:cmGl .4s steps(6)}
+@keyframes cmGl{0%{transform:translate(3px,-2px);filter:hue-rotate(60deg)}33%{transform:translate(-4px,1px)}66%{transform:translate(2px,2px);filter:hue-rotate(-40deg)}100%{transform:none;filter:none}}
+.mk.msl i{border-radius:50%;width:8px;height:8px;left:-6px;top:-6px;border-width:3px;border-color:#ff3a2a;box-shadow:0 0 8px #ff3a2a;animation:cmBlink .25s steps(2) infinite}
+.mk.msl.arrow i{border-radius:0;border-width:0 3px 3px 0;width:12px;height:12px;box-shadow:none}
+.mk.msl span{top:5px;left:-16px;background:none;color:#ff6a4a;font-weight:bold}
+.mk.jam i{border-radius:50%;width:22px;height:22px;left:-13px;top:-13px;border:2px dashed #6fe3ff;transform:none!important;animation:cmSpin 1.2s linear infinite}
+.mk.jam span{top:12px;left:-26px;background:none;color:#8fe9ff;font-size:10px}
+@keyframes cmSpin{to{transform:rotate(360deg)}}
+#tFlare,#tEcm,#tDodge{display:none;flex-direction:column;width:56px;height:56px;font-size:10.5px;letter-spacing:.5px}
+#tFlare.show,#tEcm.show,#tDodge.show{display:flex}
+#tFlare small,#tEcm small,#tDodge small{display:block;font-size:9.5px;opacity:.9;margin-top:1px;letter-spacing:0}
+#tFlare{right:232px;bottom:24px;border-color:#ff7a4a;color:#ffd8c8;background:rgba(90,20,6,.5)}
+#tDodge{right:180px;bottom:94px;border-color:#ffd84a;color:#fff2b8;background:rgba(70,55,6,.45);font-size:9.5px}
+#tEcm{right:246px;bottom:96px;border-color:#6fe3ff;color:#d4f6ff;background:rgba(6,40,64,.5)}
+#tFlare.hot{border-color:#8dff7a;color:#efffea;background:rgba(30,110,24,.7);animation:cmHotG .3s infinite alternate}
+#tDodge.hot{border-color:#ffe14a;color:#fff;background:rgba(140,112,10,.75);animation:cmHotY .22s infinite alternate}
+#tEcm.hot{border-color:#9af0ff;color:#fff;background:rgba(10,90,135,.7);animation:cmHotC .35s infinite alternate}
+#tFlare.cd,#tEcm.cd,#tDodge.cd{opacity:.42;animation:none;box-shadow:none}
+@keyframes cmHotG{to{box-shadow:0 0 18px #8dff7a}}
+@keyframes cmHotY{to{box-shadow:0 0 18px #ffe14a}}
+@keyframes cmHotC{to{box-shadow:0 0 18px #6fe3ff}}
+body.touch.cmOn #tAct{max-width:calc(100% - 630px);min-width:0}
+body.touch #cmWarn{top:calc(50% + 32px);width:186px}
+body.touch #cmWarn .t{font-size:13px;letter-spacing:1.5px;white-space:nowrap}
+body.touch #cmWarn .bar{width:172px;height:7px;margin:3px auto 2px}
+body.touch #cmWarn .s{font-size:10px}
+body.touch #cmWarn .h{font-size:11px;letter-spacing:1.5px;margin-top:1px}
+body.touch #cmWarn .h small{display:none}
+body.touch #cmPop{font-size:15px;letter-spacing:3px}
+body.touch #cmDir i{margin:-8px 0 0 -9px;border-left-width:9px;border-right-width:9px;border-bottom-width:15px}
+body.touch #cmStrip{left:58px;bottom:4px;font-size:9.5px;letter-spacing:.5px;max-width:120px;overflow:hidden;opacity:.85}
+body.touch #cmStrip span{margin-right:6px}
+body.touch #cmStrip u{display:none}
+@media (orientation:portrait){
+ body.touch #tFlare{right:20px;bottom:186px}
+ body.touch #tDodge{right:84px;bottom:200px}
+ body.touch #tEcm{right:148px;bottom:200px}
+ body.touch.cmOn #tAct{max-width:none}
+ body.touch #cmWarn{top:calc(50% + 40px)}
+}
+.cmTips{margin:4px 0 0 16px;padding:0;font-size:12.5px;line-height:1.5}
+.cmTips li{margin-bottom:3px}
+.cmTips b{color:var(--amber);font-weight:600}
+`;
+
+// esfera de choque do ECM (aditiva, arcos elétricos animados)
+const ECM_MAT = new THREE.ShaderMaterial({
+  uniforms: { uT: { value: 0 }, uA: { value: 0 }, uC: { value: new THREE.Color(0x58d2ff) } },
+  vertexShader: `varying vec3 vN;varying vec3 vW;varying vec3 vP;
+void main(){vP=position;vec4 w=modelMatrix*vec4(position,1.0);vW=w.xyz;vN=normalize(mat3(modelMatrix)*normal);gl_Position=projectionMatrix*viewMatrix*w;}`,
+  fragmentShader: `uniform float uT;uniform float uA;uniform vec3 uC;varying vec3 vN;varying vec3 vW;varying vec3 vP;
+void main(){vec3 V=normalize(cameraPosition-vW);float f=1.0-abs(dot(normalize(vN),V));float rim=pow(f,2.2);
+float a1=sin(vP.x*9.0+sin(vP.y*7.0+uT*11.0)*2.5+uT*5.0)*sin(vP.z*8.0-uT*7.0+sin(vP.x*5.0)*2.0);
+float arc=pow(1.0-abs(a1),14.0);float band=0.5+0.5*sin(vP.y*30.0-uT*25.0);
+float a=(rim*(0.75+band*0.35)+arc*(0.3+rim)+0.05)*uA;
+gl_FragColor=vec4(uC*(0.7+arc*1.8),a);}`,
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+});
+
+const Combat = {
+  C: null, U: null, salvos: [], salvoId: 0, flareCool: 0, regenT: 0, fr: 0,
+  ecmCool: 0, ecmT: -1, ecmR: 0, ecmPos: new V3(), ecmMesh: null, bolts: [], boltT: 0, jamFxT: 0,
+  dodgeCool: 0, dodgeT: 0, rollT: 0, rollDir: 1, lastA: -9, lastD: -9,
+  pdCool: 0, nearAst: 1e9, astT: 0, sigShown: 1,
+  thr: { n: 0, m: null, tti: 99, dist: 0, closure: 0, lock: null, lockP: 0, lockN: 0, list: [] },
+  beepT: 0, lockBeepT: 0, ownWarn: false, wasThreat: false, tutT: 0,
+
+  lvl(k) { const c = G.d && G.d.combat; return c ? c[k] | 0 : 0; },
+  recalc() {
+    const L = k => this.lvl(k);
+    this.C = {
+      flMax: 4 + 2 * L('lancador'), flRegen: [25, 20, 16][L('magnesio')], bright: [1, 1.35, 1.7][L('magnesio')], flLife: [3.6, 4.0, 4.4][L('magnesio')],
+      ecmCd: [30, 24, 18][L('ecm')], ecmR: [1200, 1600, 2000][L('ecm')], ecmJam: [4, 6, 8][L('ecm')],
+      dgE: [35, 26, 18][L('esquiva')], dgCd: [2.4, 1.8, 1.2][L('esquiva')], dgV: [185, 215, 245][L('esquiva')], dgI: [0.5, 0.6, 0.7][L('esquiva')], dgWin: [0.55, 0.65, 0.75][L('esquiva')],
+      pdR: [0, 320, 480][L('pd')], pdRate: [0, 0.28, 0.15][L('pd')], pdSpread: [0, 0.07, 0.015][L('pd')], pdDmg: [0, 9, 9][L('pd')], stealth: L('furtivo') ? 0.75 : 1,
+    };
   },
+  // tempo até o impacto (s) de um míssil no alvo; 99 se não está se aproximando
+  tti(p, P) {
+    const rx = P.pos.x - p.pos.x, ry = P.pos.y - p.pos.y, rz = P.pos.z - p.pos.z, d = Math.sqrt(rx * rx + ry * ry + rz * rz) || 1;
+    const cl = ((p.vel.x - P.vel.x) * rx + (p.vel.y - P.vel.y) * ry + (p.vel.z - P.vel.z) * rz) / d;
+    return cl > 1 ? d / cl : 99;
+  },
+  // calor do jogador visto por um sensor infravermelho (motor cortado = frio)
+  heat(P) {
+    const thr = Math.abs(P.throttle);
+    let h = P.boosting ? 1.35 : thr < 0.05 && !(P.ctrl && Math.abs(P.ctrl.thrust) > 0.05) ? 0.5 : 0.6 + 0.35 * thr;
+    return h * (this.C.stealth < 1 ? 0.85 : 1);
+  },
+  // o que bloqueia a linha a→b: planeta, estrela ou asteroide (null se livre)
+  occluder(mode, a, b) {
+    if (mode.isSurface) return null;
+    for (const pl of mode.planets) if (cmSegSphere(a, b, pl.pos, pl.radius * 0.97)) return pl;
+    if (mode.sunR && cmSegSphere(a, b, ZERO_V, mode.sunR)) return CM_SUN;
+    if (mode.belt && mode.asteroids && mode.asteroids.length && (mode.inBelt(a, 160) || mode.inBelt(b, 160))) {
+      const x0 = Math.min(a.x, b.x), x1 = Math.max(a.x, b.x), y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y), z0 = Math.min(a.z, b.z), z1 = Math.max(a.z, b.z);
+      for (const s of mode.asteroids) {
+        if (!s.alive || s.r < 7) continue; const p = s.pos, r = s.r * 0.9;
+        if (p.x + r < x0 || p.x - r > x1 || p.y + r < y0 || p.y - r > y1 || p.z + r < z0 || p.z - r > z1) continue;
+        if (cmSegSphere(a, b, p, r)) return s;
+      }
+    }
+    return null;
+  },
+  occName(o) { return o === CM_SUN ? 'a estrela' : o && o.biome !== undefined ? o.nome : 'o asteroide'; },
+
+  // ---------------- ISCAS ----------------
+  fireFlares(mode) {
+    const P = mode.player, c = G.d.combat; if (!P || !P.alive || this.flareCool > 0) return;
+    if (c.flares <= 0) { this.flareCool = 0.4; Sfx.deny(); if (Sfx.gate('cmNoFl', 1500)) G.msg('Sem iscas! Elas recarregam sozinhas (ou na hora, num Porto Livre). Esquive ou use o ECM.', 'warn'); return; }
+    c.flares--; this.flareCool = 0.75;
+    const S = { id: ++this.salvoId, c: P.pos.clone(), list: [], n: 0, k: 0, age: 0, life: this.C.flLife, seen: [], pend: 8, pendT: 0, told: false };
+    this.salvos.push(S);
+    for (const p of mode.proj.list) if (p.d.homing && p.target === P) { p.cmRelD = p.pos.distanceTo(P.pos); p.cmRelS = S.id; }
+    this.spawnDecoy(S, P); S.pend--; S.pendT = 0.045;
+    P.fwd(_k1); _k2.copy(P.pos).addScaledVector(_k1, -P.radius * 2.5);
+    FX.flash(_k2, 14000, 0xffe2b0); G.shake(0.06);
+    this.sfx('flares');
+  },
+  spawnDecoy(S, P) {
+    P.fwd(_k1); P.up(_k2); P.right(_k3);
+    // "asas de anjo": pares simétricos que abrem para os lados e para cima, perdem o impulso e ficam para trás em arco
+    const i = S.k++, side = i % 2 ? 1 : -1, row = i >> 1;
+    const d = { pos: P.pos.clone().addScaledVector(_k1, -P.radius * 0.3).addScaledVector(_k3, side * P.radius * 0.5), vel: new V3(),
+      base: P.vel.clone().multiplyScalar(0.88), ej: _k3.clone().multiplyScalar(side * (28 + row * 6 + rand(-4, 4))).addScaledVector(_k2, 22 + row * 4 + rand(-4, 4)),
+      g: _k2.clone().multiplyScalar(-22), gv: new V3(), alive: true, isDecoy: true, faction: P.faction, life: S.life * rand(0.85, 1.1), life0: 1, k: i, radius: 1 };
+    d.life0 = d.life; d.vel.copy(d.base).add(d.ej);
+    S.list.push(d);
+    _kc.setRGB(1, 0.97, 0.85); FX.add.emit(d.pos.x, d.pos.y, d.pos.z, d.vel.x, d.vel.y, d.vel.z, _kc, 4, 0.08, 1.2);
+  },
+  updFlares(mode, dt) {
+    const lowQ = QUALITY !== 'alta';
+    for (let si = this.salvos.length - 1; si >= 0; si--) {
+      const S = this.salvos[si]; S.age += dt;
+      if (S.pend > 0 && (S.pendT -= dt) <= 0 && mode.player && mode.player.alive) { this.spawnDecoy(S, mode.player); S.pend--; S.pendT = 0.045; if (S.pend % 2 === 0) this.sfx('flarePop'); }
+      let n = 0; S.c.set(0, 0, 0);
+      for (let i = S.list.length - 1; i >= 0; i--) {
+        const d = S.list[i]; d.life -= dt;
+        if (d.life <= 0) { d.alive = false; S.list[i] = S.list[S.list.length - 1]; S.list.pop(); continue; }
+        d.ej.multiplyScalar(1 - 1.0 * dt); d.base.multiplyScalar(1 - 0.08 * dt); d.gv.addScaledVector(d.g, dt); d.vel.copy(d.base).add(d.ej).add(d.gv); d.pos.addScaledVector(d.vel, dt); S.c.add(d.pos); n++;
+        const f = d.life / d.life0, x = d.pos.x, y = d.pos.y, z = d.pos.z;
+        const near = clamp(Math.sqrt((x - camera.position.x) ** 2 + (y - camera.position.y) ** 2 + (z - camera.position.z) ** 2) / 30, 0.25, 1); // perto da câmera: menor (sem "bolhas")
+        const fl = (0.7 + Math.random() * 0.6) * near;
+        _kc.setRGB(1, 0.92 + 0.08 * Math.random(), 0.62 + 0.3 * f);
+        FX.add.emit(x, y, z, d.vel.x, d.vel.y, d.vel.z, _kc, (1 + 1.7 * f) * fl, 0.05, 0, 0, 0, 0.6);
+        if (Math.random() < (lowQ ? 0.45 : 0.8)) { _kc.setRGB(1, 0.55 + 0.35 * Math.random(), 0.2); FX.add.emit(x, y, z, d.vel.x * 0.8 + rand(-16, 16), d.vel.y * 0.8 + rand(-16, 16), d.vel.z * 0.8 + rand(-16, 16), _kc, rand(0.6, 1.2) * near, rand(0.3, 0.6), 0, 1.4, 0); }
+        if (near > 0.75 && ((this.fr + d.k) % (lowQ ? 3 : 2)) === 0) { _kc.setRGB(0.78, 0.79, 0.83); FX.smoke.emit(x, y, z, d.vel.x * 0.86 + rand(-2, 2), d.vel.y * 0.86 + rand(-2, 2), d.vel.z * 0.86 + rand(-2, 2), _kc, 1.1 + 0.9 * f, rand(1.2, 2), 2.2, 0.6, 0, 0.26); } // a fumaça acompanha a isca (a câmera não atravessa)
+      }
+      S.n = n; if (n) S.c.multiplyScalar(1 / n);
+      if (!n && S.pend <= 0) this.salvos.splice(si, 1);
+    }
+  },
+  // um míssil que se aproxima de uma salva de iscas (ou do jogador) decide: isca ou nave?
+  seduce(p, P, dist, head) {
+    for (const S of this.salvos) {
+      if (S.n <= 0 || S.seen.indexOf(p) >= 0) continue;
+      const dm = p.pos.distanceTo(S.c); if (Math.min(dm, dist) > 420) continue;
+      S.seen.push(p);
+      _k1.subVectors(S.c, p.pos).normalize(); if (_k1.dot(head) < Math.cos(p.d.seeker || 1)) continue; // as iscas ficaram fora do cone do sensor
+      const f = clamp(1 - S.age / S.life, 0, 1), b = 1.9 * this.C.bright * Math.pow(f, 0.7), h = this.heat(P);
+      let ch = b / (b + h);
+      P.fwd(_k2); const asp = head.dot(_k2); ch += asp > 0.5 ? 0.12 : asp < -0.5 ? -0.08 : 0; // por trás: as iscas ficam entre o míssil e você
+      const rd = p.cmRelS === S.id ? p.cmRelD : -1; if (rd >= 180 && rd <= 750) ch += 0.1;    // soltou na hora certa
+      if (dist < 70) ch *= 0.4 + 0.6 * dist / 70;
+      ch = clamp(ch, 0.05, 0.96);
+      if (Math.random() < ch) {
+        let best = null, bd = 1e9; for (const d of S.list) { const q = d.pos.distanceToSquared(p.pos); if (q < bd) { bd = q; best = d; } }
+        if (best) { p.target = best; p.cmDecoy = true; this.onFooled(p, P); return; }
+      } else if (!S.told) {
+        S.told = true;
+        const why = f < 0.4 ? 'As iscas já tinham apagado: solte mais perto do impacto.' : dist < 70 ? 'Tarde demais para iscas!' : 'O míssil ignorou as iscas! Solte outra salva ou esquive.';
+        G.msg(why, 'warn'); this.pop('IGNOROU AS ISCAS', 'bad');
+      }
+    }
+  },
+  onFooled(p, P) {
+    this.pop('MÍSSIL ENGANADO'); this.sfx('good');
+    if (Sfx.gate('cmFool', 1200)) G.msg('Iscas funcionaram: o míssil foi atrás do magnésio.', 'good');
+  },
+
+  // ---------------- ECM ----------------
+  ecm(mode) {
+    const P = mode.player; if (!P || !P.alive) return;
+    if (this.ecmCool > 0) { if (Sfx.gate('cmEcmNo', 700)) { Sfx.deny(); G.msg(`ECM recarregando: ${Math.ceil(this.ecmCool)} s.`, 'warn'); } return; }
+    const C = this.C, R = C.ecmR; this.ecmCool = C.ecmCd; this.ecmT = 0; this.ecmR = R; this.ecmPos.copy(P.pos); this.bolts.length = 0; this.boltT = 0;
+    let nm = 0, ns = 0;
+    for (const p of mode.proj.list) if (p.d.homing && !(p.owner && p.owner.isPlayer) && p.pos.distanceToSquared(P.pos) < R * R * 2) {
+      if (p.target) nm++; p.target = null; p.cmBlind = 1; p.cmPass = 0.7; p.life = Math.min(p.life, rand(1.3, 2));
+      // sem guiagem o míssil sai rodopiando para fora da rota (e se autodestrói)
+      _k1.copy(p.vel).normalize(); randDir(_k2); _k2.addScaledVector(_k1, -_k2.dot(_k1)).normalize();
+      _k1.addScaledVector(_k2, rand(0.3, 0.5)).normalize(); p.vel.copy(_k1).multiplyScalar(p.sp); p.cmSpin = _k2.clone();
+      if (this.bolts.length < 7) this.bolts.push(p);
+    }
+    for (const o of mode.ships) {
+      if (o === P || !o.alive || o.pos.distanceToSquared(P.pos) > R * R) continue;
+      o.jammedT = Math.max(o.jammedT || 0, C.ecmJam); o.locking = false; o.lockT = 0;
+      if (!o.disabled && hostile(o.faction, 'jogador')) { ns++; if (this.bolts.length < 7) this.bolts.push(o); }
+    }
+    if (G.missileWarn && !G.missileWarn.target) G.missileWarn = null;
+    const m = this.ecmMesh; if (m) { m.visible = true; m.position.copy(P.pos); m.scale.setScalar(4); }
+    FX.ring(P.pos, R * 0.72, 0x6fe3ff, 0.85); FX.ring(P.pos, R * 0.22, 0xc8f6ff, 0.45); FX.flash(P.pos, 45000, 0x6fd8ff);
+    for (let i = 0; i < (QUALITY === 'alta' ? 110 : 60); i++) { randDir(_k1).multiplyScalar(rand(250, 700)); _kc.setRGB(0.5 + Math.random() * 0.4, 0.88, 1); FX.add.emit(P.pos.x, P.pos.y, P.pos.z, _k1.x + P.vel.x, _k1.y + P.vel.y, _k1.z + P.vel.z, _kc, rand(1.5, 3.5), rand(0.35, 0.8), 0, 0.8); }
+    this.screenFx(); G.shake(0.25); this.sfx('ecm');
+    this.pop(nm || ns ? 'INTERFERÊNCIA!' : 'PULSO ECM', 'ecm');
+    G.msg(nm || ns ? `Pulso ECM: ${nm ? nm + (nm > 1 ? ' mísseis cegos' : ' míssil cego') : 'nenhum míssil'}${ns ? `, ${ns} nave${ns > 1 ? 's' : ''} sem radar por ${C.ecmJam} s` : ''}.` : 'Pulso ECM disparado. Ninguém por perto para incomodar.', nm || ns ? 'good' : 'info');
+  },
+  updEcm(mode, dt) {
+    const P = mode.player;
+    // naves interferidas soltam faíscas azuis
+    if ((this.jamFxT -= dt) <= 0) {
+      this.jamFxT = 0.09;
+      for (const o of mode.ships) if (o !== P && o.alive && o.jammedT > 0 && o.pos.distanceToSquared(camera.position) < 3000 * 3000) {
+        for (let i = 0; i < 3; i++) { randDir(_k1).multiplyScalar(o.radius * rand(0.6, 1.2)).add(o.pos); _kc.setRGB(0.45, 0.85 + Math.random() * 0.15, 1); FX.add.emit(_k1.x, _k1.y, _k1.z, o.vel.x + rand(-8, 8), o.vel.y + rand(-8, 8), o.vel.z + rand(-8, 8), _kc, rand(1, 2.4) * (1 + o.radius * 0.05), rand(0.1, 0.25)); }
+      }
+    }
+    if (this.ecmT < 0) return;
+    this.ecmT += dt; const k = this.ecmT / 0.95, m = this.ecmMesh;
+    if (k >= 1) { this.ecmT = -1; if (m) m.visible = false; return; }
+    if (m) { m.scale.setScalar(4 + cmEase(k) * this.ecmR); ECM_MAT.uniforms.uA.value = (1 - k) * (1 - k) * 1.3; ECM_MAT.uniforms.uT.value = G.time; }
+    if (this.ecmT < 0.6 && (this.boltT -= dt) <= 0 && P) { this.boltT = 0.05; for (const o of this.bolts) if (o.pos) this.bolt(P.pos, o.pos); }
+  },
+  // raio elétrico em zigue-zague feito de partículas
+  bolt(a, b) {
+    _k3.subVectors(b, a); const len = _k3.length(); if (len < 1) return;
+    _k4.set(rand(-1, 1), rand(-1, 1), rand(-1, 1)).cross(_k3).normalize();
+    const n = 14; let px = a.x, py = a.y, pz = a.z;
+    for (let i = 1; i <= n; i++) {
+      const t = i / n, j = i === n ? 0 : Math.sin(t * Math.PI) * len * 0.07 * rand(-1, 1);
+      randDir(_k2).multiplyScalar(j * 0.5).addScaledVector(_k4, j);
+      const x = a.x + _k3.x * t + _k2.x, y = a.y + _k3.y * t + _k2.y, z = a.z + _k3.z * t + _k2.z;
+      for (let q = 0; q < 3; q++) {
+        const u = (q + Math.random()) / 3, ex = px + (x - px) * u, ey = py + (y - py) * u, ez = pz + (z - pz) * u;
+        const cd = Math.sqrt((ex - camera.position.x) ** 2 + (ey - camera.position.y) ** 2 + (ez - camera.position.z) ** 2);
+        _kc.setRGB(0.6, 0.9, 1); FX.add.emit(ex, ey, ez, 0, 0, 0, _kc, 1.2 + cd * 0.0035, 0.07);
+      }
+      px = x; py = y; pz = z;
+    }
+  },
+  screenFx() {
+    const f = this.U && this.U.flash; if (f) { f.classList.remove('go'); void f.offsetWidth; f.classList.add('go'); }
+    const h = $('hud'); if (h) { h.classList.remove('cmGlitch'); void h.offsetWidth; h.classList.add('cmGlitch'); clearTimeout(this._glT); this._glT = setTimeout(() => h.classList.remove('cmGlitch'), 450); }
+  },
+
+  // ---------------- ESQUIVA ----------------
+  dodge(mode, side) {
+    const P = mode.player; if (!P || !P.alive || P.disabled || this.dodgeCool > 0) return;
+    const C = this.C;
+    if (P.energy < C.dgE) { if (Sfx.gate('cmDgNo', 800)) { Sfx.deny(); G.msg('Energia baixa demais para esquivar (o impulso também consome).', 'warn'); } return; }
+    P.energy -= C.dgE; this.dodgeCool = C.dgCd; this.dodgeT = C.dgI; this.rollT = 0.55;
+    P.right(_k1);
+    const T = this.thr;
+    if (!side) {
+      if (T.m) { _k2.subVectors(P.pos, T.m.pos); _k3.copy(T.m.vel).normalize(); _k2.addScaledVector(_k3, -_k2.dot(_k3)); side = _k2.dot(_k1) >= 0 ? 1 : -1; } // afasta-se da linha de voo do míssil
+      else side = P.ctrl.sx ? Math.sign(P.ctrl.sx) : (Math.random() < 0.5 ? -1 : 1);
+    }
+    P.vel.addScaledVector(_k1, side * C.dgV); this.rollDir = -side;
+    let perf = 0, early = 0;
+    for (const p of mode.proj.list) {
+      if (!p.d.homing || p.target !== P) continue;
+      const tti = this.tti(p, P);
+      if (tti < C.dgWin) { p.cmPass = 1.0; p.target = null; perf++; } else if (tti < C.dgWin + 1.2) early++;
+    }
+    // rastro dos propulsores laterais
+    P.up(_k2); _k3.copy(P.pos).addScaledVector(_k1, -side * P.radius * 0.9);
+    for (let i = 0; i < 26; i++) { _kc.copy(P.engCol || COL.fire[0]); FX.add.emit(_k3.x, _k3.y, _k3.z, P.vel.x - _k1.x * side * rand(60, 160) + rand(-15, 15), P.vel.y + rand(-15, 15), P.vel.z - _k1.z * side * rand(60, 160) + rand(-15, 15), _kc, rand(1.5, 3.5), rand(0.15, 0.4), -0.5, 1); }
+    G.shake(0.12); camera.fov += 6; camera.updateProjectionMatrix(); this.sfx('dodge');
+    if (perf) { this.pop('ESQUIVA PERFEITA'); this.sfx('good'); G.msg(perf > 1 ? `Esquiva perfeita: ${perf} mísseis passaram direto!` : 'Esquiva perfeita: o míssil passou direto!', 'good'); }
+    else if (early && Sfx.gate('cmEarly', 2500)) G.msg('Cedo demais: o míssil corrige o rumo. Esquive quando a barra ficar AMARELA.', 'warn');
+  },
+  updRoll(mode, dt) {
+    const P = mode.player; if (!P) return;
+    if (this.rollT > 0) {
+      this.rollT = Math.max(0, this.rollT - dt); const k = 1 - this.rollT / 0.55;
+      P.visual.rotation.z += this.rollDir * TAU * cmEase(k);
+      if (this.rollT > 0.15) { _kc.copy(P.engCol || COL.fire[0]).multiplyScalar(0.6); FX.add.emit(P.pos.x, P.pos.y, P.pos.z, 0, 0, 0, _kc, P.radius * 0.9, 0.22, -0.3); }
+    }
+  },
+
+  // ---------------- DEFESA DE PONTO ----------------
+  updPD(mode, dt) {
+    const C = this.C, P = mode.player; if (!C.pdR || !P || !P.alive) return;
+    this.pdCool -= dt; if (this.pdCool > 0) return;
+    let best = null, bd = C.pdR;
+    for (const p of mode.proj.list) if (p.d.homing && p.hp > 0 && p.target === P) { const d = p.pos.distanceTo(P.pos); if (d < bd) { bd = d; best = p; } }
+    if (!best) return;
+    this.pdCool = C.pdRate;
+    const spd = PT.torreta.speed; _k1.copy(best.pos);
+    for (let it = 0; it < 3; it++) { const t = _k1.distanceTo(P.pos) / spd; _k1.copy(best.pos).addScaledVector(_k2.subVectors(best.vel, P.vel), t); }
+    const sp = C.pdSpread; _k2.subVectors(_k1, P.pos).normalize(); _k2.x += rand(-sp, sp); _k2.y += rand(-sp, sp); _k2.z += rand(-sp, sp); _k2.normalize();
+    _k3.copy(P.pos).addScaledVector(_k2, P.radius * 1.15);
+    const t = mode.proj.spawn('torreta', _k3, _k2, P.vel, P, 0x9fe8ff, null, C.pdDmg / PT.torreta.dmg);
+    t.cmPD = true; t.life = Math.min(t.life, 0.6);
+    _kc.setHex(0x9fe8ff); FX.add.emit(_k3.x, _k3.y, _k3.z, P.vel.x, P.vel.y, P.vel.z, _kc, 3, 0.06);
+    Sfx.laser(0.32, 1.7);
+  },
+
+  // ---------------- ASSINATURA (furtividade) ----------------
+  updSig(mode, dt) {
+    const P = mode.player; if (!P || !P.alive) { G.playerSignature = 1; return; }
+    const thr = Math.abs(P.throttle), cut = thr < 0.05 && !P.boosting && !(P.ctrl && Math.abs(P.ctrl.thrust) > 0.05) && !mode.cruise;
+    let s = P.boosting ? 1 : 0.7 + 0.3 * thr;
+    if (cut) s = 0.5;
+    if ((this.astT -= dt) <= 0) {
+      this.astT = 0.2; this.nearAst = 1e9;
+      if (mode.belt && mode.asteroids && mode.inBelt(P.pos, 260)) for (const a of mode.asteroids) { if (!a.alive || a.r < 5) continue; const d = a.pos.distanceTo(P.pos) - a.r; if (d < this.nearAst) this.nearAst = d; }
+    }
+    if (this.nearAst < 220) s *= cut ? 0.35 + 0.4 * clamp(this.nearAst / 220, 0, 1) : 0.85;
+    if (P.ctrl && (P.ctrl.fire1 || P.ctrl.fire2)) s = 1; // atirar acende você no radar
+    s = clamp(s * this.C.stealth, 0.1, 1);
+    const g = G.playerSignature == null ? 1 : G.playerSignature;
+    G.playerSignature = damp(g, s, s < g ? 1.4 : 4, dt);
+  },
+
+  // ---------------- AMEAÇAS (mísseis em voo e travas) ----------------
+  scan(mode) {
+    const T = this.thr, P = mode.player; T.n = 0; T.m = null; T.tti = 99; T.lock = null; T.lockP = 0; T.lockN = 0; T.list.length = 0;
+    if (!P || !P.alive) return;
+    for (const p of mode.proj.list) if (p.d.homing && p.target === P) {
+      T.n++; const tti = this.tti(p, P); p.cmTti = tti;
+      if (!T.m || tti < T.tti || (tti >= 99 && T.tti >= 99 && p.pos.distanceToSquared(P.pos) < T.m.pos.distanceToSquared(P.pos))) { T.tti = tti; T.m = p; }
+      if (T.list.length < 3) T.list.push(p);
+    }
+    if (T.m) { T.dist = T.m.pos.distanceTo(P.pos); T.closure = T.tti < 99 ? T.dist / T.tti : 0; }
+    for (const o of mode.ships) {
+      if (o === P || !o.alive || o.disabled || o.target !== P || !(o.lockT > 0.04) || o.jammedT > 0) continue;
+      const k = clamp(o.lockT / (o.lockNeed || 2), 0, 1); T.lockN++; if (k > T.lockP) { T.lockP = k; T.lock = o; }
+    }
+  },
+  beeps(dt) {
+    const T = this.thr;
+    if (T.m) {
+      if ((this.beepT -= dt) <= 0) { this.beepT = clamp((T.tti < 99 ? T.tti : 3) * 0.2, 0.065, 0.32); this.sfx(T.tti < this.C.dgWin ? 'beepHi' : 'beep'); }
+    } else if (T.lock) {
+      if ((this.lockBeepT -= dt) <= 0) { this.lockBeepT = lerp(0.5, 0.1, T.lockP); this.sfx('lockBeep', T.lockP); }
+    } else { this.beepT = 0; this.lockBeepT = 0; }
+  },
+
+  // ---------------- laço principal (espaço) ----------------
   update(mode, dt) {
-    this.cool -= dt;
-    if (this.n < this.max) { this.regenT += dt; if (this.regenT > 25) { this.regenT = 0; this.n++; } } else this.regenT = 0;
-    if (hit('KeyG')) this.fire(mode);
-    const L = this.list;
-    for (let i = L.length - 1; i >= 0; i--) {
-      const d = L[i]; d.life -= dt; d.vel.multiplyScalar(1 - 0.6 * dt); d.pos.addScaledVector(d.vel, dt);
-      _c1.setRGB(1, 0.75 + Math.random() * 0.25, 0.45);
-      FX.add.emit(d.pos.x, d.pos.y, d.pos.z, rand(-6, 6), rand(-6, 6), rand(-6, 6), _c1, 5 + Math.random() * 4, 0.25);
-      if (d.life <= 0) { d.alive = false; L[i] = L[L.length - 1]; L.pop(); }
+    if (!G.d || !this.C) return;
+    const P = mode.player, c = G.d.combat; this.ownWarn = true; this.fr++;
+    this.flareCool -= dt; this.ecmCool = Math.max(0, this.ecmCool - dt); this.dodgeCool = Math.max(0, this.dodgeCool - dt); this.dodgeT = Math.max(0, this.dodgeT - dt);
+    if (c.flares < this.C.flMax) { this.regenT += dt; if (this.regenT >= this.C.flRegen) { this.regenT = 0; c.flares++; } } else this.regenT = 0;
+    if (P && P.alive && !P.disabled) {
+      if (hit('KeyG')) this.fireFlares(mode);
+      if (hit('KeyH')) this.ecm(mode);
+      if (hit('Space')) this.dodge(mode, P.ctrl.sx ? Math.sign(P.ctrl.sx) : 0);
+      if (hit('KeyA')) { if (G.time - this.lastA < 0.28) { this.dodge(mode, -1); this.lastA = -9; } else this.lastA = G.time; }
+      if (hit('KeyD')) { if (G.time - this.lastD < 0.28) { this.dodge(mode, 1); this.lastD = -9; } else this.lastD = G.time; }
     }
-    this.touchBtn(mode);
-  },
-  // botão de toque: aparece piscando quando há míssil travado em você
-  touchBtn(mode) {
-    if (!Touch.enabled) return;
-    if (!this.btn) {
-      const b = document.createElement('b'); b.className = 'tb'; b.id = 'tFlare'; b.dataset.k = 'KeyG'; b.textContent = 'ISCAS';
-      $('touch').appendChild(b); Touch.bindBtn(b); this.btn = b;
-      const st = document.createElement('style');
-      st.textContent = '#tFlare{right:230px;bottom:26px;width:58px;height:58px;flex-direction:column;font-size:11px;border-color:#ff4a3a;color:#ffd0c8;background:rgba(90,10,6,.55);display:none}#tFlare.show{display:flex;animation:flarePulse .5s infinite alternate}#tFlare small{display:block;font-size:9px;opacity:.8}@keyframes flarePulse{to{box-shadow:0 0 18px #ff4a3a;background:rgba(150,20,10,.7)}}';
-      document.head.appendChild(st);
+    this.updFlares(mode, dt);
+    this.updEcm(mode, dt);
+    this.updPD(mode, dt);
+    this.updSig(mode, dt);
+    this.updRoll(mode, dt);
+    this.scan(mode);
+    this.beeps(dt);
+    const T = this.thr, threat = !!(T.m || T.lock);
+    if (threat && !this.wasThreat && c.tut < 3 && G.time - this.tutT > 20) {
+      this.tutT = G.time; c.tut++;
+      G.msg(Touch.enabled ? 'Ameaça de míssil! ISCAS quando a barra tiver o ponteiro no VERDE, ESQUIVA no AMARELO, ECM cega tudo. Asteroides entre vocês quebram a trava.' : 'Ameaça de míssil! [G] iscas no VERDE · [ESPAÇO] esquiva no AMARELO · [H] ECM cega tudo · asteroides entre vocês quebram a trava.', 'warn');
     }
-    const locked = !!(G.missileWarn && G.missileWarn.target === mode.player);
-    this.btn.classList.toggle('show', locked && Touch.mode === 'space');
-    const txt = `ISCAS<small>${this.n}</small>`; if (this.btn._t !== txt) { this.btn._t = txt; this.btn.innerHTML = txt; }
+    this.wasThreat = threat;
+    this.hud(mode);
   },
-  reset() { this.n = this.max; this.regenT = 0; for (const d of this.list) d.alive = false; this.list.length = 0; },
+  // marcadores: mísseis vindo em você e naves interferidas
+  markers(mode) {
+    const P = mode.player; if (!P || !P.alive) return;
+    for (const p of mode.proj.list) if (p.d.homing && p.target === P) Markers.add(p.pos, fmtDist(p.pos.distanceTo(P.pos)), '#ff3a2a', true, 'msl');
+    for (const o of mode.ships) if (o !== P && o.alive && o.jammedT > 0 && !o.disabled && o.pos.distanceToSquared(P.pos) < 3000 * 3000) Markers.add(o.pos, `SEM RADAR ${Math.ceil(o.jammedT)} s`, '#6fe3ff', false, 'jam');
+  },
+
+  // ---------------- HUD ----------------
+  ui() {
+    if (this.U) return this.U;
+    const U = {}, hud = $('hud'); if (!hud) return null;
+    const st = document.createElement('style'); st.textContent = CM_CSS; document.head.appendChild(st);
+    const mk = (tag, id, html, parent) => { const e = document.createElement(tag); e.id = id; if (html) e.innerHTML = html; (parent || hud).appendChild(e); return e; };
+    U.warn = mk('div', 'cmWarn', '<div class="t"></div><div class="bar"><i class="zf"></i><i class="zd"></i><i class="lf"></i><b class="k"></b></div><div class="s"></div><div class="h"></div>');
+    U.t = U.warn.querySelector('.t'); U.zf = U.warn.querySelector('.zf'); U.zd = U.warn.querySelector('.zd'); U.lf = U.warn.querySelector('.lf'); U.k = U.warn.querySelector('.k'); U.s = U.warn.querySelector('.s'); U.h = U.warn.querySelector('.h');
+    U.dir = mk('div', 'cmDir', '<i></i><i></i><i></i><i></i>'); U.chev = Array.from(U.dir.children);
+    U.pop = mk('div', 'cmPop'); U.strip = mk('div', 'cmStrip');
+    U.flash = mk('div', 'cmFlash', '', document.body);
+    return (this.U = U);
+  },
+  touchUI() {
+    const U = this.U; if (U.tb || !Touch.enabled) return;
+    const box = $('touch'); if (!box) return;
+    const old = $('tFlare'); if (old) old.remove();
+    const mk = (id, k, html) => { const b = document.createElement('b'); b.className = 'tb'; b.id = id; b.dataset.k = k; b.innerHTML = html; box.appendChild(b); Touch.bindBtn(b); return b; };
+    U.tb = { fl: mk('tFlare', 'KeyG', 'ISCAS'), dg: mk('tDodge', 'Space', 'ESQUIVA'), ecm: mk('tEcm', 'KeyH', 'ECM') };
+  },
+  pop(text, cls = '') {
+    const U = this.ui(); if (!U) return;
+    U.pop.textContent = text; U.pop.className = cls; void U.pop.offsetWidth; U.pop.className = cls + ' go';
+  },
+  hud(mode) {
+    const U = this.ui(); if (!U) return;
+    const T = this.thr, P = mode.player, C = this.C, c = G.d.combat, touch = Touch.enabled;
+    const state = T.m ? 'msl' : T.lock ? 'lock' : '';
+    // painel de aviso
+    if (!state) cmSet(U.warn, 'cls', '');
+    else if (state === 'msl') {
+      const tti = T.tti, cl = T.closure || 650, z0 = clamp(180 / cl, 0, 3), z1 = clamp(750 / cl, 0, 3), dgw = C.dgWin;
+      cmSet(U.warn, 'cls', 'on msl' + (tti < 1.6 ? ' blink' : ''));
+      cmSet(U.t, 'text', `⚠ MÍSSIL${T.n > 1 ? ' ×' + T.n : ''}`);
+      cmSet(U.s, 'text', `${fmtDist(T.dist)} · ${tti < 99 ? cmSec(tti) : 'afastando'}`);
+      // barra em tempo (0 a 3 s até o impacto): ponteiro anda para a direita; verde = iscas, amarelo = esquiva
+      cmSet(U.zf, 'left', ((1 - z1 / 3) * 100).toFixed(1) + '%'); cmSet(U.zf, 'width', (Math.max(0, z1 - Math.max(z0, dgw)) / 3 * 100).toFixed(1) + '%');
+      cmSet(U.zd, 'left', ((1 - dgw / 3) * 100).toFixed(1) + '%'); cmSet(U.zd, 'width', (dgw / 3 * 100).toFixed(1) + '%');
+      cmSet(U.k, 'left', ((1 - clamp(tti, 0, 3) / 3) * 100).toFixed(1) + '%');
+      let h, cls;
+      if (tti < dgw) { h = touch ? 'ESQUIVE AGORA!' : 'ESQUIVE AGORA! [ESPAÇO]'; cls = 'dg'; }
+      else if (tti <= z1 + 0.05 && c.flares > 0) { h = touch ? 'ISCAS AGORA!' : 'ISCAS AGORA! [G]'; cls = 'fl'; }
+      else if (c.flares <= 0 && this.ecmCool <= 0) { h = touch ? 'SEM ISCAS · USE O ECM' : 'SEM ISCAS · ECM [H]'; cls = 'ecm'; }
+      else if (c.flares <= 0) { h = 'SEM ISCAS · ESQUIVE NO AMARELO'; cls = ''; }
+      else { h = 'PREPARE AS ISCAS'; cls = ''; }
+      if (!touch) h += '<small>[G] iscas no verde · [ESPAÇO] esquiva no amarelo · [H] ECM</small>';
+      cmSet(U.h, 'html', h); cmSet(U.h, 'cls', 'h ' + cls);
+    } else {
+      const o = T.lock, d = o.pos.distanceTo(P.pos);
+      cmSet(U.warn, 'cls', 'on lock' + (T.lockP > 0.65 ? ' blink' : ''));
+      cmSet(U.t, 'text', T.lockN > 1 ? `⚠ TRAVANDO ×${T.lockN}` : '⚠ TRAVANDO EM VOCÊ');
+      cmSet(U.s, 'text', `${o.name} · ${fmtDist(d)}`);
+      cmSet(U.lf, 'width', (T.lockP * 100).toFixed(0) + '%');
+      const ready = this.ecmCool <= 0;
+      cmSet(U.h, 'html', (ready ? (touch ? 'ECM QUEBRA A TRAVA' : 'ECM QUEBRA A TRAVA [H]') : 'SAIA DA MIRA DELE') + (touch ? '' : '<small>vire de lado · fuja do alcance · rocha entre vocês</small>'));
+      cmSet(U.h, 'cls', 'h ' + (ready ? 'ecm' : ''));
+    }
+    // setas de direção ao redor da mira
+    let ci = 0;
+    if (state) {
+      const R = Math.min(innerWidth, innerHeight) * 0.3, cx = innerWidth / 2, cy = innerHeight / 2;
+      const put = (pos, cls) => {
+        if (ci >= U.chev.length) return; const el = U.chev[ci++];
+        _k1.copy(pos).applyMatrix4(camera.matrixWorldInverse);
+        let x = _k1.x, y = _k1.y; if (Math.abs(x) + Math.abs(y) < 1e-3) y = -1; const a = Math.atan2(x, y);
+        cmSet(el, 'display', 'block'); cmSet(el, 'cls', cls);
+        el.style.transform = `translate(${(cx + Math.sin(a) * R) | 0}px,${(cy - Math.cos(a) * R) | 0}px) rotate(${a.toFixed(2)}rad)`;
+      };
+      for (const p of T.list) put(p.pos, '');
+      if (T.lock && ci < U.chev.length) put(T.lock.pos, 'lk');
+    }
+    for (let i = ci; i < U.chev.length; i++) cmSet(U.chev[i], 'display', 'none');
+    // contadores compactos (4x por segundo basta)
+    if ((this.fr & 15) === 0 || !U.strip.innerHTML) {
+    const fl = `<span class="${c.flares ? 'ok' : 'cd'}">ISCAS ${c.flares}/${C.flMax}${touch ? '' : ' <u>[G]</u>'}</span>`;
+    const ec = touch ? `<span class="${this.ecmCool > 0 ? 'cd' : 'ok'}">ECM ${this.ecmCool > 0 ? Math.ceil(this.ecmCool) + 's' : '✓'}</span>` : `<span class="${this.ecmCool > 0 ? 'cd' : 'ok'}">ECM ${this.ecmCool > 0 ? Math.ceil(this.ecmCool) + ' s' : 'PRONTO'} <u>[H]</u></span>`;
+    const dg = touch ? '' : `<span class="${this.dodgeCool > 0 || (P && P.energy < C.dgE) ? 'cd' : 'ok'}">ESQUIVA <u>[ESPAÇO]</u></span>`;
+    const sig = G.playerSignature == null ? 1 : G.playerSignature, sq = Math.round(sig * 20) * 5;
+    const sg = sig < 0.62 ? `<span class="st">${touch ? 'FURTIVO' : 'FURTIVO · ASSINATURA'} ${sq}%</span>` : '';
+    cmSet(U.strip, 'html', fl + ec + dg + sg);
+    }
+    // botões de toque contextuais
+    if (touch) {
+      this.touchUI();
+      const B = U.tb; if (B) {
+        const sp = Touch.mode === 'space' && P && P.alive, msl = sp && !!T.m, lk = sp && !!T.lock;
+        const fz = msl && T.tti >= C.dgWin && T.tti <= clamp(750 / (T.closure || 650), 0, 3) + 0.05;
+        const showFl = msl, showDg = msl, showEcm = sp && (msl || lk);
+        cmSet(B.fl, 'cls', 'tb' + (showFl ? ' show' : '') + (c.flares <= 0 ? ' cd' : fz ? ' hot' : ''));
+        cmSet(B.fl, 'html', `ISCAS<small>${c.flares}</small>`);
+        cmSet(B.dg, 'cls', 'tb' + (showDg ? ' show' : '') + (this.dodgeCool > 0 || (P && P.energy < C.dgE) ? ' cd' : msl && T.tti < C.dgWin ? ' hot' : ''));
+        cmSet(B.ecm, 'cls', 'tb' + (showEcm ? ' show' : '') + (this.ecmCool > 0 ? ' cd' : ' hot'));
+        cmSet(B.ecm, 'html', this.ecmCool > 0 ? `ECM<small>${Math.ceil(this.ecmCool)} s</small>` : 'ECM<small>pronto</small>');
+        const on = showFl || showDg || showEcm; if (this._on !== on) { this._on = on; document.body.classList.toggle('cmOn', on); }
+      }
+    }
+  },
+  // fora do espaço: some com tudo
+  idle() {
+    this.ownWarn = false;
+    if (!this.U) return;
+    const U = this.U; cmSet(U.warn, 'cls', ''); for (const e of U.chev) cmSet(e, 'display', 'none');
+    if (U.tb) { for (const k in U.tb) cmSet(U.tb[k], 'cls', 'tb'); if (this._on) { this._on = false; document.body.classList.remove('cmOn'); } }
+    if (G.state !== 'paused' && G.state !== 'map') cmSet(U.strip, 'html', '');
+  },
+
+  // ---------------- eventos de mísseis ----------------
+  onLost(p, occ, mode) {
+    if (occ) { this.pop('TRAVA QUEBRADA'); if (Sfx.gate('cmOcc', 1500)) G.msg(`Míssil perdeu a trava: ${this.occName(occ)} ficou no caminho!`, 'good'); }
+    else { this.pop('MÍSSIL DESPISTADO'); if (Sfx.gate('cmLost', 1500)) G.msg('Míssil despistado: você saiu do cone do sensor dele.', 'good'); }
+    this.sfx('good');
+  },
+  onShotDown(m, mode) {
+    FX.explosion(m.pos, 0.42, mode.isSurface); _kc.setHex(0xffe0a0); FX.sparks(m.pos, _kc, 14, 70, 1.3);
+    Sfx.explosion(0.35, Sfx.vol(m.pos.distanceTo(camera.position), 200));
+    const P = mode.player, shooter = m.cmShot;
+    if (shooter && shooter.isPlayer) {
+      if (G.d && G.d.combat) G.d.combat.shot = (G.d.combat.shot | 0) + 1;
+      if (m.target === P || m.cmTti != null) { this.pop('MÍSSIL ABATIDO'); this.sfx('good'); }
+      G.hitMarker();
+    }
+  },
+  onDetonate(m, mode) {
+    FX.explosion(m.pos, 0.6, mode.isSurface); Sfx.explosion(0.5, Sfx.vol(m.pos.distanceTo(camera.position), 220));
+    const P = mode.player; if (!P || !P.alive || mode.isSurface) return;
+    const d = m.pos.distanceTo(P.pos); if (d > 30) return;
+    const amt = m.dmg * 0.4 * (1 - d / 30); P.damage(amt, m.owner, m.pos.clone()); G.shake(0.3);
+    if (Sfx.gate('cmSplash', 2000)) G.msg('As iscas saíram tarde: o míssil explodiu nelas, colado em você.', 'warn');
+  },
+
+  // ---------------- sons (usa Sfx.x do agente Som se existir; senão sintetiza com Sfx.tone/Sfx.noise) ----------------
+  sfx(name, a) {
+    if (!Sfx.ctx) return;
+    const own = { flares: 'flares', flarePop: 'flarePop', ecm: 'ecm', dodge: 'dodge', good: 'cmGood', beep: 'missileBeep', beepHi: 'missileBeepHi', lockBeep: 'lockBeep' }[name];
+    if (own && typeof Sfx[own] === 'function') { Sfx[own](a); return; }
+    switch (name) {
+      case 'flares': Sfx.noise(0.14, 0.13, 7000, 2500, 'highpass', 0.7); Sfx.tone('sine', 240, 70, 0.09, 0.12); Sfx.noise(1.5, 0.045, 2500, 7000, 'bandpass', 0.8, 0.2); break;
+      case 'flarePop': Sfx.noise(0.1, 0.07, 6500, 2600, 'highpass', 0.7); Sfx.tone('sine', 300, 90, 0.06, 0.06); break;
+      case 'ecm':
+        Sfx.tone('sawtooth', 2600, 70, 0.7, 0.07); Sfx.tone('sine', 140, 38, 0.8, 0.2); Sfx.noise(0.9, 0.12, 9000, 300, 'bandpass', 1.6);
+        for (let i = 0; i < 5; i++) Sfx.tone('square', rand(1800, 4200), rand(300, 900), 0.04, 0.025, 0.08 + i * 0.07);
+        break;
+      case 'dodge': Sfx.noise(0.42, 0.16, 400, 3200, 'bandpass', 1.1); Sfx.noise(0.32, 0.08, 3000, 500, 'bandpass', 1, 0.14); Sfx.noise(0.12, 0.09, 1800, 400, 'lowpass'); break;
+      case 'good': Sfx.tone('triangle', 880, 880, 0.07, 0.05); Sfx.tone('triangle', 1320, 1320, 0.1, 0.05, 0.07); Sfx.tone('triangle', 1760, 1760, 0.14, 0.04, 0.14); break;
+      case 'beep': Sfx.tone('square', 1568, 1568, 0.045, 0.04); break;
+      case 'beepHi': Sfx.tone('square', 1976, 1976, 0.04, 0.05); break;
+      case 'lockBeep': { const f = 880 + (a || 0) * 400; Sfx.tone('square', f, f, 0.05, 0.03); break; }
+    }
+  },
+
+  // ---------------- ciclo de vida ----------------
+  onLoad(mode) {
+    this.salvos.length = 0; this.ecmT = -1; this.rollT = 0; this.dodgeT = 0; this.nearAst = 1e9; this.astT = 0;
+    G.playerSignature = 1;
+    if (!this.ecmMesh) { this.ecmMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 40, 20), ECM_MAT); this.ecmMesh.frustumCulled = false; this.ecmMesh.renderOrder = 7; }
+    this.ecmMesh.visible = false; mode.scene.add(this.ecmMesh);
+  },
+  resetRun() { this.salvos.length = 0; this.flareCool = 0; this.ecmCool = 0; this.dodgeCool = 0; this.dodgeT = 0; this.rollT = 0; this.regenT = 0; G.playerSignature = 1; },
+  onDock() { if (!G.d || !G.d.combat) return; this.recalc(); G.d.combat.flares = this.C.flMax; this.resetRun(); },
 };
-Bus.on('space:update', (m, dt) => Flares.update(m, dt));
-Bus.on('dock', () => Flares.reset());
-Bus.on('space:load', () => { for (const d of Flares.list) d.alive = false; Flares.list.length = 0; });
+G.combat = Combat; // acesso de depuração/testes: CORSARIO.G.combat
+if (G.playerSignature == null) G.playerSignature = 1;
+
+// ---------- projéteis: substitui o update do núcleo (mísseis com vida, contramedidas e abate) ----------
+{
+  const _spawn = Projectiles.prototype.spawn;
+  Projectiles.prototype.spawn = function (...a) {
+    const p = _spawn.apply(this, a);
+    if (p.d.homing) { p.hp = CM_MISSILE_HP; p.cmPass = 0; p.cmOcc = 0; p.cmLosT = Math.random() * 0.1; p.cmBlind = 0; }
+    return p;
+  };
+}
+// guia do míssil: perseguição com antecipação, cone do sensor, linha de visada, iscas e ECM
+function cmGuide(p, dt, mode, P) {
+  const d = p.d, CM = Combat;
+  p.sp = Math.min(d.maxv, p.sp + d.accel * dt);
+  const h = _g1.copy(p.vel).normalize();
+  if (p.cmPass > 0) p.cmPass -= dt;
+  const tg = p.target;
+  if (p.cmSpin) h.addScaledVector(p.cmSpin, dt * 1.3).normalize(); // cego pelo ECM: curva para fora
+  if (tg && tg.alive) {
+    const dist = tg.pos.distanceTo(p.pos);
+    if (tg.isDecoy) {
+      if (dist < 14) { p.cmDet = true; p.life = 0; return; } // explodiu na isca
+      _g2.subVectors(tg.pos, p.pos).normalize();
+    } else {
+      _g2.copy(tg.pos); if (tg.vel) _g2.addScaledVector(tg.vel, dist / p.sp * 0.6); _g2.sub(p.pos).normalize();
+    }
+    const ang = h.angleTo(_g2);
+    let lost = 0, occ = null;
+    if (!mode.isSurface && !tg.isDecoy) {
+      if ((p.cmLosT -= dt) <= 0) { p.cmLosT = 0.1; occ = CM.occluder(mode, p.pos, tg.pos); p.cmOcc = occ ? p.cmOcc + 0.1 : 0; p.cmOccBy = occ; }
+      if (p.cmOcc >= 0.2) lost = 2;
+    }
+    if (!lost) {
+      if (ang < (d.seeker || 1.9)) { const k = Math.min(1, d.turn * dt / Math.max(ang, 1e-4)); h.lerp(_g2, k).normalize(); }
+      else if (d.seeker) lost = 1;
+    }
+    if (lost) { p.target = null; if (tg.isPlayer) CM.onLost(p, lost === 2 ? p.cmOccBy : null, mode); }
+    else if (P && tg === P && CM.salvos.length) CM.seduce(p, P, dist, h);
+  }
+  p.vel.copy(h).multiplyScalar(p.sp);
+  p.mesh.quaternion.setFromUnitVectors(AX_Z, h);
+  _g3.copy(p.pos).addScaledVector(h, 1.8);
+  FX.add.emit(_g3.x, _g3.y, _g3.z, -h.x * 20, -h.y * 20, -h.z * 20, COL.fire[0], 3.2, 0.12, 0, 0);
+  FX.smoke.emit(_g3.x, _g3.y, _g3.z, rand(-2, 2), rand(-2, 2), rand(-2, 2), _kc.setRGB(0.55, 0.55, 0.55), 2.2, 1.0, 1.6, 0.5, 0, 0.5);
+  if (p.cmBlind && Math.random() < 0.4) { _kc.setRGB(0.45, 0.9, 1); FX.add.emit(_g3.x + rand(-2, 2), _g3.y + rand(-2, 2), _g3.z + rand(-2, 2), rand(-20, 20), rand(-20, 20), rand(-20, 20), _kc, rand(1, 2.2), 0.12); }
+}
+const _cmMsl = [];
+Projectiles.prototype.update = function (dt, mode) {
+  const L = this.list, P = mode.isSurface ? null : mode.player, CM = Combat;
+  _cmMsl.length = 0; let shooters = 0;
+  // passo 1: movimento, guiagem e colisão com naves/cenário
+  for (let i = L.length - 1; i >= 0; i--) {
+    const p = L[i]; p.prev.copy(p.pos);
+    if (p.d.homing) cmGuide(p, dt, mode, P);
+    if (p.d.grav) { p.vel.y -= p.d.grav * dt; p.mesh.quaternion.setFromUnitVectors(AX_Z, _g1.copy(p.vel).normalize()); }
+    p.pos.addScaledVector(p.vel, dt); p.life -= dt;
+    let dead = p.life <= 0;
+    if (!dead && !p.cmPD) {
+      if (p.d.homing && P && (p.cmPass > 0 || CM.dodgeT > 0)) { const f = p.faction; p.faction = P.faction; dead = mode.projectileHit(p); p.faction = f; } // esquiva: atravessa você
+      else dead = mode.projectileHit(p);
+    }
+    p.cmDead = dead;
+    if (!dead) { if (p.d.homing) { if (p.hp > 0 && !(p.owner && p.owner.isPlayer)) _cmMsl.push(p); } else if (p.owner && p.owner.isPlayer) shooters++; }
+  }
+  // passo 2: tiros do jogador (e da defesa de ponto) contra mísseis inimigos
+  if (_cmMsl.length && shooters) for (const p of L) {
+    if (p.cmDead || p.d.homing || !p.owner || !p.owner.isPlayer) continue;
+    const r = p.cmPD ? 10 : p.d.ball ? 6 : 4;
+    for (const m of _cmMsl) {
+      if (m.cmDead || !cmRel(p, m, r)) continue;
+      p.cmDead = true; m.hp -= p.dmg; _kc.setHex(0xffd090); FX.sparks(m.pos, _kc, 5, 35, 1);
+      if (m.hp <= 0) { m.cmDead = true; m.cmShot = p.owner; }
+      break;
+    }
+  }
+  // passo 3: remoção
+  for (let i = L.length - 1; i >= 0; i--) {
+    const p = L[i];
+    if (!p.cmDead) { p.mesh.position.copy(p.pos); continue; }
+    if (p.d.homing) { if (p.cmShot) CM.onShotDown(p, mode); else if (p.cmDet) CM.onDetonate(p, mode); else if (p.life <= 0) FX.explosion(p.pos, 0.5, mode.isSurface); }
+    this.group.remove(p.mesh); this.pool.push(p.mesh); L[i] = L[L.length - 1]; L.pop();
+  }
+};
+
+// ---------- mira do jogador: trava nos mísseis que vêm de frente (para poder abatê-los) ----------
+{
+  const _pc = SpaceMode.prototype.playerControl;
+  SpaceMode.prototype.playerControl = function (dt) {
+    _pc.call(this, dt);
+    const s = this.player; if (!s || !s.alive) return;
+    s.fwd(_k1); let best = null, bd = 1100;
+    const cone = Touch.enabled ? 0.97 : 0.985;
+    for (const p of this.proj.list) {
+      if (!p.d.homing || p.target !== s) continue;
+      _k2.subVectors(p.pos, s.pos); const d = _k2.length(); if (d > bd || d < 40) continue;
+      if (_k2.multiplyScalar(1 / d).dot(_k1) < cone) continue; bd = d; best = p;
+    }
+    if (!best) return;
+    const spd = PT.laser.speed; _k3.copy(best.pos);
+    for (let it = 0; it < 2; it++) { const t = _k3.distanceTo(s.pos) / spd; _k3.copy(best.pos).addScaledVector(_k4.subVectors(best.vel, s.vel), t); }
+    s.aimPt.copy(_k3); s.aimPoint = s.aimPt;
+  };
+}
+
+// ---------- trava dos inimigos: linha de visada bloqueada (asteroide/planeta) impede travar ----------
+{
+  const wrapLock = proto => {
+    const _u = proto.update;
+    proto.update = function (dt, mode) {
+      _u.call(this, dt, mode);
+      const s = this.s, P = mode.player;
+      if (!P || mode.isSurface || s.target !== P || !(s.lockT > 0 || s.ctrl.fire2)) { s.cmLosT = 0; return; }
+      if ((s.cmLosT = (s.cmLosT || 0) - dt) <= 0) { s.cmLosT = 0.25; s.cmOcc = !!Combat.occluder(mode, s.pos, P.pos); }
+      if (s.cmOcc) {
+        s.lockT = Math.max(0, s.lockT - dt * 3); s.locking = false;
+        if (s.ctrl.fire2) { s.ctrl.fire2 = false; if (Sfx.gate('cmLockOcc', 3000)) G.msg(`${s.name} perdeu a trava: há rocha entre vocês.`, 'good'); }
+      }
+    };
+  };
+  wrapLock(AI.prototype);
+  if (typeof CapitalAI === 'function') wrapLock(CapitalAI.prototype);
+}
+
+// ---------- o aviso antigo do núcleo vira o painel novo (texto e bipe próprios) ----------
+{
+  const _warn = G.warn;
+  G.warn = function (t) { if (Combat.ownWarn && typeof t === 'string' && t.indexOf('MÍSSIL TRAVADO') >= 0) return; return _warn.call(this, t); };
+  const _lw = Sfx.lockWarn;
+  Sfx.lockWarn = function () { if (Combat.ownWarn) return; return _lw.apply(this, arguments); };
+}
+
+// ---------- estação: aba CONTRAMEDIDAS ----------
+Station.extra.push({
+  id: 'contra', label: 'CONTRAMEDIDAS',
+  render() {
+    const d = G.d, c = d.combat, C = Combat.C;
+    let h = '<h3>CONTRAMEDIDAS · A ARTE DE NÃO MORRER</h3><p class="dim" style="font-size:12.5px">Míssil travado não é sentença de morte. É só uma conversa difícil. Equipamento vale para todas as suas naves.</p>';
+    h += '<table class="t"><tr><th>EQUIPAMENTO</th><th>NÍVEL</th><th>PREÇO</th><th></th></tr>';
+    for (const it of CM_ITEMS) {
+      const l = c[it.k] | 0, maxed = l >= it.max, cost = maxed ? 0 : it.cost[l];
+      h += `<tr><td>${it.nome}<br><span class="dim" style="font-size:11px">${it.desc(l)}</span></td><td style="white-space:nowrap">${Array.from({ length: it.max }, (_, i) => `<span class="lv ${i < l ? 'f' : ''}"></span>`).join('')}</td>`
+        + `<td>${maxed ? 'MÁX.' : '₡' + fmt(cost)}</td><td><span class="btn sm ${maxed || d.credits < cost ? 'dis' : ''}" data-a="cm:${it.k}">${l ? 'Melhorar' : 'Instalar'}</span></td></tr>`;
+    }
+    h += `</table><p class="dim" style="font-size:12px">Iscas a bordo: ${c.flares}/${C.flMax} (recarregadas de graça a cada atracação) · Mísseis abatidos na carreira: ${c.shot | 0}</p>`;
+    const T = Touch.enabled;
+    h += '<h3>COMO ESCAPAR DE UM MÍSSIL</h3><ul class="cmTips">'
+      + `<li><b>TRAVANDO</b>: o inimigo precisa de ~2 s com você na mira. Vire de lado, saia do alcance (1,4 km), ou ponha um asteroide entre vocês. O <b>ECM</b> ${T ? '(botão azul)' : '[H]'} quebra a trava na hora.</li>`
+      + `<li><b>ISCAS</b> ${T ? '(botão ISCAS)' : '[G]'}: solte quando o ponteiro da barra estiver no <b>verde</b>. Cedo demais, elas apagam; tarde demais, o míssil explode nelas colado em você. Cortar o motor deixa você mais frio que o magnésio.</li>`
+      + `<li><b>ESQUIVA</b> ${T ? '(botão ESQUIVA)' : '[ESPAÇO] ou A/D duas vezes'}: tonneau lateral no <b>amarelo</b>, o último meio segundo. O míssil passa direto. Gasta energia.</li>`
+      + '<li><b>ABATER</b>: míssil vindo de frente? A mira trava nele. Dois lasers ou um tiro de canhão bastam.</li>'
+      + '<li><b>SUMIR</b>: no cinturão, motor cortado colado nas rochas, sua assinatura despenca e os perseguidores perdem você.</li></ul>';
+    return h;
+  },
+  act(cmd, x) {
+    if (cmd !== 'cm') return false;
+    const d = G.d, c = d.combat, it = CM_ITEMS.find(i => i.k === x); if (!it) return true;
+    const l = c[it.k] | 0; if (l >= it.max) return true;
+    const cost = it.cost[l]; if (d.credits < cost) { Sfx.deny(); return true; }
+    d.credits -= cost; c[it.k] = l + 1; Sfx.coin(); Combat.recalc(); c.flares = Combat.C.flMax;
+    G.msg(`${it.nome} ${l ? 'melhorado' : 'instalado'}. O mecânico jura que funciona.`, 'good');
+    return true;
+  },
+});
+
+// ---------- save, eventos ----------
+Bus.on('save:ready', d => {
+  const c = d.combat || (d.combat = {});
+  for (const it of CM_ITEMS) c[it.k] = clamp(c[it.k] | 0, 0, it.max);
+  c.tut = c.tut | 0; c.shot = c.shot | 0;
+  Combat.recalc();
+  c.flares = typeof c.flares === 'number' ? clamp(c.flares, 0, Combat.C.flMax) : Combat.C.flMax;
+  Combat.resetRun();
+});
+Bus.on('space:load', m => Combat.onLoad(m));
+Bus.on('space:update', (m, dt) => Combat.update(m, dt));
+Bus.on('space:hud', m => Combat.markers(m));
+Bus.on('dock', () => Combat.onDock());
+Bus.on('player:died', () => Combat.resetRun());
+Bus.on('land', () => { G.playerSignature = 1; });
+Bus.on('frame', (dt, st) => { if (st !== 'space') Combat.idle(); });
+
+// ---------- controles documentados na tela de CONTROLES ----------
+{
+  const grids = document.querySelectorAll('#sCtrl .ctrls');
+  const add = (g, k, t) => { if (!g) return; const b = document.createElement('b'); b.textContent = k; const s = document.createElement('span'); s.textContent = t; g.appendChild(b); g.appendChild(s); };
+  add(grids[0], 'ISCAS · ESQUIVA · ECM', 'Aparecem à direita quando um míssil vem em você ou alguém trava. Iscas com o ponteiro no verde, esquiva no amarelo; o ECM (azul) cega tudo por perto');
+  add(grids[1], 'G', 'Soltar iscas (salva de magnésio que engana mísseis)');
+  add(grids[1], 'ESPAÇO', 'Esquiva: tonneau lateral (A/D escolhem o lado; ou toque duas vezes em A ou D)');
+  add(grids[1], 'H', 'Pulso ECM: cega mísseis e tira o radar dos inimigos próximos');
+}
+} // fim do bloco do Combate
 
 // (módulo vazio — preenchido pelo agente responsável)
 
