@@ -2214,6 +2214,71 @@ function greebles(g, m, rng, n, x0, x1, y, z0, z1, s = 1, down = false) { // det
 function pipeRun(g, m, x, y, z0, z1, r) { mk(g, zCyl(r, r, Math.abs(z1 - z0), 8), m.metal, x, y, (z0 + z1) / 2); for (let z = Math.min(z0, z1) + 4; z < Math.max(z0, z1); z += 8) mk(g, zCyl(r * 1.5, r * 1.5, 0.6, 8), m.dark, x, y, z); }
 function barbette(g, m, x, y, z, r, down = false) { mk(g, new THREE.CylinderGeometry(r, r * 1.15, 1.6, 14), m.dark, x, y + (down ? 0.8 : -0.8), z); }
 
+// ---------- detalhe de casco das capitais (de perto): chapas em tons variados, nervuras, chanfros, luzes, grelhas, antenas ----------
+// tudo vira vértice colorido no "assado" da nave: não acrescenta draw calls
+const _capSh = {};
+function capShades(m) {
+  const k = m.hull.uuid; if (_capSh[k]) return _capSh[k];
+  const S = c => { const x = new THREE.MeshStandardMaterial({ color: c, map: PANEL, metalness: .22, roughness: .55 }); x.userData.k = 'lit'; return x; };
+  const h = m.hull.color, a = m.accent.color, d = new THREE.Color(0x34363b);
+  return _capSh[k] = [0.78, 0.88, 1.1, 1.2].map(f => S(h.clone().multiplyScalar(f))).concat([S(h.clone().lerp(a, 0.38)), S(h.clone().lerp(d, 0.55))]);
+}
+function plateGeo(w, h, d, rng) { // chapa com textura deslocada: quebra a repetição dos painéis
+  const g = uvBox(w, h, d, rng.r(2.5, 5)), uv = g.attributes.uv, ox = rng.r(0, 9), oy = rng.r(0, 9);
+  for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) + ox, uv.getY(i) + oy);
+  return g;
+}
+// detalha as faces de um bloco de casco que já existe (caixa w×h×d centrada em x,y,z)
+// o: { top, sides, bot (faces com chapas), ribs, ribSides, rib (passo), cell, ch (chanfros), lights, vents, ant (antenas), pipes }
+function capHull(g, m, rng, w, h, d, x, y, z, o = {}) {
+  const sh = capShades(m), cell = o.cell || 7, th = 0.26, top = o.top !== false, sides = o.sides !== false;
+  const faces = []; if (top) faces.push(1); if (sides) faces.push(2, 3); if (o.bot) faces.push(4);
+  for (const f of faces) {
+    const hz = f === 1 || f === 4, A = hz ? w : h, nA = Math.max(1, Math.round(A / cell)), nZ = Math.max(1, Math.round(d / cell)), ca = A / nA, cz = d / nZ;
+    for (let i = 0; i < nA; i++) for (let j = 0; j < nZ; j++) {
+      if (!rng.c(0.66)) continue;
+      const span = j < nZ - 1 && rng.c(0.3) ? 2 : 1, a0 = -A / 2 + (i + 0.5) * ca, z0 = z - d / 2 + (j + span / 2) * cz;
+      const pa = ca - 0.7 - rng.r(0, 0.9), pz = cz * span - 0.7 - rng.r(0, 1.2), mat = sh[rng.i(0, sh.length - 1)], t2 = th * rng.r(0.7, 1.5);
+      if (hz) mk(g, plateGeo(pa, t2, pz, rng), mat, x + a0, y + (f === 1 ? 1 : -1) * (h / 2 + t2 / 2), z0);
+      else mk(g, plateGeo(t2, pa, pz, rng), mat, x + (f === 3 ? 1 : -1) * (w / 2 + t2 / 2), y + a0, z0);
+      if (span === 2) j++;
+    }
+  }
+  if (o.ribs !== false) { // nervuras estruturais
+    const n = Math.max(2, Math.round(d / (o.rib || 11)));
+    for (let k = 1; k < n; k++) {
+      const zz = z - d / 2 + k * d / n;
+      if (top) bx(g, m.dark, w + 0.7, 0.6, 1.0, x, y + h / 2 + 0.3, zz, 0, 0, 0, 3);
+      if (o.bot) bx(g, m.dark, w + 0.7, 0.6, 1.0, x, y - h / 2 - 0.3, zz, 0, 0, 0, 3);
+      if (o.ribSides !== false) for (const s of [-1, 1]) bx(g, m.dark, 0.6, h + 0.7, 1.0, x + s * (w / 2 + 0.3), y, zz, 0, 0, 0, 3);
+    }
+  }
+  if (o.ch !== false) { // chanfros nas quinas longas
+    const c = clamp(Math.min(w, h) * 0.085, 1.1, 2.8);
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) bx(g, sy > 0 ? sh[4] : sh[5], c, c, d + 0.3, x + sx * w / 2, y + sy * h / 2, z, 0, 0, Math.PI / 4, 5);
+  }
+  if (o.lights !== false) { // luzes de posição ao longo das quinas de cima e luzes de canto
+    const step = o.lstep || 7;
+    for (const s of [-1, 1]) for (let zz = z - d / 2 + step / 2; zz < z + d / 2; zz += step) if (rng.c(0.75)) mk(g, new THREE.BoxGeometry(0.35, 0.4, 1.1), m.light, x + s * (w / 2 + 0.2), y + h / 2 - 1.4, zz);
+    for (const s of [-1, 1]) { navLight(g, s < 0 ? m.red : m.green, x + s * (w / 2 + 0.4), y + h / 2 + 0.4, z + d / 2 - 0.8, 0.45); navLight(g, m.white, x + s * (w / 2 + 0.4), y + h / 2 + 0.4, z - d / 2 + 0.8, 0.4); }
+  }
+  for (let v = 0; v < (o.vents || 0); v++) { // grelhas de ventilação no topo
+    const vw = rng.r(2.6, 4.2), vx = x + rng.r(-w / 2 + vw, w / 2 - vw), vz = z + rng.r(-d / 2 + 3, d / 2 - 3), yt = y + h / 2;
+    bx(g, m.metal, vw + 0.6, 0.3, 4.2, vx, yt + 0.15, vz, 0, 0, 0, 3);
+    for (let b = 0; b < 5; b++) mk(g, new THREE.BoxGeometry(vw, 0.35, 0.32), m.dark, vx, yt + 0.45, vz - 1.6 + b * 0.8);
+    if (rng.c(0.5)) mk(g, new THREE.BoxGeometry(vw * 0.8, 0.12, 3.2), m.hot, vx, yt + 0.31, vz);
+  }
+  for (let a = 0; a < (o.ant || 0); a++) { // antenas e mastros de comunicação
+    const ax = x + rng.r(-w / 2 + 2, w / 2 - 2), az = z + rng.r(-d / 2 + 2, d / 2 - 2), ah = rng.r(4, 11), yt = y + h / 2;
+    mk(g, new THREE.CylinderGeometry(0.16, 0.3, ah, 6), m.metal, ax, yt + ah / 2, az);
+    mk(g, new THREE.BoxGeometry(rng.r(1.8, 3.4), 0.16, 0.16), m.metal, ax, yt + ah * 0.72, az);
+    if (rng.c(0.5)) mk(g, new THREE.BoxGeometry(0.16, 0.16, rng.r(1.4, 2.6)), m.metal, ax, yt + ah * 0.5, az);
+    if (rng.c(0.35)) mk(g, new THREE.SphereGeometry(1.4, 10, 5, 0, TAU, 0, 0.9), m.metal, ax + 1.2, yt + ah * 0.45, az, -0.9, rng.r(0, TAU), 0);
+    navLight(g, rng.c(0.5) ? m.red : m.white, ax, yt + ah + 0.2, az, 0.32);
+  }
+  if (o.pipes) for (const s of [-1, 1]) { pipeRun(g, m, x + s * (w / 2 + 0.75), y - h * 0.22, z - d / 2 + 1.5, z + d / 2 - 1.5, 0.45); if (top) pipeRun(g, m, x + s * w * 0.3, y + h / 2 + 0.6, z - d / 2 + 2, z + d / 2 - 2, 0.38); }
+}
+
 // ---------- torretas instanciadas (cabeça + canos, cores nos vértices) ----------
 const TURRET_KIND = {
   leve: { gy: 0.55, gz: -0.3, range: 760, rate: 0.3, pt: 'torreta', turn: 3.2 },
@@ -2562,6 +2627,10 @@ const SHIP_BUILD = {
     greebles(g, m, rng, 16, -7, 7, 13, -22, 14, 0.9); greebles(g, m, rng, 18, -16, 16, 8, 23, 42, 1); greebles(g, m, rng, 20, -7, 7, -15.5, -34, 34, 1, true);
     greebles(g, m, rng, 14, -18, 18, 11, 45, 67, 1.2);
     navLight(g, m.white, 0, 0.5, -78.3, 0.6);
+    // detalhe de casco visto de perto (as laterais já têm janelas, faixas e chanfros)
+    for (const [w, h, d, z] of [[24, 13, 34, -31], [30, 15, 36, 4], [34, 16, 22, 33], [40, 22, 24, 56]]) capHull(g, m, rng, w, h, d, 0, 0, z, { sides: false, bot: true, ch: false, ribSides: false, cell: 6.5, vents: 1 });
+    capHull(g, m, rng, 16, 6, 40, 0, 10, -4, { sides: false, ch: false, cell: 5, vents: 1, ant: 1 });
+    capHull(g, m, rng, 12, 6, 26, 0, 16, 14, { sides: false, ch: false, cell: 5, ant: 2 });
     const boxes = [[0, 0, -63, 7, 4, 15], [0, 0, -31, 12, 6.5, 17], [0, 0, 4, 15, 7.5, 18], [0, 0, 33, 17, 8, 11], [0, 0, 56, 20, 11, 12], [0, 10, -6, 8, 3, 22], [0, 16, 14, 6, 3, 13], [0, 23, 27, 9, 4, 6],
       [0, -11, 0, 8, 4.5, 35], [0, -10.5, -43, 10, 4.5, 13], [-19, 2, 4, 5, 3, 9], [19, 2, 4, 5, 3, 9]];
     return { g, guns, engines, turrets, subs, boxes, airlock: { p: new V3(21, -1, 33), n: new V3(1, 0, 0) }, hangar: { p: new V3(0, -10.5, -62), d: new V3(0, -0.12, -1).normalize() }, beacon: new V3(4, 36.2, 30) };
@@ -2629,6 +2698,8 @@ const SHIP_BUILD = {
     mk(g, new THREE.TorusGeometry(2.3, 0.3, 6, 18).rotateY(Math.PI / 2), m.green, -14.2, -4, -26);
     mk(g, new THREE.CircleGeometry(1.9, 16).rotateY(-Math.PI / 2), m.dark, -14.15, -4, -26);
     for (const s of [-1, 1]) { mk(g, zCyl(1, 1.2, 12, 10), m.metal, s * 4, 4, -82); guns.push({ p: new V3(s * 4, 4, -89), t: 'canhao' }); }
+    capHull(g, m, rng, 30, 22, 14, 0, 0, 55, { bot: true, cell: 6, vents: 1, ant: 1, pipes: true });
+    capHull(pod, m, rng, 22, 16, 62, 0, 0, 0, { sides: false, ribs: false, ch: false, cell: 7, vents: 2 });
     const boxes = [[0, 0, -5, 12, 9, 55], [0, -2, -73, 9, 5, 13], [24, -4, 2, 11, 8, 31], [0, 0, 55, 15, 11, 7], [-6, 15, 30, 7, 5, 7], [-23, 12, 22, 4, 12, 5], [23, 12, 22, 4, 12, 5], [0, 26, 22, 12, 4, 5]];
     return { g, guns, engines, turrets, subs, boxes, airlock: { p: new V3(-15.8, -4, -26), n: new V3(-1, 0, 0) }, hangar: { p: new V3(24, -4, -36), d: new V3(0.04, 0, -1).normalize() }, beacon: new V3(-10, 34, 33) };
   },
@@ -2652,6 +2723,9 @@ const SHIP_BUILD = {
       if (rng.c(0.13)) continue;
       const cm = CONT_MATS[(ci++ * 7 + (y > 0 ? 2 : 0)) % CONT_MATS.length];
       bx(g, cm, 13, 11, 15.6, sx * 23.5, y, z, 0, 0, 0, 6); mk(g, new THREE.BoxGeometry(13.3, 0.6, 0.6), m.dark, sx * 23.5, y + 5.6, z - 7.8);
+      for (let k = 0; k < 6; k++) mk(g, new THREE.BoxGeometry(0.4, 10, 0.8), cm, sx * 30.15, y, z - 6.4 + k * 2.56); // corrugação
+      for (const e of [-7.6, 7.6]) mk(g, new THREE.BoxGeometry(0.8, 11.2, 0.8), m.dark, sx * 30.05, y, z + e);
+      mk(g, new THREE.BoxGeometry(0.9, 0.6, 15.6), m.dark, sx * 30.1, y - 5.3, z);
     }
     for (const z of [-34, -0.5, 34.5]) if (rng.c(0.85)) bx(g, CONT_MATS[(ci++) % CONT_MATS.length], 11, 9, 15.6, 0, 15.6, z, 0, 0, 0, 6);
     // refinarias
@@ -2684,6 +2758,12 @@ const SHIP_BUILD = {
     mk(g, new THREE.CircleGeometry(2.1, 16).rotateY(Math.PI / 2), m.dark, 24.95, -2, 79);
     greebles(g, m, rng, 30, -18, 18, 15, 72, 104, 1.3); greebles(g, m, rng, 16, -9, 9, 9, -72, -54, 1.1);
     for (const s of [-1, 1]) { mk(g, zCyl(1.1, 1.3, 9, 10), m.metal, s * 6, -5, -77); guns.push({ p: new V3(s * 30, 0, -92), t: 'canhao' }); }
+    // detalhe de casco visto de perto (bloco dianteiro, habitação, motores, ponte)
+    capHull(g, m, rng, 22, 18, 20, 0, 0, -63, { bot: true, cell: 6, vents: 1, ant: 1 });
+    capHull(g, m, rng, 44, 30, 34, 0, 0, 88, { sides: false, bot: true, cell: 7, vents: 2, ant: 2 });
+    capHull(g, m, rng, 50, 34, 16, 0, 0, 113, { bot: true, cell: 6.5, vents: 2, ant: 2, pipes: true });
+    capHull(g, m, rng, 22, 8, 14, 0, 19, 92, { sides: false, ribs: false, ch: false, lights: false, cell: 4.5, ant: 2 });
+    for (let i = 0; i < 12; i++) { const a = i * TAU / 12 + TAU / 24; mk(g, new THREE.BoxGeometry(0.6, 0.6, 30), m.light, Math.cos(a) * 24.4, Math.sin(a) * 24.4, -90, 0, 0, a); } // faixas acesas no tambor da broca
     const boxes = [[0, 0, -90, 24, 24, 17], [0, 0, -125, 13, 13, 16], [0, 0, -63, 11, 9, 10], [0, 0, 8, 16, 11, 62], [-24, 0, 9, 7, 12, 52], [24, 0, 9, 7, 12, 52], [0, 15, 0, 6, 5, 43], [0, 0, 88, 22, 15, 17], [0, 19, 92, 11, 4, 7], [0, 0, 113, 25, 17, 8], [-8, 18, 52, 5, 11, 5], [8, 18, 58, 5, 11, 5]];
     return { g, guns, engines, turrets, subs, boxes, airlock: { p: new V3(27, -2, 79), n: new V3(1, 0, 0) }, vents: [new V3(-8, 30, 52), new V3(8, 30, 58)], beacon: new V3(6, 35.2, 96) };
   },
@@ -4929,6 +5009,31 @@ const FLEET_CALLSIGNS = {
   cacador: ['"A Viúva"', '"O Cobrador"', '"Sete-Dedos"', '"Madame Nil"', '"Ossada"', '"Gentil"'],
   patrulha: ['Rocha', 'Vasconcelos', 'Ibarra', 'Moraes', 'Kessler', 'Okafor', 'Lindqvist'],
 };
+// tamanho que a câmera de perseguição enquadra (0 = nave pequena, câmera padrão)
+function camSize(s) {
+  if (s._camS != null) return s._camS;
+  const big = s.capital || s.def.grande || s.radius >= 12;
+  return s._camS = big ? Math.max((s.def.len || s.radius * 2) / 2, s.ext ? s.ext.z : 0, s.radius * 0.9) : 0;
+}
+// distância do ponto da mira (nas naves grandes fica mais longe, senão a paralaxe põe a mira em cima do casco)
+function aimDist(s) { const S = camSize(s); return S ? 800 + S * 3 : 800; }
+// desvio da estrela (centro na origem): devolve em `out` a direção `dir` (unitária) corrigida para não passar a menos
+// de R do centro dentro de `look` metros; já dentro de R, aponta para fora. true = houve correção
+const _nvS = new V3();
+function nvSunDeflect(p, dir, look, R, out) {
+  out.copy(dir); const d = p.length(); if (d > R + look) return false;
+  if (d < R) {
+    _nvS.copy(p).divideScalar(d || 1); const inw = Math.min(0, out.dot(_nvS));
+    out.addScaledVector(_nvS, -inw + 0.5 + (R - d) / R * 2).normalize(); return true;
+  }
+  const tc = -p.dot(out); if (tc <= 0) return false;
+  const tt = Math.min(tc, look); _nvS.copy(p).addScaledVector(out, tt); const cd = _nvS.length();
+  if (cd > R * 1.06) return false;
+  if (cd < 1e-3) { _nvS.set(0, 1, 0).cross(out); if (_nvS.lengthSq() < 1e-6) _nvS.set(1, 0, 0); }
+  _nvS.normalize(); out.addScaledVector(_nvS, (R * 1.15 - cd) / Math.max(tt, R * 0.5) * 1.6 + 0.15).normalize(); return true;
+}
+const SUN_KEEP = 2.2; // zona que a IA evita (× raio da estrela)
+const _nvD = new V3(), _nvF = new V3();
 class AI {
   constructor(ship, role) {
     this.s = ship; this.role = role; this.state = 'patrol'; this.t = 0; this.scan = rand(0, 0.5); this.miss = rand(4, 9);
@@ -4938,8 +5043,10 @@ class AI {
   }
   newWp() { randDir(this.wp).multiplyScalar(rand(300, 1300)); this.wp.y *= 0.3; this.wp.add(this.home); }
   steer(dir, k = 2.4) {
-    const s = this.s, c = s.ctrl; _q2.copy(s.quat).invert(); _v6.copy(dir).applyQuaternion(_q2);
-    const ang = Math.acos(clamp(-_v6.z, -1, 1));
+    const s = this.s, c = s.ctrl, sp = G.space; let away = false;
+    if (sp && sp.sunR && !s.isPlayer && nvSunDeflect(s.pos, dir, 450 + s.vel.length() * 5 + s.radius, sp.sunR * SUN_KEEP, _nvD)) { dir = _nvD; away = true; } // nunca rumo à estrela
+    _q2.copy(s.quat).invert(); _v6.copy(dir).applyQuaternion(_q2);
+    const ang = away ? Math.max(0.9, Math.acos(clamp(-_v6.z, -1, 1))) : Math.acos(clamp(-_v6.z, -1, 1));
     c.yaw = clamp(-Math.atan2(_v6.x, -_v6.z) * k, -1, 1);
     c.pitch = clamp(Math.atan2(_v6.y, -_v6.z) * k, -1, 1);
     c.roll = ang > 0.4 ? clamp(-Math.atan2(_v6.x, _v6.y) * 0.9, -1, 1) * Math.min(1, ang) : 0;
@@ -4967,7 +5074,8 @@ class AI {
     if (this.role === 'mercante') return this.trader(dt, mode);
     const t = s.target;
     if (!t || !t.alive || t.disabled || !hostile(s.faction, t.faction) || (t.isPlayer && mode.station && t.pos.distanceTo(mode.station.pos) < 650)
-      || (t.isPlayer && t.pos.distanceTo(s.pos) > this.aggroR * playerSig() * 1.6)) { s.target = null; if (this.state !== 'flee') this.state = 'patrol'; }
+      || (t.isPlayer && t.pos.distanceTo(s.pos) > this.aggroR * playerSig() * 1.6)
+      || (mode.sunR && t.pos.lengthSq() < (mode.sunR * (SUN_KEEP + 0.1)) ** 2)) { s.target = null; if (this.state !== 'flee') this.state = 'patrol'; } // não segue ninguém para dentro da estrela
     if (!s.target || !s.target.isPlayer) { s.locking = false; s.lockT = 0; }
     else { // travamento de míssil no jogador: acumula enquanto ele está num cone largo à frente (em qualquer manobra)
       const t0 = s.target; _v1.subVectors(t0.pos, s.pos); const d0 = _v1.length(); s.fwd(_v2);
@@ -5648,6 +5756,7 @@ class SpaceMode {
       if (o === s || !o.alive || o.disabled || !hostile(s.faction, o.faction)) continue;
       if (o.isPlayer && this.station && o.pos.distanceTo(this.station.pos) < 700) continue;
       if (o.isPlayer && s.jammedT > 0) continue;
+      if (this.sunR && o.pos.lengthSq() < (this.sunR * (SUN_KEEP + 0.1)) ** 2) continue; // colado na estrela: ninguém vai atrás
       let d = o.pos.distanceTo(s.pos); if (o.def.stealth && o.isPlayer && role !== 'turret') d /= (1 - o.def.stealth) * (G.time - o.lastHit < 4 ? 2 : 1);
       if (o.isPlayer) d /= playerSig();
       if (role === 'cacador' && o.isPlayer) d *= 0.2;
@@ -5666,7 +5775,7 @@ class SpaceMode {
   }
   avoid(s, out) {
     for (const p of this.planets) { const d = s.pos.distanceTo(p.pos); if (d < p.radius + 260 + s.radius) { out.subVectors(s.pos, p.pos).normalize(); return true; } }
-    if (s.pos.length() < this.sunR + 500) { out.copy(s.pos).normalize(); return true; }
+    if (s.pos.length() < Math.max(this.sunR + 500, this.sunR * SUN_KEEP)) { out.copy(s.pos).normalize(); return true; }
     if (this.station && s.pos.distanceTo(this.station.pos) < 200 + (s.capital ? s.radius * 1.5 : 0)) { out.subVectors(s.pos, this.station.pos).normalize(); return true; }
     if (!s.capital && s.ai && s.ai.state === 'patrol') for (const o of this.ships) if (o.capital && o !== s && o.pos.distanceToSquared(s.pos) < (o.radius + 40) * (o.radius + 40)) { out.subVectors(s.pos, o.pos).normalize(); return true; }
     return false;
@@ -5814,17 +5923,21 @@ class SpaceMode {
       const ey = -Math.atan2(_v4.x, -_v4.z), ep = Math.atan2(_v4.y, -_v4.z);
       this.losBlocked = !!(ts && t.capital && this.capLOS && !this.capLOS(t, s.pos, ts));
       if (this.holdT > 0.35 && !t.disabled) { // SEGUIR ALVO: segurando ALVO, o manche ajuda a manter o lead no centro
-        this.follow = true; let fy = ey, fp = ep;
+        this.follow = true; const fw = _nvF.copy(_v3);
         if (this.losBlocked) { // subsistema escondido atrás do casco: contorna até ter linha de tiro
           // por cima (ou por baixo) do subsistema: visível mesmo se a capital girar em volta do próprio eixo
           _v5.subVectors(ts.pos, t.pos).normalize(); t.up(_v6); _v5.multiplyScalar(0.55).addScaledVector(_v6, ts.lp.y >= 0 ? 0.85 : -0.85).normalize();
-          _q2.copy(s.quat).invert(); _v4.copy(ts.pos).addScaledVector(_v5, 240 + t.ext.z * 0.6).sub(s.pos).normalize().applyQuaternion(_q2); // (capLOS sobrescreve _q2)
-          fy = -Math.atan2(_v4.x, -_v4.z); fp = Math.atan2(_v4.y, -_v4.z);
+          fw.copy(ts.pos).addScaledVector(_v5, 240 + t.ext.z * 0.6).sub(s.pos).normalize();
         }
+        // nunca leva o jogador para dentro da estrela: desvia por fora da zona de calor
+        const sunAway = !!(this.sunR && nvSunDeflect(s.pos, fw, 450 + s.vel.length() * 5 + s.radius, this.sunR * SUN_KEEP, _nvD));
+        if (sunAway) { fw.copy(_nvD); if (Sfx.gate('followSun', 7000)) G.msg('Seguir alvo: desviando da estrela.', 'warn'); }
+        _q2.copy(s.quat).invert(); _v4.copy(fw).applyQuaternion(_q2); // (capLOS sobrescreve _q2)
+        const fy = -Math.atan2(_v4.x, -_v4.z), fp = Math.atan2(_v4.y, -_v4.z);
         c.yaw = lerp(c.yaw, clamp(fy * 2.6, -1, 1), 0.8); c.pitch = lerp(c.pitch, clamp(fp * 2.6, -1, 1), 0.8);
         // mantém distância de tiro (não entra no casco do alvo): acelerador automático enquanto segue
         const dT = t.pos.distanceTo(s.pos), stand = 260 + (t.capital ? t.ext.z * 1.2 : t.radius * 4);
-        if (s.assist) s.throttle = this.losBlocked ? 1 : clamp((dT - stand) / 350, dT < stand * 0.6 ? -0.35 : 0.05, 1);
+        if (s.assist) s.throttle = this.losBlocked || sunAway ? 1 : clamp((dT - stand) / 350, dT < stand * 0.6 ? -0.35 : 0.05, 1);
       } else if (aa > 0 && ang < 0.17) { // fricção + magnetismo perto do lead (não tira o controle: só ajuda no fim)
         const w = 1 - ang / 0.17, f = 1 - 0.45 * aa * w;
         c.yaw = c.yaw * f + clamp(ey * 3, -0.4, 0.4) * aa * (0.25 + 0.55 * w); c.pitch = c.pitch * f + clamp(ep * 3, -0.4, 0.4) * aa * (0.25 + 0.55 * w);
@@ -5993,10 +6106,16 @@ class SpaceMode {
       camera.lookAt(s.pos); camera.fov = 55; camera.updateProjectionMatrix(); return;
     }
     if (s.alive) this.camQ.slerp(s.quat, 1 - Math.exp(-dt * (s.capital ? 3 : s.radius > 12 ? 5 : 8)));
-    const dist = s.capital ? s.ext.z * 1.75 + 40 : s.radius * 2.7 + 10 + (s.boosting ? 3 : 0), h = s.capital ? s.ext.y * 2.3 + 24 : s.radius * 0.75 + 2.4;
+    // naves grandes: a câmera recua e sobe na proporção do tamanho e olha um pouco para baixo,
+    // deixando a nave no terço de baixo da tela e a mira (e o que está à frente) acima dela
+    const S = camSize(s); let dist, h, pitch = 0;
+    if (S) {
+      dist = S * (S < 40 ? 3.2 : 2.3) + (s.boosting ? S * 0.12 : 0); h = S * (S < 40 ? 1.3 : 1.15);
+      pitch = Math.atan(0.22 * Math.tan(camera.fov * Math.PI / 360)) + Math.atan2(h, dist + aimDist(s));
+    } else { dist = s.radius * 2.7 + 10 + (s.boosting ? 3 : 0); h = s.radius * 0.75 + 2.4; }
     if (s.alive) this.camPos.set(0, h, dist).applyQuaternion(this.camQ).add(s.pos);
     camera.position.copy(this.camPos); camera.quaternion.copy(this.camQ);
-    if (s.capital) camera.rotateX(-0.28);
+    if (pitch) camera.rotateX(-pitch);
     G.applyShake(camera, dt);
     const tf = 68 + (innerHeight > innerWidth ? 16 : 0) + (this.entry ? this.entry.heat * 14 : 0) + (s.boosting ? 9 : 0) + (this.cruise ? 16 : 0) + (this.jump ? (1 - this.jump.t / this.jump.total) * 30 : 0);
     camera.fov = damp(camera.fov, tf, 3, dt); camera.updateProjectionMatrix();
@@ -6010,7 +6129,7 @@ class SpaceMode {
     H.loc(this.sys.nome, `${this.gal.nome} · ${this.sys.star.nome} · Perigo ${'▲'.repeat(this.sys.danger)}`);
     H.route();
     // mira
-    s.fwd(_v1); _v2.copy(s.pos).addScaledVector(_v1, 800).project(camera);
+    s.fwd(_v1); _v2.copy(s.pos).addScaledVector(_v1, aimDist(s)).project(camera);
     H.xhair((_v2.x * 0.5 + 0.5) * innerWidth, (-_v2.y * 0.5 + 0.5) * innerHeight, false);
     const R = Math.min(innerWidth, innerHeight) * 0.33;
     H.vcur(innerWidth / 2 + this.vc.x * R, innerHeight / 2 + this.vc.y * R, true);
@@ -6685,7 +6804,7 @@ class SurfaceMode {
       const alt = s.pos.y - this.groundAt(s.pos.x, s.pos.z);
       H.speed(s.vel.length(), 'm/s', `VOO BAIXO · ALT ${Math.round(alt)} m`, s.throttle);
       H.common(`MÍSSEIS ${s.missiles}/${s.st.missiles}`, s.name);
-      s.fwd(_v1); _v2.copy(s.pos).addScaledVector(_v1, 300).project(camera);
+      s.fwd(_v1); _v2.copy(s.pos).addScaledVector(_v1, typeof camSize === "function" && camSize(s) ? 300 + camSize(s) * 3 : 300).project(camera);
       H.xhair((_v2.x * 0.5 + 0.5) * innerWidth, (-_v2.y * 0.5 + 0.5) * innerHeight, false);
       const R = Math.min(innerWidth, innerHeight) * 0.33; H.vcur(innerWidth / 2 + this.vc.x * R, innerHeight / 2 + this.vc.y * R, true);
     }
