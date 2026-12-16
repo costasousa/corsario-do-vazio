@@ -4941,68 +4941,158 @@ class CapitalAI {
 // prioridade dos rótulos (anti-colisão): alvo/missão/míssil > hostis/capitais > sinais > POIs e o resto
 const MK_PRIO = { tgt: 7, mis: 6, msl: 6, ship: 4, cap: 4, sos: 3, jam: 3, sub: 0 };
 const Markers = {
-  el: null, pool: [], used: 0, excl: [], exT: 0, placed: [],
-  begin() { this.used = 0; if (!this.el) this.el = document.getElementById('markers'); },
-  // áreas proibidas: radar e, no toque, o rodapé de botões (relidas a cada 0,5 s)
+  el: null, pool: [], used: 0, excl: [], exT: 0, placed: [], ord: [], arr: [], lead: [], pts: [], cx: 0, cy: 0, _p: new THREE.Vector3(),
+  begin() {
+    this.used = 0; if (!this.el) this.el = document.getElementById('markers');
+    // centro das setas = mira (o núcleo posiciona #xhair antes dos marcadores)
+    const W = innerWidth, H = innerHeight, x = typeof HUD !== 'undefined' && HUD.el ? HUD.el.xhair : null;
+    let cx = W / 2, cy = H / 2; if (x) { const l = parseFloat(x.style.left), t = parseFloat(x.style.top); if (l > 0 && t > 0) { cx = l; cy = t; } }
+    this.cx = clamp(cx, W * 0.32, W * 0.68); this.cy = clamp(cy, H * 0.34, H * 0.6);
+  },
+  // áreas proibidas: painéis fixos da HUD e, no toque, os botões (relidas a cada 0,5 s). r[4] = só para setas
   exclusions() {
     const now = performance.now(); if (now - this.exT < 500) return this.excl; this.exT = now; const out = [];
-    const ids = Touch.enabled ? ['radar', 'tFire', 'tB2', 'tB3', 'tB4', 'tRoll', 'tThr', 'tAct', 'tTop', 'tFlare', 'tMini', 'misTrk', 'misDebt', 'misComms']
-      : ['radar', 'statusL', 'statusR', 'tinfo', 'misTrk', 'misDebt', 'misComms', 'msgs', 'prompt'];
-    for (const id of ids) { const e = document.getElementById(id); if (!e || getComputedStyle(e).display === 'none' || (id !== 'radar' && !e.offsetParent && getComputedStyle(e).position !== 'fixed')) continue; const r = e.getBoundingClientRect(); if (r.width > 2 && r.height > 2) out.push([r.left - 6, r.top - 6, r.right + 6, r.bottom + 6]); }
+    const ids = Touch.enabled ? ['radar', 'tFire', 'tB2', 'tB3', 'tB4', 'tRoll', 'tThr', 'tAct', 'tTop', 'tFlare', 'tMini', 'tStick', 'statusL', 'tinfo', 'loc', 'msgs', 'misTrk', 'misDebt', 'misComms', 'alertStack']
+      : ['radar', 'statusL', 'statusR', 'tinfo', 'loc', 'misTrk', 'misDebt', 'misComms', 'msgs', 'prompt', 'alertStack'];
+    for (const id of ids) {
+      const e = document.getElementById(id); if (!e || getComputedStyle(e).display === 'none' || (id !== 'radar' && !e.offsetParent && getComputedStyle(e).position !== 'fixed')) continue;
+      if (id === 'misComms' && !e.classList.contains('on')) continue;
+      const r = e.getBoundingClientRect(); if (r.width > 2 && r.height > 2) out.push([r.left - 6, r.top - 6, r.right + 6, r.bottom + 6, id === 'alertStack']);
+    }
     return this.excl = out;
   },
   add(world, label, color = '#9fd8ff', always = true, cls = '', prio) {
-    _v1.copy(world).project(camera);
-    const behind = _v1.z > 1; let x = (_v1.x * 0.5 + 0.5) * innerWidth, y = (-_v1.y * 0.5 + 0.5) * innerHeight;
-    const T = 105, Bm = 60, Lm = 40;
-    const off = behind || x < Lm || x > innerWidth - Lm || y < T || y > innerHeight - Bm;
+    const P = this._p.copy(world).project(camera), W = innerWidth, H = innerHeight;
+    const behind = P.z > 1; let x = (P.x * 0.5 + 0.5) * W, y = (-P.y * 0.5 + 0.5) * H;
+    const T = Touch.enabled ? 64 : 88, Bm = 44, Lm = 34;
+    const off = behind || x < Lm || x > W - Lm || y < T || y > H - Bm;
     if (off && !always) return;
     let m = this.pool[this.used];
-    if (!m) { m = document.createElement('div'); m.className = 'mk'; m.innerHTML = '<i></i><span></span>'; this.el.appendChild(m); m._i = m.firstChild; m._s = m.lastChild; m._t = ''; m._c = ''; this.pool.push(m); }
+    if (!m) { m = document.createElement('div'); m.className = 'mk'; m.innerHTML = '<i></i><span></span>'; this.el.appendChild(m); m._i = m.firstChild; m._s = m.lastChild; m._t = ''; m._c = ''; m._st = ''; this.pool.push(m); }
     this.used++;
-    let rot = 45;
-    if (off) {
-      let dx = x - innerWidth / 2, dy = y - innerHeight / 2; if (behind) { dx = -dx; dy = -dy; }
-      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) dy = 1;
-      const cy = (T + innerHeight - Bm) / 2, hy = (innerHeight - Bm - T) / 2;
-      const s = Math.min((innerWidth / 2 - Lm) / Math.abs(dx || 1e-3), hy / Math.abs(dy || 1e-3));
-      x = innerWidth / 2 + dx * s; y = cy + dy * s; rot = Math.atan2(dy, dx) * 180 / Math.PI - 45;
+    // direção na tela a partir da mira; atrás da câmera usa o espaço da câmera (sem o espelhamento da projeção)
+    let dx = x - this.cx, dy = y - this.cy;
+    if (behind) { // perto do "bem atrás" o lado é instável: puxa para baixo (atrás de você = embaixo)
+      const v = this._p.copy(world).applyMatrix4(camera.matrixWorldInverse), L = Math.hypot(v.x, v.y) || 1e-6, b = clamp((v.z / (v.length() || 1) - 0.94) / 0.05, 0, 1);
+      dx = v.x / L * (1 - b); dy = -v.y / L * (1 - b) + b; if (Math.abs(dx) + Math.abs(dy) < 1e-3) dy = 1;
     }
+    const pr = prio != null ? prio : MK_PRIO[cls] != null ? MK_PRIO[cls] : 2;
+    m._grp = cls === 'msl' ? 'msl' : cls === 'mis' ? 'mis' : pr >= 7 ? 'tgt' : (cls === 'ship' || cls === 'cap') && (color === '#ff4d3a' || color === '#ff7a5a') ? 'hos' : pr >= 5 ? 'imp' : 'nav';
     let showLbl = !!label;
     if (Touch.enabled) { // no celular: rótulo curto e só perto da mira
       const parts = label.split(' · '); if (parts.length > 2) label = parts[0] + ' · ' + parts[parts.length - 1];
-      showLbl = showLbl && !off && (cls === 'ship' || cls === 'mis' || cls === 'tgt' || Math.hypot(x - innerWidth / 2, y - innerHeight / 2) < Math.min(innerWidth, innerHeight) * 0.3);
+      showLbl = showLbl && (cls === 'ship' || cls === 'mis' || cls === 'tgt' || Math.hypot(x - W / 2, y - H / 2) < Math.min(W, H) * 0.3);
     }
-    if ((cls === 'ship' || cls === 'cap' || cls === 'sub' || cls === 'tgt') && off) showLbl = false;
-    m._x = x; m._y = y; m._rot = rot; m._off = off; m._lb = label; m._col = color; m._cls = cls; m._sl0 = showLbl;
-    m._pr = prio != null ? prio : MK_PRIO[cls] != null ? MK_PRIO[cls] : 2;
+    m._x = x; m._y = y; m._dx = dx; m._dy = dy; m._off = off; m._lb = label; m._col = color; m._cls = cls; m._sl0 = showLbl; m._pr = pr;
+  },
+  // nave do jogador (e o rastro dos motores, que desce até a borda) na tela: as setas desviam dela
+  avoid(ry) {
+    const md = G.mode; if (!md) return null; let o = null, r = 0, up = 0;
+    if (md.onFoot && md.foot && md.foot.pos) { o = md.foot.pos; r = 1.2; up = 0.9; }
+    else { const s = md.isSurface ? md.ship : md.player; if (s && s.pos && s.alive !== false) { o = s.pos; r = s.radius || 6; } }
+    if (!o) return null;
+    const v = this._p.copy(o); v.y += up; const d = v.distanceTo(camera.position); if (d < r * 1.3) return null;
+    v.project(camera); if (v.z > 1) return null;
+    const W = innerWidth, H = innerHeight, x = (v.x * 0.5 + 0.5) * W, y = (-v.y * 0.5 + 0.5) * H;
+    const rp = r / d * (H / 2) / Math.tan(camera.fov * Math.PI / 360), hw = clamp(rp * 1.3, 30, W * 0.2);
+    return [x - hw, Math.max(y - Math.max(rp, 22), this.cy + ry * 0.3), x + hw, H];
+  },
+  okAt(x, y, ex, av) {
+    for (const r of ex) if (x > r[0] - 6 && x < r[2] + 6 && y > r[1] - 6 && y < r[3] + 6) return false;
+    if (av && x > av[0] && x < av[2] && y > av[1] && y < av[3]) return false;
+    const p = this.pts, md2 = Touch.enabled ? 484 : 400;
+    for (let k = 0; k < p.length; k += 2) { const a = p[k] - x, b = p[k + 1] - y; if (a * a + b * b < md2) return false; }
+    return true;
   },
   end() {
-    const ex = this.exclusions(), n = this.used, ord = [], placed = this.placed; placed.length = 0;
+    const ex = this.exclusions(), n = this.used, ord = this.ord, placed = this.placed, arr = this.arr, lead = this.lead, pts = this.pts, pool = this.pool;
+    ord.length = 0; placed.length = 0; arr.length = 0; lead.length = 0; pts.length = 0;
+    const W = innerWidth, H = innerHeight, tch = Touch.enabled, cx = this.cx, cy = this.cy;
+    const ry = H * (tch ? 0.32 : 0.28), rx = Math.min(ry * 1.55, W / 2 - 70);
+    // elipse achatada em cima se um painel fixo (alvo, status) desce perto da mira
+    let top = 0; for (const r of ex) if (!r[4] && r[3] < cy && r[2] > cx - rx * 0.45 && r[0] < cx + rx * 0.45) top = Math.max(top, r[3]);
+    const ryT = clamp(cy - top - 14, ry * 0.62, ry), av = this.avoid(ry);
     for (let i = 0; i < n; i++) ord.push(i);
-    ord.sort((a, b) => this.pool[b]._pr - this.pool[a]._pr);
-    const hitR = (a, b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1], cw = Touch.enabled ? 6 : 6.8;
+    ord.sort((a, b) => pool[b]._pr - pool[a]._pr);
+    // 1) quem vira seta: fora da tela, ou importante e escondido sob um painel
     for (const i of ord) {
-      const m = this.pool[i], x = m._x, y = m._y;
-      let hide = false; for (const r of ex) if (x > r[0] && x < r[2] && y > r[1] && y < r[3]) { hide = true; break; }
-      if (hide) { if (m.style.display !== 'none') m.style.display = 'none'; continue; }
+      const m = pool[i]; m._show = false; m._arrow = false; m._n = 1;
+      if (!m._off) {
+        let under = false; for (const r of ex) if (!r[4] && m._x > r[0] && m._x < r[2] && m._y > r[1] && m._y < r[3]) { under = true; break; }
+        if (!under) { m._show = true; continue; }
+        if (m._grp === 'nav' || m._grp === 'imp') continue;
+      }
+      m._arrow = true; arr.push(m);
+    }
+    // 2) setas: agrupa as muito próximas do mesmo tipo (com contador) e acha lugar livre na elipse
+    const mergeD2 = tch ? 900 : 784, hitR = (a, b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+    for (const m of arr) {
+      const t = Math.atan2(m._dy / (m._dy < 0 ? ryT : ry), m._dx / rx), px = cx + rx * Math.cos(t), py = cy + (Math.sin(t) < 0 ? ryT : ry) * Math.sin(t);
+      let host = null;
+      if (m._grp !== 'tgt') for (const L of lead) if (L._grp === m._grp && (L._px0 - px) ** 2 + (L._py0 - py) ** 2 < mergeD2) { host = L; break; }
+      if (host) { host._n++; continue; }
+      m._t0 = t; m._px0 = px; m._py0 = py; lead.push(m);
+    }
+    const avx = av ? (av[0] + av[2]) / 2 : cx;
+    for (const m of lead) {
+      let fx = 0, fy = 0, ok = false;
+      for (let j = 0; j <= 22 && !ok; j++) {
+        for (let s2 = 0; s2 < (j ? 2 : 1); s2++) {
+          const ta = m._t0 + 0.055 * j, tb = m._t0 - 0.055 * j;
+          const xa = cx + rx * Math.cos(ta), xb = cx + rx * Math.cos(tb);
+          const t = (Math.abs(xa - avx) >= Math.abs(xb - avx)) === (s2 === 0) ? ta : tb;
+          const x = cx + rx * Math.cos(t), y = cy + (Math.sin(t) < 0 ? ryT : ry) * Math.sin(t);
+          if (this.okAt(x, y, ex, av)) { fx = x; fy = y; ok = true; break; }
+        }
+      }
+      if (!ok) { if (m._grp === 'nav' || m._grp === 'imp') continue; fx = m._px0; fy = m._py0; }
+      m._x = fx; m._y = fy; m._show = true; pts.push(fx, fy); placed.push([fx - 9, fy - 9, fx + 9, fy + 9]);
+      // rótulo curto, para fora da elipse
+      const g = m._grp, last = m._lb ? m._lb.split(' · ').pop() : '';
+      m._alb = g === 'tgt' ? last : g === 'mis' ? '◆ ' + last + (m._n > 1 ? ' +' + (m._n - 1) : '') : g === 'msl' ? m._lb + (m._n > 1 ? ' ×' + m._n : '') : g === 'hos' && m._n > 1 ? '×' + m._n : '';
+      if (m._alb) { // para fora da elipse; se bater num painel/botão, para dentro
+        const a = Math.atan2(fy - cy, fx - cx), w = m._alb.length * (tch ? 6 : 6.6) + 8;
+        for (let k = 0; k < 2; k++) {
+          const ux = Math.cos(a) * (k ? -1 : 1), uy = Math.sin(a) * (k ? -1 : 1), ax = ux < -0.35 ? 100 : ux > 0.35 ? 0 : 50, ay = uy < -0.35 ? 100 : uy > 0.35 ? 0 : 50;
+          const l0 = fx + ux * 13 - w * ax / 100, t0 = fy + uy * 13 - 14 * ay / 100, lr = [l0, t0, l0 + w, t0 + 14];
+          let bad = l0 < 2 || l0 + w > W - 2; if (!bad) for (const r of ex) if (!r[4] && hitR(lr, r)) { bad = true; break; }
+          if (bad && !k) continue;
+          m._lt = `translate(${(ux * 13) | 0}px,${(uy * 13) | 0}px) translate(-${ax}%,-${ay}%)`; placed.push(lr); break;
+        }
+      }
+    }
+    // 3) marcadores na tela: rótulos sem colisão (prioridade decide)
+    const cw = tch ? 6 : 6.8;
+    for (const i of ord) {
+      const m = pool[i]; if (!m._show || m._arrow) continue; const x = m._x, y = m._y;
       let showLbl = m._sl0;
       if (showLbl) {
         const w = m._lb.length * cw + 8, lr = m._cls === 'ship' || m._cls === 'tgt' ? [x - 14, y + 6, x - 14 + w, y + 20] : [x + 12, y - 8, x + 12 + w, y + 6];
         for (const r of placed) if (hitR(lr, r)) { showLbl = false; break; }
-        if (showLbl) for (const r of ex) if (hitR(lr, r)) { showLbl = false; break; }
+        if (showLbl) for (const r of ex) if (!r[4] && hitR(lr, r)) { showLbl = false; break; }
         if (showLbl) placed.push(lr);
       }
-      placed.push([x - 7, y - 7, x + 7, y + 7]);
-      if (m.style.display !== '') m.style.display = '';
-      const cls = m._cls; if (m._k !== cls) { if (m._k) m.classList.remove(m._k); if (cls) m.classList.add(cls); m._k = cls; }
-      if (m._off !== m._wasOff) { m.classList.toggle('arrow', m._off); m._wasOff = m._off; }
-      if (m._sl !== showLbl) { m._sl = showLbl; m._s.style.display = showLbl ? '' : 'none'; }
-      m.style.transform = `translate(${x | 0}px,${y | 0}px)`; m._i.style.transform = `rotate(${m._rot | 0}deg)`;
-      if (m._t !== m._lb) { m._s.textContent = m._lb; m._t = m._lb; }
-      if (m._c !== m._col) { m.style.setProperty('--c', m._col); m.style.color = m._col; m._c = m._col; }
+      m._slF = showLbl; placed.push([x - 7, y - 7, x + 7, y + 7]);
     }
-    for (let i = n; i < this.pool.length; i++) if (this.pool[i].style.display !== 'none') this.pool[i].style.display = 'none';
+    // 4) desenha
+    for (let i = 0; i < n; i++) {
+      const m = pool[i];
+      if (!m._show) { if (m.style.display !== 'none') m.style.display = 'none'; continue; }
+      if (m.style.display !== '') m.style.display = '';
+      const ar = m._arrow, cls = m._cls; if (m._k !== cls) { if (m._k) m.classList.remove(m._k); if (cls) m.classList.add(cls); m._k = cls; }
+      if (ar !== m._wasOff) { m.classList.toggle('arrow', ar); m._wasOff = ar; if (!ar) { m._s.style.transform = ''; m._st = ''; } }
+      const g = ar ? m._grp : ''; if (m._g !== g) { m._g = g; if (g) m.dataset.g = g; else delete m.dataset.g; }
+      const lb = ar ? m._alb : m._lb, sl = ar ? !!m._alb : m._slF;
+      if (m._sl !== sl) { m._sl = sl; m._s.style.display = sl ? '' : 'none'; }
+      if (ar && sl && m._st !== m._lt) { m._st = m._lt; m._s.style.transform = m._lt; }
+      m.style.transform = `translate(${m._x | 0}px,${m._y | 0}px)`;
+      if (ar) { const r = (Math.atan2(m._dy, m._dx) * 180 / Math.PI - 45) | 0; if (m._r !== r) { m._r = r; m._i.style.setProperty('--r', r + 'deg'); m._i.style.transform = `rotate(${r}deg)`; } }
+      else if (m._r !== 45) { m._r = 45; m._i.style.transform = 'rotate(45deg)'; }
+      if (m._t !== lb) { m._s.textContent = lb; m._t = lb; }
+      const col = ar && g === 'hos' ? '#ff4d3a' : ar && g === 'tgt' ? '#ffb454' : m._col;
+      if (m._c !== col) { m.style.setProperty('--c', col); m.style.color = col; m._c = col; }
+    }
+    for (let i = n; i < pool.length; i++) if (pool[i].style.display !== 'none') pool[i].style.display = 'none';
   },
 };
 const Radar = {
@@ -10137,6 +10227,15 @@ body:not(.touch) #tinfo{top:230px}
 .mk.cap i{width:14px;height:14px;left:-7px;top:-7px;border-width:2px}
 .mk.sos i{border-radius:50%;animation:sosP 1.1s infinite}
 @keyframes sosP{0%{box-shadow:0 0 0 0 currentColor}70%{box-shadow:0 0 0 9px rgba(0,0,0,0)}100%{box-shadow:0 0 0 0 rgba(0,0,0,0)}}
+#markers .mk.arrow i{transform:rotate(var(--r,0deg))!important;border-radius:0!important;border-style:solid!important;border-color:currentColor!important;border-width:0 3px 3px 0!important;width:11px!important;height:11px!important;left:-6px!important;top:-6px!important;background:none!important;box-shadow:none!important;animation:none;opacity:1;filter:drop-shadow(0 0 2px currentColor) drop-shadow(0 0 1px #000)}
+#markers .mk.arrow[data-g=tgt] i{width:15px!important;height:15px!important;left:-8px!important;top:-8px!important;border-width:0 4px 4px 0!important;animation:mkTgtP .7s ease-in-out infinite alternate!important}
+#markers .mk.arrow[data-g=mis] i{width:13px!important;height:13px!important;left:-7px!important;top:-7px!important;border-width:0 3.5px 3.5px 0!important}
+#markers .mk.arrow[data-g=nav] i{width:8px!important;height:8px!important;left:-4px!important;top:-4px!important;border-width:0 2px 2px 0!important;opacity:.55;filter:none}
+#markers .mk.arrow[data-g=msl] i{animation:cmBlink .25s steps(2) infinite!important}
+#markers .mk.arrow span{left:0!important;top:0!important;background:rgba(4,8,14,.62)!important;padding:0 3px!important;border:none!important;font-weight:bold;font-size:10px;letter-spacing:0;line-height:14px;color:currentColor}
+@keyframes mkTgtP{from{opacity:1}to{opacity:.45}}
+#tinfo{z-index:4}
+#tinfo.ovl{background:rgba(6,10,18,.9)!important;border-radius:4px;box-shadow:0 0 0 5px rgba(6,10,18,.9)}
 .shipcard .tg{display:inline-block;font-size:10px;padding:0 5px;border-radius:3px;margin-left:4px;vertical-align:middle;font-weight:normal}
 .shipcard .tg.neg{background:rgba(255,77,58,.18);color:#ffaa98}
 .shipcard .tg.cap{background:rgba(111,227,255,.18);color:#9fe8ff}.shipcard .tg.rel{background:rgba(200,140,255,.22);color:#e0c0ff}
@@ -10198,6 +10297,9 @@ function stealPlan(t, ts, P) {
 }
 SpaceMode.prototype.subsHUD = function (t, ts) {
   const el = $('tiSubs'); if (!el) return;
+  // quadro do alvo legível mesmo com outro painel (rádio das missões) por cima: fica na frente e ganha fundo
+  const ti = HUD.el.tinfo, mc = FleetUI._mc || (FleetUI._mc = $('misComms')), ov = !!(t && mc && mc.classList.contains('on'));
+  if (ti && ti._ov !== ov) { ti._ov = ov; ti.classList.toggle('ovl', ov); }
   const P = this.player, ok = t && t.alive && !t.isPlayer && !t.derelict && (t.capital || t.canDisable);
   // marca dos 25% na barra de casco do alvo (naves pequenas e grandes)
   const tr = $('tiH') && $('tiH').parentElement; if (tr && !tr._mk) { const i = document.createElement('i'); i.className = 'mk25'; tr.appendChild(i); tr._mk = i; }
@@ -10739,7 +10841,7 @@ MapUI.decorators.push((g, view, pts) => {
   for (let i = 0; i < pts.length; i++) if (G.d.visited[`${view}-${i}`] && isCemetery(view, i)) { const p = pts[i]; g.strokeStyle = '#b8b0c8'; g.lineWidth = 2; g.beginPath(); g.moveTo(p.x - 20, p.y - 7); g.lineTo(p.x - 20, p.y + 7); g.moveTo(p.x - 24, p.y - 3); g.lineTo(p.x - 16, p.y - 3); g.stroke(); }
 });
 // atalho de depuração (testes automatizados)
-window.CORSARIO_FROTA = { Bus, SHIP_TYPES, Ship, FleetUI, HANGAR_MAX, isCemetery, relicSystem };
+window.CORSARIO_FROTA = { Bus, SHIP_TYPES, Ship, FleetUI, HANGAR_MAX, isCemetery, relicSystem, Markers };
 
 // capitais nunca disparam a reentrada atmosférica (vale para qualquer versão do updateEntry)
 {
