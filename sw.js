@@ -1,4 +1,4 @@
-const V = 'corsario-2d9f814f13';
+const V = 'corsario-ac5e54003d';
 const FILES = [
  "./",
  "./index.html",

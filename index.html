@@ -2759,6 +2759,8 @@ function buildShip(type, pal, bake = true) {
 const LIFE_U = {
   uTime: { value: 0 }, uPlayer: { value: new V3(0, -1e5, 0) },
   uWind: { value: new V3(1, 0, 0.35).normalize() }, uWindK: { value: 1 }, uGlow: { value: 1 }, uDetR: { value: 64 },
+  uDetK: { value: 1 },        // escala da camada de detalhe (cai a 0 com a altitude do jogador)
+  uFloraR: { value: 1e5 },    // raio (m) em que a flora dos chunks some em círculo (só encolhe quando o jogador sobe)
 };
 const VD_N = new Perlin(0x1f3a5);
 const VD_Y = new V3(0, 1, 0), VD_Z = new V3(0, 0, 1);
@@ -2884,19 +2886,40 @@ function floraShader(sh) {
   for (const k in LIFE_U) sh.uniforms[k] = LIFE_U[k];
   sh.vertexShader = sh.vertexShader.replace('#include <common>', `#include <common>
 attribute vec3 aEmi; attribute vec3 aFl; attribute vec3 aCl;
-uniform float uTime; uniform float uWindK; uniform float uGlow; uniform float uDetR; uniform vec3 uWind; uniform vec3 uPlayer;
+#ifdef LIFE_BAKED
+attribute vec3 aOrg;
+#endif
+uniform float uTime; uniform float uWindK; uniform float uGlow; uniform float uDetR; uniform float uDetK; uniform float uFloraR; uniform vec3 uWind; uniform vec3 uPlayer;
 varying vec3 vEmi;`).replace('#include <begin_vertex>', `#include <begin_vertex>
 #ifdef USE_INSTANCING
   vec3 lOrg = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
   vec3 lWd = (vec4(uWind, 0.0) * instanceMatrix).xyz;
+#elif defined(LIFE_BAKED)
+  vec3 lOrg = (modelMatrix * vec4(aOrg, 1.0)).xyz;
+  vec3 lWd = uWind;
 #else
   vec3 lOrg = (modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
   vec3 lWd = uWind;
 #endif
   lWd = normalize(lWd + vec3(1e-5));
   float lPh = lOrg.x * 0.11 + lOrg.z * 0.13;
+  // sumiço suave e circular (sem bordas retas de chunk ou de célula): cada planta tem seu próprio limiar
+  vec2 lQ = mod(floor(lOrg.xz * 2.0), 2048.0);
+  float lR1 = fract(sin(dot(lQ, vec2(12.9898, 78.233))) * 43758.5453), lR2 = fract(lR1 * 7.31 + 0.17), lD = distance(lOrg.xz, uPlayer.xz);
 #ifdef LIFE_DETAIL
-  transformed *= smoothstep(uDetR, uDetR - 14.0, distance(lOrg.xz, uPlayer.xz));
+  float lR = uDetR * (0.6 + 0.4 * lR1);
+  float lK = smoothstep(lR, lR - 7.0, lD) * uDetK;
+#else
+  float lK = 1.0 - smoothstep(uFloraR - 80.0, uFloraR, lD + (lR2 - 0.5) * 50.0);
+#ifdef USE_INSTANCING
+  // chunks próximos têm plantas que os distantes não têm (aFl.y = fração mantida longe): estas rareiam antes da borda
+  if (lR1 > aFl.y) lK *= 1.0 - smoothstep(92.0, 120.0, lD + (lR2 - 0.5) * 24.0);
+#endif
+#endif
+#ifdef LIFE_BAKED
+  transformed = aOrg + (transformed - aOrg) * lK;
+#else
+  transformed *= lK;
 #endif
   float lCl = smoothstep(15.0, 6.0, distance(lOrg.xz, uPlayer.xz)) * step(uPlayer.y - lOrg.y, 30.0);
   transformed += aCl * lCl;
@@ -2931,6 +2954,10 @@ FLORA_MAT.defaultAttributeValues = { aEmi: [0, 0, 0], aFl: [0, 0, 0], aCl: [0, 0
 const FLORA_DETAIL_MAT = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
 FLORA_DETAIL_MAT.defines = { LIFE_DETAIL: 1 }; FLORA_DETAIL_MAT.onBeforeCompile = floraShader; FLORA_DETAIL_MAT.customProgramCacheKey = () => 'vida-flora-det-v1';
 FLORA_DETAIL_MAT.defaultAttributeValues = FLORA_MAT.defaultAttributeValues;
+// flora dos chunks distantes, assada numa malha só: aOrg guarda a base de cada planta (para balanço e sumiço por planta)
+const FLORA_BAKED_MAT = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
+FLORA_BAKED_MAT.defines = { LIFE_BAKED: 1 }; FLORA_BAKED_MAT.onBeforeCompile = floraShader; FLORA_BAKED_MAT.customProgramCacheKey = () => 'vida-flora-bk-v1';
+FLORA_BAKED_MAT.defaultAttributeValues = { aEmi: [0, 0, 0], aFl: [0, 0, 0], aCl: [0, 0, 0], aOrg: [0, 0, 0] };
 function lifeCreatureMat(glowK, flash, tint) {
   const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.52, metalness: 0, side: THREE.DoubleSide, color: tint });
   m.userData.uGlowK = { value: glowK }; m.userData.uFlash = { value: new THREE.Color(flash) };
@@ -7806,12 +7833,18 @@ function atmFarMat(shared) {
   m.userData.u = u;
   m.onBeforeCompile = sh => {
     Object.assign(sh.uniforms, u);
-    sh.vertexShader = 'uniform float uCurv;uniform float uC0;uniform vec4 uHole;uniform float uCell;varying vec2 vFW;\n' + sh.vertexShader.replace('#include <begin_vertex>',
-      '#include <begin_vertex>\nvec4 fw0=modelMatrix*vec4(transformed,1.0);vFW=fw0.xz;vec2 fdd=fw0.xz-cameraPosition.xz;float fdl=max(length(fdd)-uC0,0.0);transformed.y-=fdl*fdl*uCurv;\nif(fw0.x>uHole.x&&fw0.x<uHole.z&&fw0.z>uHole.y&&fw0.z<uHole.w)transformed.y-=3.0+uCell*0.3;');
+    sh.vertexShader = 'uniform float uCurv;uniform float uC0;uniform vec4 uHole;uniform float uCell;uniform vec4 uMaskR;uniform sampler2D uMask;varying vec2 vFW;\n' + sh.vertexShader.replace('#include <begin_vertex>',
+      '#include <begin_vertex>\nvec4 fw0=modelMatrix*vec4(transformed,1.0);vFW=fw0.xz;vec2 fdd=fw0.xz-cameraPosition.xz;float fdl=max(length(fdd)-uC0,0.0);transformed.y-=fdl*fdl*uCurv;\nif(fw0.x>uHole.x&&fw0.x<uHole.z&&fw0.z>uHole.y&&fw0.z<uHole.w)transformed.y-=3.0+uCell*0.3;\nvec2 vmu=(fw0.xz-uMaskR.xy)*uMaskR.zw;if(vmu.x>0.0&&vmu.x<1.0&&vmu.y>0.0&&vmu.y<1.0&&texture2D(uMask,vmu).r>0.5)transformed.y-=6.0+uCell*0.3;');
+    { const TU = G.surface.terrainMat.userData.U; sh.uniforms.uSeed = TU.uSeed; sh.uniforms.uDetail = TU.uDetail; } // mesmo sombreado de detalhe do chão dos chunks
+    sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+{ vec2 tp = vFW + uSeed; float macro = atF(tp * 0.018), mid = mix(0.5, atN(tp * 0.11), smoothstep(1400.0, 500.0, length(vFW - cameraPosition.xz)));
+  float tShade = (0.80 + 0.30 * macro) * (0.90 + 0.15 * mid) * 0.985; tShade = mix(1.0, tShade, uDetail);
+  diffuseColor.rgb *= tShade; diffuseColor.rgb *= mix(vec3(1.0), vec3(1.05, 0.98, 0.92), smoothstep(0.45, 0.75, macro) * 0.6 * uDetail); }`);
+    sh.fragmentShader = 'uniform float uSeed;uniform float uDetail;float atH(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }\nfloat atN(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(atH(i), atH(i + vec2(1, 0)), f.x), mix(atH(i + vec2(0, 1)), atH(i + vec2(1, 1)), f.x), f.y); }\nfloat atF(vec2 p){ float a = 0.5, s = 0.0; for (int i = 0; i < 3; i++) { s += a * atN(p); p = p * 2.03 + 17.1; a *= 0.5; } return s; }\n' + sh.fragmentShader;
     sh.fragmentShader = 'uniform vec4 uHole;uniform float uCell;uniform vec4 uMaskR;uniform sampler2D uMask;varying vec2 vFW;\n' + sh.fragmentShader.replace('void main() {',
-      'void main() {\nif(vFW.x>uHole.x+uCell&&vFW.x<uHole.z-uCell&&vFW.y>uHole.y+uCell&&vFW.y<uHole.w-uCell)discard;\nvec2 fmu=(vFW-uMaskR.xy)*uMaskR.zw;if(fmu.x>0.0&&fmu.x<1.0&&fmu.y>0.0&&fmu.y<1.0&&texture2D(uMask,fmu).r>0.5)discard;');
+      'void main() {\nif(vFW.x>uHole.x+uCell&&vFW.x<uHole.z-uCell&&vFW.y>uHole.y+uCell&&vFW.y<uHole.w-uCell)discard;\nvec2 fmu=(vFW-uMaskR.xy)*uMaskR.zw;vec2 fmd=vec2(uCell)*uMaskR.zw;if(fmu.x>0.0&&fmu.x<1.0&&fmu.y>0.0&&fmu.y<1.0&&texture2D(uMask,fmu+vec2(fmd.x,0.0)).r>0.5&&texture2D(uMask,fmu-vec2(fmd.x,0.0)).r>0.5&&texture2D(uMask,fmu+vec2(0.0,fmd.y)).r>0.5&&texture2D(uMask,fmu-vec2(0.0,fmd.y)).r>0.5)discard;');
   };
-  m.customProgramCacheKey = () => 'atmFar2';
+  m.customProgramCacheKey = () => 'atmFar3';
   return m;
 }
 class AtmFar {
@@ -8711,7 +8744,14 @@ SurfaceMode.prototype.clear = function () {
 SurfaceMode.prototype.disposeCreature = function (c) { if (c.mesh && c.mesh.skeleton) c.mesh.skeleton.dispose(); if (c.members) c.mesh.dispose(); };
 // moldes das espécies prontos já no pouso (evita travadinha de 10-30 ms no primeiro encontro com cada espécie)
 Bus.on('surface:load', m => { for (const sp of m.species) m.creatureTemplate(sp); if (window.CORSARIO) window.CORSARIO.vida = { LIFE_U, LIFE_ARCH, FLORA_INFO, FLORA_BIOMES }; });
-Bus.on('surface:update', (m, dt) => { LIFE_U.uTime.value = (LIFE_U.uTime.value + dt) % 3600; LIFE_U.uPlayer.value.copy(m.playerPos()); m.updateDetail(false); });
+Bus.on('surface:update', (m, dt) => {
+  LIFE_U.uTime.value = (LIFE_U.uTime.value + dt) % 3600; const P = m.playerPos(); LIFE_U.uPlayer.value.copy(P);
+  // com a altitude a camada de detalhe encolhe até sumir (18 → 55 m) e a flora dos chunks passa a terminar num círculo suave
+  // (a ~250 m), sem desenhar o quadrado dos chunks quando a névoa se abre lá do alto
+  const alt = Math.max(0, P.y - m.groundAt(P.x, P.z)), u = smooth(15, 60, alt);
+  LIFE_U.uDetK.value = 1 - smooth(18, 55, alt); LIFE_U.uFloraR.value = 250 + 6000 * Math.pow(1 - u, 3);
+  m.updateDetail(false);
+});
 
 // ---------------- flora ----------------
 SurfaceMode.prototype.buildFloraSet = function () {
@@ -8726,9 +8766,11 @@ SurfaceMode.prototype.buildFloraSet = function () {
   if (FLORA_LUSH[p.biome]) chosen.push('folhagem'); // mundos úmidos: chão coberto de folhagem
   chosen.push('grama');
   for (const f of this.flora || []) { if (f.geo) f.geo.dispose(); if (f.geoLo) f.geoLo.dispose(); }
-  const mk = (t, lod) => { LIFE_LOD = lod; try { return FLORA[t](new RNG(hash(p.seed, 'flora', t)), P); } finally { LIFE_LOD = 1; } };
+  // aFl.y = fração das plantas que também existe nos chunks distantes (o shader rareia o resto antes da borda dos chunks próximos)
+  const A = QUALITY === 'alta';
+  const mk = (t, lod) => { LIFE_LOD = lod; try { const g = FLORA[t](new RNG(hash(p.seed, 'flora', t)), P), F = g.attributes.aFl.array, k = FLORA_INFO[t].far * (A ? 1 : 0.75); for (let i = 1; i < F.length; i += 3) F[i] = k; return g; } finally { LIFE_LOD = 1; } };
   // tesselação: detalhe perto do jogador / marcos nos chunks próximos / longe (qualidade média = celular)
-  const A = QUALITY === 'alta', Ln = A ? 0.8 : 0.55, Lb = A ? 0.6 : 0.5, Ll = A ? 0.45 : 0.35;
+  const Ln = A ? 0.8 : 0.55, Lb = A ? 0.6 : 0.5, Ll = A ? 0.45 : 0.35;
   this.flora = chosen.map(t => ({ type: t, geo: mk(t, t === 'grama' || t === 'folhagem' ? 1 : FLORA_INFO[t].big ? Lb : Ln), geoLo: t === 'grama' || t === 'folhagem' ? null : mk(t, Ll), s: FLORA_SCALE[t], n: FLORA_INFO[t].n * (t === 'grama' ? P.grassK : 1) * (t === sig ? 2.2 : 1), dk: (t === sig ? 2 : 1) * (t === 'grama' ? FLORA_GRASS[p.biome] || 1 : FLORA_INFO[t].big ? 1 : FLORA_LUSH[p.biome] || 1), cl: FLORA_INFO[t].cl, big: !!FLORA_INFO[t].big, off: r.r(0, 100) }));
   const wa = r.r(0, TAU); LIFE_U.uWind.value.set(Math.cos(wa), 0, Math.sin(wa));
   LIFE_U.uWindK.value = { deserto: 1.4, gelo: 1.5, oceano: 1.2, vulcanico: 0.7, selva: 0.9, exotico: 1.0 }[p.biome] || 1;
@@ -8741,7 +8783,10 @@ SurfaceMode.prototype.buildFloraSet = function () {
     const I = FLORA_INFO[f.type], per = Math.ceil(I.d * f.dk * C * C / 1000 * 2.2) + I.dg * 2;
     const im = new THREE.InstancedMesh(f.geo, FLORA_DETAIL_MAT, cells * per); im.count = 0; im.frustumCulled = false;
     im.setColorAt(0, _fc.setRGB(1, 1, 1)); this.scene.add(im);
-    return { f, I, im, cap: cells * per, lush: ((FLORA_LUSH[p.biome] || 1) - 1) * 0.3 };
+    // grama e folhagem puxam a cor do chão onde nascem (sem mancha de outra cor): referência = cor média da malha
+    const gk = f.type === 'grama' ? 0.5 : f.type === 'folhagem' ? 0.3 : 0, ref = new THREE.Color(0, 0, 0), ca = f.geo.attributes.color.array;
+    if (gk) { for (let i = 0; i < ca.length; i += 3) { ref.r += ca[i]; ref.g += ca[i + 1]; ref.b += ca[i + 2]; } ref.multiplyScalar(3 / ca.length); }
+    return { f, I, im, cap: cells * per, lush: ((FLORA_LUSH[p.biome] || 1) - 1) * 0.3, gk, ref };
   });
 };
 // instâncias de uma célula 16x16 m da camada de detalhe (determinísticas e guardadas em cache)
@@ -8760,7 +8805,12 @@ SurfaceMode.prototype.detailCell = function (i, j) {
         const s = lerp(d.f.s[0], d.f.s[1], a);
         _fe.set((c - 0.5) * 0.16, b * TAU, (a - 0.5) * 0.16); _fq.setFromEuler(_fe);
         _fm.compose(_fv1.set(x, h - 0.06 * s, z), _fq, _fs.set(s, s * (0.85 + 0.35 * c), s)); m.push(..._fm.elements);
-        const tint = 0.84 + 0.28 * c; cols.push(tint * (0.95 + 0.1 * b), tint, tint * (0.95 + 0.1 * a));
+        let tr = 0.95 + 0.1 * b, tg = 1, tb = 0.95 + 0.1 * a; const tint = 0.84 + 0.28 * c;
+        if (d.gk) { // terreno já sai ~8% mais escuro pelo shader de detalhe do chão
+          this.colorAt(x, z, h, 0, _fc); const R = d.ref, k = d.gk;
+          tr *= lerp(1, clamp(_fc.r * 0.92 / Math.max(0.02, R.r), 0.45, 1.8), k); tg *= lerp(1, clamp(_fc.g * 0.92 / Math.max(0.02, R.g), 0.45, 1.8), k); tb *= lerp(1, clamp(_fc.b * 0.92 / Math.max(0.02, R.b), 0.45, 1.8), k);
+        }
+        cols.push(tint * tr, tint * tg, tint * tb);
       }
     }
     e.t.push({ m: new Float32Array(m), c: new Float32Array(cols) });
@@ -8770,7 +8820,7 @@ SurfaceMode.prototype.detailCell = function (i, j) {
 SurfaceMode.prototype.updateDetail = function (force) {
   if (!this._dIM || !this._dIM.length) return;
   const P = this.playerPos(), C = 16, R = this._dR;
-  const high = !this.onFoot && P.y - this.groundAt(P.x, P.z) > 90;
+  const high = LIFE_U.uDetK.value <= 0.001; // alto demais: a camada já encolheu a zero no shader
   for (const d of this._dIM) d.im.visible = !high;
   if (high) return;
   const ci = Math.floor(P.x / C), cj = Math.floor(P.z / C);
@@ -8833,7 +8883,7 @@ SurfaceMode.prototype.addFlora = function (ch) {
 function bakeFlora(list, ox, oz) {
   let nv = 0, ni = 0; for (const it of list) { nv += it.geo.attributes.position.count * it.n; ni += it.geo.index.count * it.n; }
   if (!nv) return null;
-  const P = new Float32Array(nv * 3), N = new Float32Array(nv * 3), C = new Float32Array(nv * 3), E = new Float32Array(nv * 3), F = new Float32Array(nv * 3), I = nv > 65535 ? new Uint32Array(ni) : new Uint16Array(ni);
+  const P = new Float32Array(nv * 3), N = new Float32Array(nv * 3), C = new Float32Array(nv * 3), E = new Float32Array(nv * 3), F = new Float32Array(nv * 3), O = new Float32Array(nv * 3), I = nv > 65535 ? new Uint32Array(ni) : new Uint16Array(ni);
   let o = 0, oi = 0;
   for (const it of list) {
     const ga = it.geo.attributes, gp = ga.position.array, gn = ga.normal.array, gc = ga.color.array, ge = ga.aEmi.array, gf = ga.aFl.array, gi = it.geo.index.array, cnt = gp.length / 3;
@@ -8846,15 +8896,16 @@ function bakeFlora(list, ox, oz) {
         N[j] = ax / l; N[j + 1] = ay / l; N[j + 2] = az / l;
         C[j] = gc[v * 3] * tr; C[j + 1] = gc[v * 3 + 1] * tg; C[j + 2] = gc[v * 3 + 2] * tb;
         E[j] = ge[v * 3]; E[j + 1] = ge[v * 3 + 1]; E[j + 2] = ge[v * 3 + 2];
-        F[j] = gf[v * 3] * s; F[j + 1] = gf[v * 3 + 1]; F[j + 2] = gf[v * 3 + 2];
+        F[j] = gf[v * 3] * s; F[j + 1] = 1; F[j + 2] = gf[v * 3 + 2];
+        O[j] = m[b + 12] - ox; O[j + 1] = m[b + 13]; O[j + 2] = m[b + 14] - oz;
       }
       for (let q = 0; q < gi.length; q++) I[oi++] = gi[q] + o;
       o += cnt;
     }
   }
   const g = new THREE.BufferGeometry(), at = (k, a) => g.setAttribute(k, new THREE.BufferAttribute(a, 3));
-  at('position', P); at('normal', N); at('color', C); at('aEmi', E); at('aFl', F); g.setIndex(new THREE.BufferAttribute(I, 1)); g.computeBoundingSphere();
-  const mesh = new THREE.Mesh(g, FLORA_MAT); mesh.position.set(ox, 0, oz); mesh.dispose = () => g.dispose(); return mesh; // disposeChunk do núcleo chama im.dispose()
+  at('position', P); at('normal', N); at('color', C); at('aEmi', E); at('aFl', F); at('aOrg', O); g.setIndex(new THREE.BufferAttribute(I, 1)); g.computeBoundingSphere();
+  const mesh = new THREE.Mesh(g, FLORA_BAKED_MAT); mesh.position.set(ox, 0, oz); mesh.dispose = () => g.dispose(); return mesh; // disposeChunk do núcleo chama im.dispose()
 }
 // LOD da flora: quando o jogador muda de chunk, refaz (um por quadro) os chunks que passaram de perto para longe ou vice-versa
 const _lifeUC = SurfaceMode.prototype.updateChunks;
@@ -16486,7 +16537,7 @@ Bus.on('frame', (dt, st) => {
 // =====================================================================
 {
 const NV_CSS = `
-#navCard{position:absolute;left:16px;top:200px;width:340px;display:none;gap:6px;align-items:stretch;pointer-events:none;font-family:Consolas,"Courier New",monospace;text-shadow:0 0 4px #000;--nc:#6fe3ff}
+#navCard{position:absolute;left:16px;top:200px;width:340px;display:none;transition:top .25s ease;gap:6px;align-items:stretch;pointer-events:none;font-family:Consolas,"Courier New",monospace;text-shadow:0 0 4px #000;--nc:#6fe3ff}
 #navCard.on{display:flex}
 #navCard .nb{flex:1;min-width:0;position:relative;overflow:hidden;background:linear-gradient(90deg,rgba(8,12,20,.84),rgba(8,12,20,.3));border-left:3px solid var(--nc);border-radius:0 6px 6px 0;padding:5px 10px 7px}
 #navCard .nh{display:flex;align-items:baseline;gap:6px;font-size:10.5px;letter-spacing:1.5px;color:var(--nc);font-weight:bold;white-space:nowrap;overflow:hidden}
@@ -16511,6 +16562,12 @@ body.touch #navCard .nh{font-size:8.5px;letter-spacing:1px}
 body.touch #navCard .nn{font-size:11px;margin-top:1px}
 body.touch #navCard .nd{font-size:9.5px}
 body.touch #navCard .nk{display:none}
+#navCard .nn .nx{display:none;font-style:normal;color:#bfe9ff;font-size:.9em}
+#navCard.cmp .nh,#navCard.cmp .nd,#navCard.cmp .nk{display:none}
+#navCard.cmp .tb{display:none!important}
+#navCard.cmp .nn{margin-top:0}
+#navCard.cmp .nn .nx{display:inline}
+body.touch #navCard.cmp .nb{width:226px}
 @media (orientation:portrait){ body.touch #navCard{left:8px} }
 #navMk{position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;display:none;--nc:#6fe3ff;color:var(--nc);font-family:Consolas,"Courier New",monospace;will-change:transform}
 #navMk .rt{position:absolute;left:-19px;top:-19px;width:38px;height:38px;animation:navRt 1.6s ease-in-out infinite;--c:var(--nc);background:
@@ -16695,9 +16752,9 @@ const Nav = {
   init() {
     const st = document.createElement('style'); st.textContent = NV_CSS; document.head.appendChild(st);
     const card = document.createElement('div'); card.id = 'navCard';
-    card.innerHTML = '<div class="nb"><div class="nh"><span></span><em></em></div><div class="nn"><i></i><span></span></div><div class="nd"></div><div class="nk"></div><div class="npb"></div></div><b class="tb" id="navGo" data-k="KeyI">IR ▸</b>';
+    card.innerHTML = '<div class="nb"><div class="nh"><span></span><em></em></div><div class="nn"><i></i><span></span><em class="nx"></em></div><div class="nd"></div><div class="nk"></div><div class="npb"></div></div><b class="tb" id="navGo" data-k="KeyI">IR ▸</b>';
     $('hud').appendChild(card);
-    const E = this.el; E.card = card; E.h = card.querySelector('.nh span'); E.eta = card.querySelector('.nh em'); E.ico = card.querySelector('.nn i'); E.nm = card.querySelector('.nn span');
+    const E = this.el; E.card = card; E.h = card.querySelector('.nh span'); E.eta = card.querySelector('.nh em'); E.ico = card.querySelector('.nn i'); E.nm = card.querySelector('.nn span'); E.nx = card.querySelector('.nn .nx');
     E.ln = card.querySelector('.nd'); E.k = card.querySelector('.nk'); E.pb = card.querySelector('.npb'); E.go = card.querySelector('#navGo');
     const mk = document.createElement('div'); mk.id = 'navMk'; mk.innerHTML = '<div class="rt"></div><div class="ar"><i></i></div><div class="lb"></div>'; $('hud').appendChild(mk);
     E.mk = mk; E.mkRt = mk.querySelector('.rt'); E.mkAr = mk.querySelector('.ar'); E.mkLb = mk.querySelector('.lb');
@@ -17063,15 +17120,25 @@ const Nav = {
     this.resT -= dt; this.sugT -= dt;
     if (this.resT <= 0) { this.resT = 0.25; this.dest = this.resolve(mode); }
     this.parent();
+    const rad = this.radioOn(); if (rad !== this._rad) { this._rad = rad; this.uiT = 0; } // o rádio abriu/fechou: reposiciona já
     this.card(mode, dt);
     this.marker(mode);
   },
+  // rádio das Missões aberto (no toque ele fica logo abaixo do rastreador)
+  radioOn() { const c = Touch.enabled && $('misComms'); return !!(c && c.classList.contains('on') && c.offsetParent); },
+  // no toque empilha rastreador → rádio → cartão; sem altura (800×335), o cartão vira uma linha enquanto o rádio fala
   cardTop() {
     const E = this.el, t = $('misTrk'), par = E.card.parentNode; if (!par) return;
-    const pr = par.getBoundingClientRect(); let top;
+    const pr = par.getBoundingClientRect(); let top, cmp = false;
     if (t && t.innerHTML && t.offsetParent) { const r = t.getBoundingClientRect(); top = r.bottom - pr.top + 5; }
     else if (Touch.enabled) top = (innerHeight > innerWidth ? 130 : 100);
     else { const m = $('msgs'); top = Math.max(150, m ? m.getBoundingClientRect().bottom - pr.top + 8 : 150); }
+    if (this.radioOn()) {
+      const r = $('misComms').getBoundingClientRect(); top = Math.max(top, r.bottom - pr.top + 5);
+      const st = $('tStick'), sr = st && !Touch.stick.active ? st.getBoundingClientRect() : null, lim = (sr && sr.height > 4 ? sr.top : innerHeight - 162) - pr.top - 4;
+      cmp = top + 46 > lim; // não descer até o joystick (posição de repouso) nem até o acelerador
+    }
+    this.cmp = cmp;
     this.set('top', E.card, 'top', Math.round(top) + 'px');
   },
   card(mode, dt) {
@@ -17102,9 +17169,10 @@ const Nav = {
       }
     }
     const on = !!(head && G.state === 'space');
-    this.set('on', E.card, 'cls', on ? 'on' + (apCls ? ' ap' : '') : '');
+    this.set('on', E.card, 'cls', on ? 'on' + (apCls ? ' ap' : '') + (this.cmp ? ' cmp' : '') : '');
     if (!on) return;
     this.set('nc', E.card, '--nc', col);
+    this.set('nx', E.nx, 'text', this.cmp ? ' · ' + (ln.replace(/<[^>]+>/g, '').split(' · ')[0] || '') : '');
     this.set('h', E.h, 'text', head); this.set('eta', E.eta, 'text', eta); this.set('ico', E.ico, 'text', ico); this.set('nm', E.nm, 'text', nm); this.set('ln', E.ln, 'html', ln);
     this.set('pb', E.pb, 'width', (pb * 100).toFixed(0) + '%');
     const T = this.d && this.d.tips;
@@ -17165,7 +17233,7 @@ const Nav = {
     const base = Markers.exclusions ? Markers.exclusions() : [], now = performance.now();
     if (this._exBase === base && now - (this._exT || 0) < 500) return this._ex;
     this._exBase = base; this._exT = now; const out = base.slice();
-    for (const id of ['misTrk', 'misDebt', 'statusL', 'loc', 'tinfo', 'msgs', 'misComms', 'tStick']) { const e = document.getElementById(id); if (!e || !e.offsetParent) continue; const r = e.getBoundingClientRect(); if (r.width > 2 && r.height > 2) out.push([r.left - 4, r.top - 4, r.right + 4, r.bottom + 4]); }
+    for (const id of ['misTrk', 'misDebt', 'statusL', 'loc', 'tinfo', 'msgs', 'misComms', 'tStick']) { const e = document.getElementById(id); if (!e || !e.offsetParent || (id === 'misComms' && !e.classList.contains('on'))) continue; const r = e.getBoundingClientRect(); if (r.width > 2 && r.height > 2) out.push([r.left - 4, r.top - 4, r.right + 4, r.bottom + 4]); }
     return this._ex = out;
   },
   // prompt contextual: [J] Saltar quando o destino é outro sistema e a nave está pronta; no desktop, estado do piloto
