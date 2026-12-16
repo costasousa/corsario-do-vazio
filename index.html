@@ -4641,7 +4641,9 @@ const _cv1 = new V3(), _cv2 = new V3(), _cv3 = new V3(), _ccol = new THREE.Color
 const playerSig = () => clamp(G.playerSignature == null ? 1 : G.playerSignature, 0.05, 1);
 const jammedVs = (s, t) => s.jammedT > 0 && t && t.isPlayer;
 // dificuldade pelo perigo do sistema: dano e pontaria da IA contra o jogador (perigo 1 = metade do dano, mira bem pior)
-const DMG_VS_PLAYER = [0.5, 0.5, 0.7, 0.85, 1, 1.1], AIM_VS_PLAYER = [2.2, 2.2, 1.5, 1, 0.85, 0.75];
+// perigo 1 mais certeiro (o novato sente pressão) e perigo 3+ um pouco menos letal (agora a IA volta para novas passadas sem parar)
+const DMG_VS_PLAYER = [0.55, 0.55, 0.65, 0.72, 0.9, 1.05], AIM_VS_PLAYER = [1.3, 1.3, 1.2, 1, 0.85, 0.75];
+const MSL_GAP = [16, 16, 11, 8, 6, 4.5]; // intervalo mínimo entre mísseis de NPCs contra o jogador, por perigo do sistema
 const sysDanger = () => (G.mode && G.mode.sys && G.mode.sys.danger) || (G.space && G.space.sys && G.space.sys.danger) || 1;
 const wrapA = a => { while (a > Math.PI) a -= TAU; while (a < -Math.PI) a += TAU; return a; };
 // segmento x caixa alinhada (espaço local): retorna t de entrada ∈ [0,1] ou -1
@@ -4814,7 +4816,7 @@ class Ship {
     this.lastHit = G.time; this.hitBy = src || this.hitBy;
     const v = this.isPlayer ? 1 : Sfx.vol(point.distanceTo(camera.position), 200);
     sub.hp -= amt; this.hull -= amt * 0.18; FX.sparks(point, COL.spark, 12, 55, 1.6); Sfx.hitHull(v);
-    if (src && src.isPlayer && amt < 40) this.hull = Math.max(this.hull, this.maxHull * 0.12);
+    if (!(src && src.isPlayer && amt >= 40)) this.hull = Math.max(this.hull, this.maxHull * 0.12);
     if (this.isPlayer) G.onPlayerHit(amt, true, src);
     else if (src && src.isPlayer) { G.onPlayerHits(this, true); Bus.emit('ship:hit', this, amt, point, true, sub); }
     if (this.ai && this.ai.onHit) this.ai.onHit(src);
@@ -4962,7 +4964,7 @@ class Ship {
       const before = this.hull; this.hull -= toHull; FX.sparks(point, COL.spark, 10, 45, this.capital ? 1.8 : 1); Sfx.hitHull(v);
       // proteção contra excesso: o tiro que mataria uma nave ainda inteira a deixa desativada (dá para roubar); o próximo a destrói
       if (this.hull <= 0 && this.canDisable && !this.disabled && !this.spared && !big && before > this.maxHull * 0.25) { this.spared = true; this.hull = this.maxHull * 0.06; }
-      if (this.capital && src && src.isPlayer && !big && !this.boardable) this.hull = Math.max(this.hull, Math.min(before, this.maxHull * 0.12)); // o prêmio não some com tiro leve: só mísseis afundam uma capital
+      if (this.capital && !big) this.hull = Math.max(this.hull, Math.min(before, this.maxHull * 0.12)); // o prêmio não some: só míssil/dano grande do JOGADOR afunda uma capital (NPC, estrela e tiro leve param em 12%)
     }
     if (this.isPlayer) G.onPlayerHit(amt, toHull > 0, src);
     else if (src && src.isPlayer) { G.onPlayerHits(this, toHull > 0); Bus.emit('ship:hit', this, amt, point, toHull > 0, null); }
@@ -5034,6 +5036,8 @@ function nvSunDeflect(p, dir, look, R, out) {
   if (cd < 1e-3) { _nvS.set(0, 1, 0).cross(out); if (_nvS.lengthSq() < 1e-6) _nvS.set(1, 0, 0); }
   _nvS.normalize(); out.addScaledVector(_nvS, (R * 1.15 - cd) / Math.max(tt, R * 0.5) * 1.6 + 0.15).normalize(); return true;
 }
+// mísseis teleguiados já voando contra um alvo (limita rajadas: o jogador sempre tem como reagir com iscas)
+function homingAt(mode, t) { let n = 0; for (const p of mode.proj.list) if (p.target === t && p.d && p.d.homing && p.life > 0) n++; return n; }
 const SUN_KEEP = 2.2; // zona que a IA evita (× raio da estrela)
 const _nvD = new V3(), _nvF = new V3();
 class AI {
@@ -5110,8 +5114,8 @@ class AI {
         if (L && L.ai.state === 'approach' && dist > 500) { _v2.copy(this.offset).applyQuaternion(L.quat).add(L.pos); }
         else { t.fwd(_v3); _v2.copy(t.pos).addScaledVector(_v3, tp ? clamp(dist * 0.35, 0, 380) : 0); }
         _v2.sub(s.pos).normalize(); const ang = this.steer(_v2, 2.2);
-        s.throttle = 1; c.boost = dist > 1400 && s.energy > 40;
-        if ((dist < 1150 && ang < 0.55) || (L && L.ai.state === 'run' && dist < 1500)) { this.state = 'run'; this.t = rand(3.2, 4.8); this.tailT = 0; this.chasedT = 0; }
+        s.throttle = 1; c.boost = dist > 900 && s.energy > 40;
+        if ((dist < 1150 && ang < 0.55) || (L && L.ai.state === 'run' && dist < 1500)) this.startRun();
         break;
       }
       // passada de ataque: mira no lead e atira só alinhado; quebra perto, e não fica eternamente colada nas costas do jogador
@@ -5123,8 +5127,12 @@ class AI {
         s.aimPoint = s.aimPt;
         _v2.subVectors(s.aimPt, s.pos).normalize(); const ang = this.steer(_v2);
         s.throttle = dist > 700 ? 1 : P.thr; c.boost = dist > 900 && s.energy > 50;
-        if (ang < 0.12 && dist < 1100) c.fire1 = true;
-        if (tp) { if (s.locking && s.lockT >= s.lockNeed && ang < 0.6) { c.fire2 = true; s.lockT = 0; s.locking = false; this.miss = this.role === 'cacador' ? rand(5, 8) : rand(10, 18); } }
+        if (ang < 0.12 && dist < 1100 && (!tp || s.fireTok)) c.fire1 = true;
+        // o relógio da passada só corre com o alvo ao alcance e à frente; longe demais (ou passada longa demais), volta a aproximar com impulso
+        if (!(dist < 1150 && ang < 0.6)) this.t += dt;
+        this.runT = (this.runT || 0) + dt;
+        if (dist > 1550 || this.runT > 12) { this.state = 'approach'; break; }
+        if (tp) { if (s.locking && s.lockT >= s.lockNeed && ang < 0.6 && G.time >= (mode.mslGate || 0) && homingAt(mode, t) < (sysDanger() >= 4 ? 2 : 1)) { c.fire2 = true; s.lockT = 0; s.locking = false; mode.mslGate = G.time + MSL_GAP[sysDanger()]; this.miss = this.role === 'cacador' ? rand(5, 8) : rand(10, 18); } }
         else if (s.missiles > 0 && this.miss <= 0 && ang < 0.4 && dist > 260 && dist < 1400) { c.fire2 = true; this.miss = rand(10, 18); }
         if (tp) { // tempo nas costas do jogador: passa direto (overshoot) e aparece na frente dele
           t.fwd(_v3); const behind = -_v3.dot(_v1) / Math.max(1, dist) < -0.35 && dist < 900;
@@ -5160,8 +5168,8 @@ class AI {
       // reversão: curva aberta de volta para o alvo; alinhou, começa outra passada
       case 'reverse': {
         if (!t) { this.state = 'patrol'; break; }
-        _v1.subVectors(t.pos, s.pos).normalize(); const ang = this.steer(_v1, 2.4); s.throttle = 0.9;
-        if (ang < 0.45 || this.t <= 0) { this.state = 'run'; this.t = rand(3.2, 4.8); this.tailT = 0; this.chasedT = 0; }
+        _v1.subVectors(t.pos, s.pos); const dist = _v1.length(), ang = this.steer(_v1.normalize(), 2.4); s.throttle = dist > 800 ? 1 : 0.9; c.boost = dist > 1100 && s.energy > 50;
+        if (ang < 0.45) { if (dist < 1150) this.startRun(); else this.state = 'approach'; } else if (this.t <= 0) this.state = 'approach';
         break;
       }
       case 'jink': {
@@ -5182,6 +5190,7 @@ class AI {
     }
   }
   // quebra: perpendicular à linha de visada, lado alternado; a ala quebra para o lado oposto ao do líder
+  startRun() { this.state = 'run'; this.t = rand(3.2, 4.8); this.tailT = 0; this.chasedT = 0; this.runT = 0; }
   startBreak(los, L) {
     this.side = L && L.ai.side ? -L.ai.side : (this.side ? -this.side : (Math.random() < 0.5 ? 1 : -1));
     const s = this.s; s.up(_v5); this.dir.crossVectors(los, _v5).normalize().multiplyScalar(this.side).addScaledVector(los, -0.45).addScaledVector(_v5, rand(-0.35, 0.35)).normalize();
@@ -5261,17 +5270,18 @@ const Markers = {
     // centro das setas = mira (o núcleo posiciona #xhair antes dos marcadores)
     const W = innerWidth, H = innerHeight, x = typeof HUD !== 'undefined' && HUD.el ? HUD.el.xhair : null;
     let cx = W / 2, cy = H / 2; if (x) { const l = parseFloat(x.style.left), t = parseFloat(x.style.top); if (l > 0 && t > 0) { cx = l; cy = t; } }
-    this.cx = clamp(cx, W * 0.32, W * 0.68); this.cy = clamp(cy, H * 0.34, H * 0.6);
+    this.xx = cx; this.xy = cy; this.cx = clamp(cx, W * 0.32, W * 0.68); this.cy = clamp(cy, H * 0.34, H * 0.6);
   },
-  // áreas proibidas: painéis fixos da HUD e, no toque, os botões (relidas a cada 0,5 s). r[4] = só para setas
+  // áreas proibidas: painéis fixos da HUD e, no toque, os botões (relidas a cada 0,5 s).
+  // r[4] = área "macia" (pilha de alertas, avisos): não esconde o marcador embaixo, mas rótulos e setas desviam dela
   exclusions() {
     const now = performance.now(); if (now - this.exT < 500) return this.excl; this.exT = now; const out = [];
-    const ids = Touch.enabled ? ['radar', 'tFire', 'tB2', 'tB3', 'tB4', 'tRoll', 'tThr', 'tAct', 'tTop', 'tFlare', 'tMini', 'tStick', 'statusL', 'tinfo', 'loc', 'msgs', 'misTrk', 'misDebt', 'misComms', 'alertStack']
-      : ['radar', 'statusL', 'statusR', 'tinfo', 'loc', 'misTrk', 'misDebt', 'misComms', 'msgs', 'prompt', 'alertStack'];
+    const ids = Touch.enabled ? ['radar', 'tFire', 'tB2', 'tB3', 'tB4', 'tRoll', 'tThr', 'tAct', 'tTop', 'tFlare', 'tMini', 'tStick', 'statusL', 'tinfo', 'loc', 'msgs', 'misTrk', 'misDebt', 'misComms', 'alertStack', 'fxSix']
+      : ['radar', 'statusL', 'statusR', 'tinfo', 'loc', 'misTrk', 'misDebt', 'misComms', 'msgs', 'prompt', 'alertStack', 'fxSix'];
     for (const id of ids) {
       const e = document.getElementById(id); if (!e || getComputedStyle(e).display === 'none' || (id !== 'radar' && !e.offsetParent && getComputedStyle(e).position !== 'fixed')) continue;
       if (id === 'misComms' && !e.classList.contains('on')) continue;
-      const r = e.getBoundingClientRect(); if (r.width > 2 && r.height > 2) out.push([r.left - 6, r.top - 6, r.right + 6, r.bottom + 6, id === 'alertStack']);
+      const r = e.getBoundingClientRect(); if (r.width > 2 && r.height > 2) out.push([r.left - 6, r.top - 6, r.right + 6, r.bottom + 6, id === 'alertStack' || id === 'fxSix']);
     }
     return this.excl = out;
   },
@@ -5369,21 +5379,22 @@ const Markers = {
         for (let k = 0; k < 2; k++) {
           const ux = Math.cos(a) * (k ? -1 : 1), uy = Math.sin(a) * (k ? -1 : 1), ax = ux < -0.35 ? 100 : ux > 0.35 ? 0 : 50, ay = uy < -0.35 ? 100 : uy > 0.35 ? 0 : 50;
           const l0 = fx + ux * 13 - w * ax / 100, t0 = fy + uy * 13 - 14 * ay / 100, lr = [l0, t0, l0 + w, t0 + 14];
-          let bad = l0 < 2 || l0 + w > W - 2; if (!bad) for (const r of ex) if (!r[4] && hitR(lr, r)) { bad = true; break; }
+          let bad = l0 < 2 || l0 + w > W - 2; if (!bad) for (const r of ex) if (hitR(lr, r)) { bad = true; break; }
           if (bad && !k) continue;
           m._lt = `translate(${(ux * 13) | 0}px,${(uy * 13) | 0}px) translate(-${ax}%,-${ay}%)`; placed.push(lr); break;
         }
       }
     }
     // 3) marcadores na tela: rótulos sem colisão (prioridade decide)
-    const cw = tch ? 6 : 6.8;
+    const cw = tch ? 6 : 6.8, xr = [this.xx - 28, this.xy - 22, this.xx + 28, this.xy + 24]; // mira limpa: rótulo de nave não cai em cima dela
     for (const i of ord) {
       const m = pool[i]; if (!m._show || m._arrow) continue; const x = m._x, y = m._y;
       let showLbl = m._sl0;
       if (showLbl) {
         const w = m._lb.length * cw + 8, lr = m._cls === 'ship' || m._cls === 'tgt' ? [x - 14, y + 6, x - 14 + w, y + 20] : [x + 12, y - 8, x + 12 + w, y + 6];
-        for (const r of placed) if (hitR(lr, r)) { showLbl = false; break; }
-        if (showLbl) for (const r of ex) if (!r[4] && hitR(lr, r)) { showLbl = false; break; }
+        if ((m._cls === 'ship' || m._cls === 'tgt' || m._cls === 'cap') && hitR(lr, xr)) showLbl = false;
+        if (showLbl) for (const r of placed) if (hitR(lr, r)) { showLbl = false; break; }
+        if (showLbl) for (const r of ex) if (hitR(lr, r)) { showLbl = false; break; }
         if (showLbl) placed.push(lr);
       }
       m._slF = showLbl; placed.push([x - 7, y - 7, x + 7, y + 7]);
@@ -5782,6 +5793,13 @@ class SpaceMode {
     if (!s.capital && s.ai && s.ai.state === 'patrol') for (const o of this.ships) if (o.capital && o !== s && o.pos.distanceToSquared(s.pos) < (o.radius + 40) * (o.radius + 40)) { out.subVectors(s.pos, o.pos).normalize(); return true; }
     return false;
   }
+  // "fichas de tiro": só as N naves mais perto (em passada contra o jogador) atiram ao mesmo tempo; as outras voam a passada e esperam a vez
+  fireTokens() {
+    const p = this.player, N = [2, 2, 2, 2, 3, 4][sysDanger()], c = this._tokC || (this._tokC = []); c.length = 0;
+    for (const o of this.ships) { if (!o.ai || !o.alive) continue; o.fireTok = false; if (o.target === p && o.ai.state === 'run') c.push(o); }
+    if (c.length <= N) { for (const o of c) o.fireTok = true; return; }
+    c.sort((a, b) => a.pos.distanceToSquared(p.pos) - b.pos.distanceToSquared(p.pos)); for (let i = 0; i < N; i++) c[i].fireTok = true;
+  }
   despawn(s, msg) {
     if (!s.alive) return; s.alive = false; s.dispose(); this.ships.splice(this.ships.indexOf(s), 1);
     if (this.player.target === s) { this.player.target = null; this.player.targetSub = null; }
@@ -5914,7 +5932,7 @@ class SpaceMode {
     s.fwd(_v1); s.aimPoint = null;
     const t = s.target, ts = s.targetSub && s.targetSub.alive && s.targetSub.ship === t ? s.targetSub : null, tp = ts ? ts.pos : t && t.pos;
     const aa = G.aimAssist != null ? G.aimAssist : (Touch.enabled ? 1 : 0.4);
-    this.leadOk = false; this.aligned = false; this.follow = false;
+    const wasF = this.follow; this.leadOk = false; this.aligned = false; this.follow = false;
     this.holdT = key('KeyT') ? (this.holdT || 0) + dt : 0;
     if (t && t.alive && t.vel && !t.disabled && (hostile(t.faction, 'jogador') || t.crimeDone || t.aggressor === s)) { // mira assistida não trava em neutros nem em nave desativada
       const lp = this.leadPt = this.leadPt || new V3(); _v2.subVectors(t.vel, s.vel); lp.copy(tp);
@@ -5939,7 +5957,10 @@ class SpaceMode {
         c.yaw = lerp(c.yaw, clamp(fy * 2.6, -1, 1), 0.8); c.pitch = lerp(c.pitch, clamp(fp * 2.6, -1, 1), 0.8);
         // mantém distância de tiro (não entra no casco do alvo): acelerador automático enquanto segue
         const dT = t.pos.distanceTo(s.pos), stand = 260 + (t.capital ? t.ext.z * 1.2 : t.radius * 4);
+        // guarda o acelerador do jogador (e o que ele mexer durante o seguir) para devolver ao soltar
+        if (!wasF || this.followThr == null) this.followThr = s.throttle; else if (this.followSet != null && Math.abs(s.throttle - this.followSet) > 1e-3) this.followThr = s.throttle;
         if (s.assist) s.throttle = this.losBlocked || sunAway ? 1 : clamp((dT - stand) / 350, dT < stand * 0.6 ? -0.35 : 0.05, 1);
+        this.followSet = s.throttle;
       } else if (aa > 0 && ang < 0.17) { // fricção + magnetismo perto do lead (não tira o controle: só ajuda no fim)
         const w = 1 - ang / 0.17, f = 1 - 0.45 * aa * w;
         c.yaw = c.yaw * f + clamp(ey * 3, -0.4, 0.4) * aa * (0.25 + 0.55 * w); c.pitch = c.pitch * f + clamp(ep * 3, -0.4, 0.4) * aa * (0.25 + 0.55 * w);
@@ -5947,6 +5968,7 @@ class SpaceMode {
       const cone = aa > 0 ? (Touch.enabled ? 0.955 : 0.985) : 0.993; // convergência dos canhões no lead
       if (dot > cone && t.alive) { s.aimPt.copy(lp); s.aimPoint = s.aimPt; this.aligned = true; }
     }
+    if (wasF && !this.follow && this.followThr != null) { s.throttle = this.followThr; this.followThr = this.followSet = null; } // saiu do seguir (soltou, alvo perdido ou desativado): devolve o acelerador
     if (!s.aimPoint) { s.aimPt.copy(s.pos).addScaledVector(_v1, 700); s.aimPoint = s.aimPt; }
   }
   // subsistemas que importam para o roubo: geradores → motores → torretas (as torretas contam como um item: a viva mais próxima)
@@ -5996,7 +6018,9 @@ class SpaceMode {
     if (!title && s.alive) {
       this.playerControl(dt);
       if (Touch.enabled) { this.atT = (this.atT || 0) - dt; if (this.atT <= 0) { this.atT = 0.7; if (!s.target || !s.target.alive) this.autoTarget(); } }
-      if (hit('KeyT')) this.selectTarget();
+      // ALVO/T: troca de alvo ao SOLTAR um toque curto (< 0,35 s); segurar mantém o alvo e liga o SEGUIR
+      if (key('KeyT')) this.tHeld = (this.tHeld || 0) + dt;
+      else if (this.tHeld > 0 || hit('KeyT')) { if ((this.tHeld || 0) < 0.35) this.selectTarget(); this.tHeld = 0; }
       if (hit('KeyC')) {
         if (this.cruise) { this.cruise = false; G.msg('Motor de cruzeiro desligado.', 'info'); }
         else { const why = this.cruiseBlock(); if (why) { G.msg(`Cruzeiro bloqueado: ${why}.`, 'warn'); Sfx.deny(); } else { this.cruise = true; s.throttle = Math.max(s.throttle, 0.7); G.msg('Motor de cruzeiro ENGATADO.', 'info'); Sfx.ui(); } }
@@ -6019,6 +6043,7 @@ class SpaceMode {
       if (hit('KeyM')) G.openMap();
     } else if (title) { s.throttle = 0.25; s.ctrl.yaw = Math.sin(G.time * 0.2) * 0.15; s.ctrl.pitch = 0; s.ctrl.fire1 = s.ctrl.fire2 = false; }
     // IA
+    this.tokT = (this.tokT || 0) - dt; if (this.tokT <= 0) { this.tokT = 0.4; this.fireTokens(); }
     for (const o of this.ships) if (o.ai && o.alive) o.ai.update(dt, this);
     for (let i = this.ships.length - 1; i >= 0; i--) {
       const o = this.ships[i]; if (!o) continue;
@@ -10804,10 +10829,15 @@ SpaceMode.prototype.subsHUD = function (t, ts) {
 #fxSix{display:none;text-align:center;color:#ff5a4a;font-weight:bold;letter-spacing:2px;font-size:14px;text-shadow:0 0 6px rgba(255,60,40,.8),0 0 2px #000;animation:fxBlink .5s steps(2) infinite}
 #fxSix small{display:block;font-size:10.5px;letter-spacing:.5px;color:#ffd0c8;animation:none}
 #fxTip{display:none;max-width:400px;padding:8px 12px;font-size:12px;line-height:1.45;text-align:left;pointer-events:auto}
+#fxTip.on{display:block}
 #fxTip b{color:var(--amber);letter-spacing:2px;display:block;margin-bottom:3px}
+body.touch #fxSix{position:absolute;left:50%;transform:translateX(-50%);font-size:11px;letter-spacing:1px;white-space:nowrap}
+body.touch #fxSix small{display:none}
+body.touch #fxTip{position:relative;left:50%;transform:translateX(-50%);width:min(330px,92vw);max-width:none;margin-top:3px;padding:2px 7px;font-size:9.5px;line-height:1.3;background:rgba(6,10,18,.8);border:none;border-left:2px solid var(--amber);border-radius:3px;text-align:left;pointer-events:none;box-sizing:border-box}
+body.touch #fxTip.on{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+body.touch #fxTip b{display:inline;font-size:9.5px;letter-spacing:1px;margin:0 5px 0 0}
 body.touch #wkPts .wp span{font-size:9px}
 body.touch .fxPop{font-size:17px}
-body.touch #fxTip{max-width:300px;font-size:10px;line-height:1.35;padding:4px 8px}body.touch #fxTip b{font-size:10px;margin-bottom:1px}
 body.touch #tiSubs .ph{display:none}
 body.touch #tiSubs .sr{font-size:9px}
 `;
@@ -10815,13 +10845,33 @@ body.touch #tiSubs .sr{font-size:9px}
   const hud = $('hud'), stack = $('alertStack') || hud;
   const mkEl = (id, parent, cls) => { const e = document.createElement('div'); e.id = id; if (cls) e.className = cls; parent.appendChild(e); return e; };
   const wkBox = mkEl('wkPts', hud), popBox = mkEl('dmgPops', hud), six = mkEl('fxSix', stack), tip = mkEl('fxTip', stack, 'panel');
-  tip.addEventListener('click', () => { tip.style.display = 'none'; });
+  tip.addEventListener('click', () => { tip._left = 0; tip.classList.remove('on'); });
   const wk = [], pops = [], popPool = [], banners = [];
   const proj = (p, out) => { _v1.copy(p).project(camera); if (_v1.z > 1) return false; out.x = (_v1.x * 0.5 + 0.5) * innerWidth; out.y = (-_v1.y * 0.5 + 0.5) * innerHeight; return out.x > -20 && out.x < innerWidth + 20 && out.y > -20 && out.y < innerHeight + 20; };
   const scr = { x: 0, y: 0 }, glowC = new THREE.Color();
+  // dica: no desktop, cartão na pilha de alertas; no toque, faixa curta (2 linhas) dentro do quadro do alvo, longe da nave.
+  // o tempo dela só corre enquanto está visível; some enquanto houver míssil (e, no desktop, inimigo atirando)
   const tipShow = (k, title, html) => {
     const T = G.d.tips || (G.d.tips = {}); if (T[k]) return; T[k] = 1;
-    tip.innerHTML = `<b>${title}</b>${html}${Touch.enabled ? '' : '<br><span class="dim">(clique para fechar)</span>'}`; tip.style.display = 'block'; clearTimeout(tip._t); tip._t = setTimeout(() => { tip.style.display = 'none'; }, Touch.enabled ? 8000 : 11000);
+    if (Touch.enabled) { const ti = HUD.el.tinfo; if (ti && tip.parentNode !== ti) { ti.appendChild(tip); tip.className = ''; } }
+    else if (tip.parentNode !== stack) { stack.appendChild(tip); tip.className = 'panel'; }
+    tip.innerHTML = `<b>${title}</b>${html}${Touch.enabled ? '' : '<br><span class="dim">(clique para fechar)</span>'}`;
+    tip._k = k; tip._left = Touch.enabled ? 9 : 11; tip._wait = 0; tip.classList.remove('on');
+  };
+  const tipTick = (dt, thr) => {
+    if (!(tip._left > 0)) { if (tip.classList.contains('on')) tip.classList.remove('on'); return; }
+    const hide = thr >= 2 || (thr >= 1 && !Touch.enabled) || !(HUD.el.tinfo && HUD.el.tinfo.style.display !== 'none') && Touch.enabled;
+    if (hide) { tip._wait += dt; if (tip._wait > 25) { tip._left = 0; if (G.d.tips) delete G.d.tips[tip._k]; } } // nunca apareceu: volta na próxima vez
+    else tip._left -= dt;
+    const on = !hide && tip._left > 0; if (tip.classList.contains('on') !== on) tip.classList.toggle('on', on);
+  };
+  // ameaça agora: 2 = míssil travado/vindo; 1 = inimigo atirando (passada) ou casco/escudo levando tiro; 0 = calmo
+  const threatNow = (s, mode) => {
+    if (G.missileWarn && G.missileWarn.target === s) return 2;
+    for (const p of mode.proj.list) if (p.target === s && p.d && p.d.homing) return 2;
+    if (G.time - (s.lastHit || -99) < 2.5) return 1;
+    for (const o of mode.ships) if (o !== s && o.alive && !o.disabled && o.target === s && o.ai && o.ai.state === 'run' && o.pos.distanceToSquared(s.pos) < 1200 * 1200) return 1;
+    return 0;
   };
   const banner = (txt, sub, cls) => {
     const e = document.createElement('div'); e.className = 'fxPop ' + (cls || ''); e.innerHTML = `${txt}${sub ? `<small>${sub}</small>` : ''}`; stack.appendChild(e); banners.push(e);
@@ -10861,9 +10911,9 @@ body.touch #tiSubs .sr{font-size:9px}
     if (!t || !t.alive || t.isPlayer || !hostile(t.faction, 'jogador')) return;
     const k = Touch.enabled ? 'ALVO' : 'T';
     if (Touch.enabled) {
-      if (t.capital) tipShow('roubo_cap', 'ROUBAR UMA CAPITAL', `Derrube <span style="color:${WP_COL.escudo}">geradores</span>, <span style="color:${WP_COL.motor}">motores</span> e <span style="color:${WP_COL.torreta}">torretas</span> (ALVO pula para o próximo) e aborde na <span style="color:${WP_COL.eclusa}">ECLUSA</span>.`);
-      else if (t.grande) tipShow('roubo_grande', 'ROUBAR NAVE GRANDE', `ALVO já mira o <span style="color:${WP_COL.motor}">bloco de motores</span>. Destrua: ela para. Encoste e toque ABORDAR.`);
-      else if (t.canDisable) tipShow('roubo_caca', 'ROUBAR UM CAÇA', 'Só laser até o casco passar da marca de 25% (mísseis destroem). DESATIVADA? Encoste e toque ABORDAR. Segure ALVO para seguir o alvo.');
+      if (t.capital) tipShow('roubo_cap', 'DICA', `<span style="color:${WP_COL.escudo}">Geradores</span> › <span style="color:${WP_COL.motor}">motores</span> › <span style="color:${WP_COL.torreta}">torretas</span> (ALVO pula sozinho) · na <span style="color:${WP_COL.eclusa}">ECLUSA</span>: encoste e ABORDAR.`);
+      else if (t.grande) tipShow('roubo_grande', 'DICA', `ALVO já mira o <span style="color:${WP_COL.motor}">bloco de motores</span>: destrua e ela para · encoste e toque ABORDAR.`);
+      else if (t.canDisable) tipShow('roubo_caca', 'DICA', 'Só laser até a marca de 25% (míssil destrói) · DESATIVADA? encoste e ABORDAR · segure ALVO = seguir.');
       return;
     }
     if (t.capital) tipShow('roubo_cap', 'COMO ROUBAR UMA CAPITAL', `1. <span style="color:${WP_COL.escudo}">Geradores (azul)</span>: sem eles o escudo cai.<br>2. <span style="color:${WP_COL.motor}">Motores (laranja)</span>: ela para.<br>3. <span style="color:${WP_COL.torreta}">Torretas (vermelho)</span>: ela para de atirar.<br>4. <span style="color:${WP_COL.eclusa}">ECLUSA (verde)</span>: encoste, ${Touch.enabled ? 'ABORDAR' : '[F]'} e aguente 15 s.<br>${k} pula sozinho para o próximo ponto necessário.`);
@@ -10904,12 +10954,15 @@ body.touch #tiSubs .sr{font-size:9px}
     let bd = 1e9, bo = null; s.fwd(_v3);
     for (const o of this.ships) { if (o === s || !o.alive || o.disabled || o.target !== s || o.capital) continue; _v4.subVectors(o.pos, s.pos); const d = _v4.length(); if (d < 750 && _v4.dot(_v3) < -0.55 * d && d < bd) { bd = d; bo = o; } }
     sixT = bo ? sixT + dt : Math.max(0, sixT - dt * 3); if (bo) sixD = bd;
-    const sv = sixT > 1.1, txt = sv ? `▼ NA SUA COLA · ${fmtDist(sixD)}<small>${Touch.enabled ? 'curva fechada segurando IMPULSO (deriva) ou ESQUIVA' : 'curva fechada segurando Shift (deriva) ou esquiva [ESPAÇO]'}</small>` : '';
+    const thr = threatNow(s, this); tipTick(dt, thr);
+    if (Touch.enabled && six.parentNode !== hud) hud.appendChild(six); // no toque: uma linha acima da mira, sem cobrir a nave
+    const sv = sixT > 1.1 && thr < 2, txt = sv ? `▼ NA SUA COLA · ${fmtDist(sixD)}<small>${Touch.enabled ? 'curva fechada segurando IMPULSO (deriva) ou ESQUIVA' : 'curva fechada segurando Shift (deriva) ou esquiva [ESPAÇO]'}</small>` : '';
     if (six._t !== txt) { six._t = txt; six.innerHTML = txt; six.style.display = sv ? 'block' : 'none'; if (sv && Sfx.gate('fxSix', 6000)) Sfx.contact && Sfx.contact(); }
+    if (sv && Touch.enabled) { const y = Math.round((Markers.xy || innerHeight / 2) - 60) + 'px'; if (six._y !== y) { six._y = y; six.style.top = y; } }
     if (this.losBlocked && ts) { if (Sfx.gate('fxLos', 7000)) G.msg(`${ts.nome} está do outro lado do casco: contorne a nave${Touch.enabled ? ' (ou segure ALVO: o piloto contorna sozinho)' : ' (ou segure T: o piloto contorna sozinho)'}.`, 'warn'); }
     if (this.follow && Sfx.gate('fxFollow', 1e9)) G.msg('SEGUINDO ALVO: enquanto segura, o manche ajuda a manter a mira no lead.', 'info');
   };
-  Bus.on('space:load', () => { lastT = null; sixT = 0; for (const p of pops) { p.el.style.display = 'none'; popPool.push(p.el); } pops.length = 0; });
+  Bus.on('space:load', () => { lastT = null; sixT = 0; tip._left = 0; tip.classList.remove('on'); for (const p of pops) { p.el.style.display = 'none'; popPool.push(p.el); } pops.length = 0; });
 }
 
 // ---------- naves abandonadas ----------
@@ -15247,9 +15300,18 @@ function civMats() {
   const ground = new THREE.MeshLambertMaterial({ vertexColors: true, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -6 });
   ground.onBeforeCompile = sh => {
     curvVS(sh, 'varying vec2 cvXZ;'); sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\ncvXZ=(modelMatrix*vec4(transformed,1.0)).xz;');
-    sh.fragmentShader = 'uniform float uFogX;varying vec2 cvXZ;\n' + sh.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\n{vec2 t=fract(cvXZ*0.25);float gr=step(0.045,t.x)*step(0.045,t.y);diffuseColor.rgb*=0.9+0.1*gr;}').replace('#include <fog_fragment>', CIV_FOG);
+    sh.uniforms.uNight = CIVU.night;
+    // juntas dos ladrilhos filtradas pela distância (sem moiré do alto); à noite as ruas ganham um brilho quente e discreto dos postes
+    sh.fragmentShader = (aa ? '#define CIV_AA\n' : '') + 'uniform float uFogX;uniform float uNight;varying vec2 cvXZ;\n' + sh.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+{vec2 g=cvXZ*0.25,t=abs(fract(g)-0.5);
+#ifdef CIV_AA
+vec2 fw=max(fwidth(g),vec2(1e-4));vec2 l=smoothstep(0.5-0.045-fw,0.5-0.045+fw,t);float gr=max(l.x,l.y),fd=smoothstep(0.08,0.35,max(fw.x,fw.y));gr=mix(gr,0.17,fd);
+#else
+float gr=max(step(0.455,t.x),step(0.455,t.y));
+#endif
+diffuseColor.rgb*=1.0-0.1*gr;}`).replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance+=vec3(1.0,0.66,0.36)*(uNight*0.03);').replace('#include <fog_fragment>', CIV_FOG);
   };
-  ground.customProgramCacheKey = () => 'civ-ground1';
+  ground.customProgramCacheKey = () => 'civ-ground2' + aa;
   // vidro das cúpulas grandes
   const glass = new THREE.MeshStandardMaterial({ color: 0x9ad8ff, transparent: true, opacity: 0.32, roughness: 0.05, metalness: 0.9, depthWrite: false, side: THREE.DoubleSide });
   glass.onBeforeCompile = sh => { curvVS(sh); sh.fragmentShader = 'uniform float uFogX;\n' + sh.fragmentShader.replace('#include <fog_fragment>', CIV_FOG); };
@@ -15385,7 +15447,7 @@ function civPlan(S, info) {
     const cl = Math.hypot(p.x - cx, p.z - cz) - p.r * 1.75 - 12; if (cl < R + bl) { bl = Math.max(30, Math.min(bl, cl - R)); if (cl - bl < R) R = Math.max(T.R * 0.4, cl - bl); }
     const cs = Math.hypot(p.x - L.x, p.z - L.z) - p.r * 1.75 - 12; if (cs < rs + bl) bl = Math.max(25, Math.min(bl, cs - rs));
   }
-  const P = { info, level: info.level, cx, cz, dx, dz, lx: L.x, lz: L.z, R, rs, bl, h0: f0.h, segs: [], rings: [], lots: [], pads: [], paths: [], T, q, ang: best };
+  const P = { info, level: info.level, cx, cz, dx, dz, lx: L.x, lz: L.z, R, rs, bl, h0: f0.h, segs: [], rings: [], lots: [], pads: [], paths: [], T, q, ang: best, nz: S.n2 || null };
   P.Rt = Math.max(R, Math.hypot(cx - L.x, cz - L.z) + rs) + bl + 8;
   // ruas: avenida do espaçoporto ao centro e além; anéis; radiais
   const px = -dz, pz = dx;
@@ -15446,10 +15508,23 @@ function civPathAt(P, s, off, out, dir) {
   out.x = a.x + (b.x - a.x) * t - uz * off; out.z = a.z + (b.z - a.z) * t + ux * off; dir.set(ux, 0, uz); return out;
 }
 // planalto urbano: o terreno vira chão nivelado dentro da cidade e do espaçoporto (com rampas suaves)
+// a borda externa da rampa varia com ruído (0,56..1 × bl), para o planalto não virar um disco perfeito
+const civEdgeK = (P, x, z) => P.nz ? 0.78 + 0.3 * clamp(P.nz.n2(x * 0.009 + 17.3, z * 0.009 - 4.1), -0.73, 0.73) : 1;
 function civMask(P, x, z) {
   const ax = x - P.lx, az = z - P.lz, bx = x - P.cx, bz = z - P.cz, da2 = ax * ax + az * az, db2 = bx * bx + bz * bz, ea = P.rs + P.bl, eb = P.R + P.bl;
   if (da2 > ea * ea && db2 > eb * eb) return 0;
-  return Math.max(1 - smooth(P.rs, ea, Math.sqrt(da2)), 1 - smooth(P.R, eb, Math.sqrt(db2)));
+  const ia = da2 <= P.rs * P.rs, ib = db2 <= P.R * P.R; if (ia || ib) return 1;
+  const k = civEdgeK(P, x, z);
+  return Math.max(da2 < ea * ea ? 1 - smooth(P.rs, P.rs + P.bl * k, Math.sqrt(da2)) : 0, db2 < eb * eb ? 1 - smooth(P.R, P.R + P.bl * k, Math.sqrt(db2)) : 0);
+}
+// quanto do chão é calçamento urbano (0..1): borda irregular e suave, parques mantêm o chão natural
+function civPave(P, x, z) {
+  const ax = x - P.lx, az = z - P.lz, bx = x - P.cx, bz = z - P.cz, dp2 = ax * ax + az * az, dc2 = bx * bx + bz * bz, eP = P.rs + 18, eC = P.R + 42;
+  if (dp2 > eP * eP && dc2 > eC * eC) return 0;
+  const N = P.nz, n = N ? N.n2(x * 0.008 + 31.7, z * 0.008 + 5.3) + 0.45 * N.n2(x * 0.027 - 7.9, z * 0.027 + 12.1) : 0; // -1,09..1,09
+  let w = Math.max(1 - smooth(P.R * 0.84, P.R + 6, Math.sqrt(dc2) + n * 32), 1 - smooth(P.rs - 8, P.rs + 6, Math.sqrt(dp2) + n * 10));
+  if (w > 0) { const g = P.g, i = Math.floor((x - g.ox) / g.s), j = Math.floor((z - g.oz) / g.s); if (i >= 0 && j >= 0 && i < g.n && j < g.n && g.a[j * g.n + i] === 2) w *= 0.2; }
+  return w;
 }
 
 // ---------------------------------------------------------------------
@@ -15472,11 +15547,16 @@ SurfaceMode.prototype.heightAt = function (x, z) {
   const h = _civHeight.call(this, x, z), P = this._civ; if (!P) return h;
   const m = civMask(P, x, z); return m > 0 ? lerp(h, P.h0, m) : h;
 };
-const _civColor = SurfaceMode.prototype.colorAt;
+// chão urbano: calçamento escuro com o tom da cultura, variação suave (igual em todos os LODs do terreno)
+const _civPv = new THREE.Color(), _civColor = SurfaceMode.prototype.colorAt;
 SurfaceMode.prototype.colorAt = function (x, z, h, slope, out) {
   _civColor.call(this, x, z, h, slope, out); const P = this._civ; if (!P) return out;
-  const m = civMask(P, x, z); if (m > 0) out.lerp(P.ground || (P.ground = this.C.low.clone().lerp(_civCol.setRGB(0.42, 0.4, 0.37), 0.72)), Math.min(1, m * 1.2) * 0.8);
-  return out;
+  const w = civPave(P, x, z); if (w <= 0) return out;
+  const U = P.pave || (P.pave = new THREE.Color(0.085, 0.087, 0.093).lerp(_civPv.copy(P.info.pal.wall2).multiplyScalar(0.35), 0.3));
+  const lu = out.r * 0.3 + out.g * 0.55 + out.b * 0.15, v = 0.88 + 0.3 * this.n2.n2(x * 0.035 + 9.1, z * 0.035 - 3.7);
+  // escuro, mas com o matiz do chão local (senão vira um disco azulado sob a lua)
+  _civPv.copy(out).multiplyScalar(0.4).lerp(U, 0.65).multiplyScalar(v).lerp(out, 0.08 + 0.2 * clamp(lu - 0.3, 0, 1));
+  return out.lerp(_civPv, w * 0.94);
 };
 if (SurfaceMode.prototype.floraBlocked) {
   const _civFlora = SurfaceMode.prototype.floraBlocked;
@@ -15714,7 +15794,7 @@ function civEmblem(city) {
 // chão: ruas, anéis, praça, pátio do espaçoporto e plataformas de pouso, com postes de luz
 function civGround(city) {
   const P = city.P, info = P.info, pal = info.pal, K0 = civCtx(city, 0, 0, 0, 0);
-  const road = _civCol2.copy(pal.wall2).lerp(_civCol.setRGB(0.16, 0.16, 0.17), 0.72), dash = _civW2.copy(pal.light).multiplyScalar(0.9);
+  const road = _civCol2.copy(pal.wall2).lerp(_civCol.setRGB(0.045, 0.046, 0.05), 0.85), dash = _civW2.copy(pal.light).multiplyScalar(0.9);
   const lamp = (x, z, h = 6.2) => { K0.Wp('cyl:4', x, 0, z, 0.13, h, 0.13, CIV_METAL); K0.Ep('sph:5', x, h + 0.15, z, 0.32, 0.22, 0.32, _civLi); K0.L(x, h + 0.1, z, _civLi, 3.4, 0); };
   const seg = (ax, az, bx, bz, w, lamps, dashes) => {
     const dx = bx - ax, dz = bz - az, len = Math.hypot(dx, dz), ry = Math.atan2(-dz, dx), ux = dx / len, uz = dz / len;
@@ -15735,10 +15815,10 @@ function civGround(city) {
     for (let i = 0, n = Math.round(P.plaza / 3); i < n; i++) { const a = i / n * TAU; lamp(P.cx + Math.cos(a) * (P.plaza - 2.5), P.cz + Math.sin(a) * (P.plaza - 2.5), 5); }
   }
   // espaçoporto
-  const ap = _civW.setRGB(0.3, 0.31, 0.33).lerp(pal.wall2, 0.15);
+  const ap = _civW.setRGB(0.13, 0.135, 0.145).lerp(pal.wall2, 0.12);
   K0.Gd('disc:48', P.lx, -0.36, P.lz, P.rs, 0.46, P.rs, ap);
   for (const pd of P.pads) {
-    K0.Gd('disc:40', pd.x, -0.3, pd.z, pd.r, 0.48, pd.r, _civW2.setRGB(0.19, 0.2, 0.22));
+    K0.Gd('disc:40', pd.x, -0.3, pd.z, pd.r, 0.48, pd.r, _civW2.setRGB(0.075, 0.08, 0.09));
     K0.E('ring:0.04', pd.x, 0.19, pd.z, pd.r * 0.84, 1, pd.r * 0.84, pd.me ? _civCol.setRGB(1.6, 1.1, 0.4) : _civLi2);
     const a0 = Math.atan2(P.lz - pd.z, P.lx - pd.x);
     if (pd.me) { for (const sd of [-1, 1]) K0.E('box', pd.x + Math.cos(a0 + Math.PI / 2) * sd * 3, 0.19, pd.z + Math.sin(a0 + Math.PI / 2) * sd * 3, 7, 0.04, 0.6, _civCol.setRGB(1.6, 1.1, 0.4), -a0); K0.E('box', pd.x, 0.19, pd.z, 0.6, 0.04, 6, _civCol.setRGB(1.6, 1.1, 0.4), -a0); }
