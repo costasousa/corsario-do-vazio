@@ -14543,6 +14543,1933 @@ Bus.on('frame', (dt, st) => Missions.frame(dt, st));
 Object.defineProperty(G, 'dialogOpen', { get: () => !!MisDlg.cur, configurable: true }); // o Combate (e quem mais quiser) pode respeitar
 Object.assign(G, { portraits: MisPortraits, missions: Missions, debt: MisDebt, story: MisStory, dialog: MisDlg, board: MisBoard, comms: MisComms });
 }
+
+// =====================================================================
+//  CIVILIZAÇÃO — povos dos planetas, cidades e espaçoportos na superfície,
+//  luzes de cidade e estruturas orbitais vistas do espaço, tráfego de naves
+// ---------------------------------------------------------------------
+//  Dados determinísticos pela semente do universo: G.civ.of(g, s, pi).
+//  O que muda (reputação local, crimes, compras) fica em G.d.civ.
+//  Superfície: planalto urbano em volta da zona de pouso, prédios assados
+//  em poucas malhas (janelas desenhadas no shader, acesas à noite),
+//  espaçoporto com naves pousando e decolando, habitantes e veículos
+//  instanciados, letreiros holográficos e comércio local [F].
+//  Espaço: luzes de cidade no lado noturno, anel orbital, elevador
+//  espacial, estaleiro, satélites e um controlador de tráfego.
+//  API: G.civ.of(g,s,pi) · G.civ.system(g,s) · G.civ.label(info)
+//       G.civ.here() · G.civ.rec(info) · G.civ.city (cidade carregada)
+//  Eventos novos: 'civ:crime' (info, motivo, pos) · 'civ:trade' (info, tipo, mercadoria, qtd)
+// =====================================================================
+{ // bloco próprio: nada daqui vaza para o módulo compartilhado
+const _civA = new V3(), _civB = new V3(), _civC = new V3(), _civD = new V3(), _civE = new V3(), _civS = new V3();
+const _civQ = new Q4(), _civEu = new THREE.Euler(), _civM = new THREE.Matrix4(), _civN3 = new THREE.Matrix3(), _civCol = new THREE.Color(), _civCol2 = new THREE.Color();
+
+// ---------------------------------------------------------------------
+//  1. DADOS: quem vive em cada planeta
+// ---------------------------------------------------------------------
+const CIV_LV = [
+  { k: 'nenhuma', nome: 'Desabitado', pop: [0, 0] },
+  { k: 'posto', nome: 'Posto avançado', pop: [80, 900] },
+  { k: 'colonia', nome: 'Colônia', pop: [4e3, 6e4] },
+  { k: 'cidade', nome: 'Cidade', pop: [1.5e5, 1.2e6] },
+  { k: 'metropole', nome: 'Metrópole', pop: [3e6, 2.4e7] },
+];
+const CIV_AL = {
+  patrulha: { nome: 'Território da Patrulha Colonial', curto: 'Patrulha', cor: '#6fb0ff', lema: 'A Patrulha Colonial mantém uma guarnição aqui. Sorria para as câmeras.' },
+  independente: { nome: 'Mundo independente', curto: 'Independente', cor: '#e8d27a', lema: 'Ninguém manda aqui. Todo mundo acha que manda.' },
+  pirata: { nome: 'Refúgio pirata', curto: 'Pirata', cor: '#8dff6a', lema: 'Aqui a lei é de quem atira primeiro e paga a rodada.' },
+};
+const CIV_SP = {
+  humano: {
+    nome: 'humanos', corpo: 'humano', est: { modular: 5, arcos: 2, cupulas: 2 },
+    pal: [['#b9b4a8', '#8d949c', '#d0702a', '#ffc27a'], ['#cdc8bc', '#6f7a86', '#2d66c8', '#ffd9a0'], ['#ab9c88', '#7a6a58', '#b02a1e', '#ffb070']],
+    desc: 'Colonos humanos: teimosos, endividados e otimistas na mesma proporção.',
+    cost: ['Feriado local: o Dia da Dívida Perdoada. Ninguém lembra quando foi o último.', 'O café é reciclado três vezes. Na quarta vira combustível.', 'Toda casa tem um retrato da Terra. Ninguém aqui jamais esteve lá.', 'Brigas de bar se resolvem no braço de ferro. Com exoesqueleto, vale.'],
+  },
+  esguio: {
+    nome: 'esguios', corpo: 'esguio', est: { agulhas: 5, suspensa: 3, cupulas: 1 },
+    syl: ['ve', 'la', 'ri', 'se', 'thi', 'ae', 'el', 'ny', 'lo', 'si', 'na', 'ilu', 'va', 'ren'], suf: ['ári', 'ine', 'eth', 'ani', 'iel'],
+    pal: [['#e6ecf0', '#b4c4d0', '#22b0a8', '#8fe8ff'], ['#efe4d4', '#c4b496', '#d4a020', '#ffe6a0'], ['#dde0ee', '#98a2c6', '#7a5ad8', '#c0a8ff']],
+    desc: 'Altos, esguios e educados demais. Cobram juros com um sorriso de três metros.',
+    cost: ['Cumprimentam inclinando o pescoço. Não tente imitar: você não tem pescoço suficiente.', 'Medem a riqueza em altura: quem mora mais alto manda mais.', 'Acham a gravidade uma falta de educação.', 'Nunca correm. Dizem que pressa é coisa de quem tem perna curta.'],
+  },
+  carapaca: {
+    nome: 'carapaças', corpo: 'carapaca', est: { cupulas: 4, arcos: 4 },
+    syl: ['kha', 'ar', 'ru', 'go', 'dur', 'ok', 'ba', 'gor', 'um', 'tor', 'kra', 'zug'], suf: ['ok', 'urr', 'aak', 'um'],
+    pal: [['#b06a3a', '#8a4a2a', '#e0c070', '#ffa040'], ['#9a8a5a', '#6a5a3a', '#c03a1a', '#ff8a3a'], ['#7e6e5e', '#4a3a30', '#d08a2a', '#ffc060']],
+    desc: 'Carapaças grossas, paciência curta. Negociam batendo na mesa, literalmente.',
+    cost: ['Trocam de carapaça na primavera e fazem festa com as velhas.', 'Um acordo só vale depois de três batidas na mesa. Eles trazem a própria mesa.', 'Riem batendo as placas das costas. Soa como uma avalanche educada.', 'Detestam chuva ácida e impostos, nessa ordem.'],
+  },
+  fungoide: {
+    nome: 'fungoides', corpo: 'fungo', est: { organica: 5, suspensa: 3, cupulas: 1 },
+    syl: ['my', 'co', 'mi', 'spo', 'ra', 'lu', 'mo', 'su', 'fi', 'ul', 'ne', 'pha'], suf: ['mii', 'oth', 'ula', 'eon'],
+    pal: [['#c8b0c8', '#8a6a8a', '#7aff6a', '#b8ff80'], ['#b8c8a0', '#6a8a5a', '#ff6ad0', '#ffa0ea'], ['#d8c8b0', '#a08060', '#4ad8ff', '#90ecff']],
+    desc: 'Colônias de esporos com opinião própria. O cheiro faz parte da cultura.',
+    cost: ['Decidem tudo em assembleia de esporos. Demora, mas sai unânime.', 'O perfume no ar é a rádio local. Hoje toca melancolia.', 'Os mortos viram jardim. Os jardins votam.', 'Não apertam mãos: trocam micélio. Recuse com educação.'],
+  },
+  cristalino: {
+    nome: 'cristalinos', corpo: 'cristal', est: { agulhas: 4, cupulas: 3, arcos: 1 },
+    syl: ['xi', 'qe', 'tz', 'ex', 'zir', 'ka', 'ith', 'vy', 'iq', 'sel', 'ax'], suf: ['ix', 'ith', 'ael', 'yr'],
+    pal: [['#3e4e70', '#2a3048', '#ff4ad8', '#ff8ae8'], ['#4e3e70', '#2a2040', '#4af0ff', '#a0f6ff'], ['#5e6e7c', '#384450', '#d0ff4a', '#eaffa0']],
+    desc: 'Seres de quartzo vivo. Falam em frequências que dão dor de dente.',
+    cost: ['Cantam ao meio-dia; os vidros da cidade vibram junto.', 'Desconfiam de quem não brilha. Leve uma lanterna.', 'Guardam memórias em lascas do próprio corpo. Não pise em nada.', 'A moeda local é luz polarizada. Aceitam créditos, com desprezo.'],
+  },
+  cefalopode: {
+    nome: 'cefalópodes', corpo: 'polvo', est: { organica: 4, cupulas: 3, suspensa: 2 },
+    syl: ['ul', 'oa', 'mo', 'ru', 'sel', 'kla', 'tha', 'ee', 'nu', 'po', 'qua', 'lu', 'ou'], suf: ['ul', 'oa', 'uun', 'ess'],
+    pal: [['#5a9a8a', '#3a6a64', '#ff7a5a', '#7affd8'], ['#7aa8b8', '#4a7488', '#ffd04a', '#a8f2ff'], ['#8a7ab8', '#5a4a88', '#4affb0', '#b8ffe0']],
+    desc: 'Oito braços e nenhuma pressa. Ninguém ganha deles no carteado.',
+    cost: ['Mudam de cor quando mentem. Por isso negociam no escuro.', 'Oito braços, oito contratos ao mesmo tempo.', 'Bebem água salgada e chamam o resto da galáxia de "seco".', 'Escrevem com tinta própria. Assinar um contrato aqui é íntimo.'],
+  },
+};
+const CIV_SPW = {
+  selva: { fungoide: 3, cefalopode: 1.5, esguio: 2, humano: 2, carapaca: 1 }, deserto: { carapaca: 3, humano: 2, cristalino: 2, esguio: 1 },
+  oceano: { cefalopode: 4, esguio: 2, humano: 2, fungoide: 1 }, gelo: { cristalino: 3, humano: 3, carapaca: 1.5 },
+  vulcanico: { carapaca: 3, cristalino: 2.5, humano: 2 }, exotico: { fungoide: 3, esguio: 2, cristalino: 2, cefalopode: 1.5 },
+};
+const CIV_BIOEST = { selva: { suspensa: 2, organica: 1 }, deserto: { arcos: 2, cupulas: 1 }, oceano: { suspensa: 2, cupulas: 1 }, gelo: { cupulas: 3 }, vulcanico: { arcos: 2, modular: 1 }, exotico: { organica: 2, agulhas: 1 } };
+const CIV_ECO = {
+  selva: { p: ['bio', 'especiarias'], d: ['tecnologia', 'minerio'] }, deserto: { p: ['especiarias', 'minerio'], d: ['bio', 'tecnologia'] },
+  oceano: { p: ['bio', 'especiarias'], d: ['minerio', 'sucata'] }, gelo: { p: ['minerio', 'tecnologia'], d: ['bio', 'especiarias'] },
+  vulcanico: { p: ['minerio', 'sucata'], d: ['bio', 'especiarias'] }, exotico: { p: ['bio', 'artefato'], d: ['tecnologia', 'sucata'] },
+};
+const CIV_EPI = {
+  modular: ['a Cidade dos Contêineres', 'o Acampamento que Deu Certo', 'onde tudo é provisório há cem anos'],
+  agulhas: ['a Cidade das Mil Agulhas', 'onde as torres cantam com o vento', 'o Jardim de Pináculos'],
+  cupulas: ['a Cidade das Cúpulas', 'a Colmeia de Vidro', 'onde ninguém respira o ar de fora'],
+  organica: ['a Cidade que Cresce Sozinha', 'o Recife de Torres', 'onde os prédios são parentes'],
+  arcos: ['a Cidade dos Arcos', 'os Degraus do Sol', 'o Zigurate Eterno'],
+  suspensa: ['a Cidade Suspensa', 'os Pratos do Céu', 'onde o chão é para os pobres'],
+};
+const CIV_ESTN = { modular: 'módulos pré-fabricados', agulhas: 'torres-agulha', cupulas: 'cúpulas', organica: 'torres orgânicas', arcos: 'zigurates e arcos', suspensa: 'plataformas suspensas' };
+const CIV_HPRE = ['Nova', 'Porto', 'Vila', 'Alto', 'Forte', 'Santa', 'Baía', 'Mirante', 'Pouso', 'Cidadela', 'Âncora', 'Colônia'];
+const CIV_HPOS = {
+  selva: ['Verde', 'da Copa', 'do Musgo', 'das Chuvas', 'Esmeralda', 'das Raízes'], deserto: ['das Dunas', 'do Sol Partido', 'Ferrugem', 'da Miragem', 'Poeira', 'do Escorpião'],
+  oceano: ['das Marés', 'da Calmaria', 'do Recife', 'Azul', 'das Ondas', 'do Farol'], gelo: ['da Geada', 'Boreal', 'do Gelo Eterno', 'Celeste', 'do Silêncio', 'da Aurora'],
+  vulcanico: ['da Brasa', 'do Basalto', 'Cinza', 'do Enxofre', 'Carmim', 'da Fornalha'], exotico: ['do Prisma', 'da Bruma', 'Violeta', 'dos Ecos', 'do Espelho', 'Lilás'],
+};
+const CIV_NONE = Object.freeze({ level: 0, inhabited: false, lvK: 'nenhuma', lvNome: 'Desabitado' });
+function civWord(r, syl, n) {
+  let s = '', last = ''; for (let i = 0; i < n; i++) { let x = r.p(syl); if (x === last) x = r.p(syl); s += x; last = x; }
+  s = s.replace(/([a-z])\1{2,}/gi, '$1$1').replace(/(aa|ee|ii|oo|uu)(?=[aeiou])/gi, m => m[0]).replace(/^(.)\1/, '$1');
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+function civPopTxt(n) {
+  if (!n) return 'ninguém';
+  if (n < 1000) return `${Math.round(n / 10) * 10} habitantes`;
+  if (n < 1e6) return `${Math.round(n / 1000)} mil habitantes`;
+  return `${(n / 1e6).toFixed(1).replace('.', ',')} milhões de habitantes`;
+}
+function civGen(g, s, pi, sys, p, F) {
+  const r = new RNG(hash(Universe.seed, 'civ', g, s, pi)), D = sys.detail, st = D.station, host = !!(st && st.host === pi), home = g === 0 && s === 0;
+  const B = BIOMES[p.biome] ? p.biome : 'selva';
+  const base = { selva: 0.56, oceano: 0.5, deserto: 0.33, gelo: 0.24, exotico: 0.4, vulcanico: 0.13 }[B];
+  const amen = { selva: 1, oceano: 1, deserto: 0.7, gelo: 0.55, exotico: 0.8, vulcanico: 0.45 }[B];
+  const chance = base + (sys.station ? 0.16 : -0.08) + (host ? 0.42 : 0) + (sys.faction === 'patrulha' ? 0.08 : 0) + (sys.gate ? 0.1 : 0) - (sys.danger - 2) * 0.04;
+  const roll = r.n();
+  const wl = { 1: 3.2, 2: 3 + amen, 3: 1.1 + 1.8 * amen + (host ? 2.2 : 0) + (sys.station ? 0.5 : 0), 4: (0.25 + 0.6 * amen + (host ? 2.4 : 0) + (sys.station ? 0.4 : 0)) * (sys.danger <= 3 ? 1 : 0.45) };
+  let lv = +r.w(wl); if (roll >= chance) lv = 0;
+  if (home && host) lv = 4; // o sistema inicial sempre mostra uma metrópole
+  if (F && F.level != null) lv = F.level;
+  const f = sys.faction;
+  let al = f === 'patrulha' ? r.w({ patrulha: 7, independente: 3 }) : f === 'pirata' ? r.w({ pirata: 6, independente: 4 }) : r.w({ independente: 7, pirata: 2, patrulha: 1 });
+  if (home) al = 'patrulha';
+  if (F && F.align) al = F.align;
+  const spw = Object.assign({}, CIV_SPW[B]); if (al === 'patrulha') spw.humano = (spw.humano || 0) + 2.5; if (lv === 1) spw.humano = (spw.humano || 0) + 2;
+  let sp = r.w(spw); if (F && F.species && CIV_SP[F.species]) sp = F.species;
+  const S = CIV_SP[sp], ew = Object.assign({}, S.est), bt = CIV_BIOEST[B];
+  for (const k in bt) ew[k] = (ew[k] || 0) + bt[k];
+  let est = r.w(ew); if (lv === 1 && (sp === 'humano' || al === 'patrulha')) est = 'modular';
+  if (F && F.style && CIV_EPI[F.style]) est = F.style;
+  const pl = r.p(S.pal).map(h => new THREE.Color(h));
+  const hsl = {}; pl[0].getHSL(hsl); pl[0].setHSL((hsl.h + r.r(-0.02, 0.02) + 1) % 1, hsl.s, clamp(hsl.l + r.r(-0.05, 0.05), 0.5, 0.88));
+  pl[1].getHSL(hsl); pl[1].setHSL(hsl.h, hsl.s, clamp(hsl.l, 0.3, 0.7));
+  if (al === 'pirata') { pl[0].multiplyScalar(0.78); pl[1].multiplyScalar(0.75); pl[3].lerp(_civCol.setHex(0xff7a3a), 0.3); }
+  let cidade, cultura;
+  if (sp === 'humano') {
+    cidade = `${r.p(CIV_HPRE)} ${r.p(CIV_HPOS[B])}`;
+    cultura = r.c(0.5) ? `colonos de ${p.nome}` : r.p(['colonos da Fronteira', 'colonos livres', 'mineiros da Liga', 'colonos do Cinturão']);
+  } else {
+    cultura = civWord(r, S.syl, 2) + r.p(S.suf);
+    cidade = civWord(r, S.syl, r.i(2, 3)); if (r.c(0.35)) cidade += "'" + civWord(r, S.syl, 1).toLowerCase();
+  }
+  const apelido = r.p(CIV_EPI[est]);
+  const [pa, pb] = CIV_LV[lv].pop, pop = lv ? Math.round(lerp(pa, pb, Math.pow(r.n(), 1.6))) : 0;
+  const cost = S.cost.slice().sort(() => r.n() - 0.5).slice(0, 2);
+  const traf = [0, 0.25, 0.6, 1, 1.6][lv] * (host ? 1.3 : 1);
+  const orb = { ring: lv >= 4, elev: lv >= 4 || (lv === 3 && r.c(0.3)), yard: lv >= 4 || (lv === 3 && r.c(0.55)), sats: [0, 1, 3, 5, 8][lv] };
+  const key = `${g}-${s}-${pi}`;
+  if (!lv) return Object.assign({}, CIV_NONE, { g, s, pi, key, planeta: p.nome, biome: B });
+  return {
+    g, s, pi, key, level: lv, inhabited: true, lvK: CIV_LV[lv].k, lvNome: CIV_LV[lv].nome, planeta: p.nome, biome: B, host,
+    cidade, cultura, apelido, especie: sp, spNome: S.nome, corpo: S.corpo, est, estNome: CIV_ESTN[est], desc: S.desc, cost,
+    al, alNome: CIV_AL[al].nome, alCurto: CIV_AL[al].curto, alCor: CIV_AL[al].cor, alLema: CIV_AL[al].lema,
+    pop, popTxt: civPopTxt(pop), pal: { wall: pl[0], wall2: pl[1], acc: pl[2], light: pl[3] }, eco: CIV_ECO[B], traf, orb,
+    seed: hash(Universe.seed, 'civ-seed', g, s, pi),
+  };
+}
+const Civ = {
+  cache: new Map(), seed: null, force: null, city: null,
+  of(g, s, pi) {
+    if (Universe.seed !== this.seed) { this.seed = Universe.seed; this.cache.clear(); }
+    const k = g + '-' + s + '-' + pi, F = this.force && (this.force.key == null || this.force.key === k) ? this.force : null;
+    if (!F) { const c = this.cache.get(k); if (c) return c; }
+    const sys = Universe.system(g, s), p = sys.detail.planets[pi];
+    if (!p) return CIV_NONE;
+    const info = civGen(g, s, pi, sys, p, F);
+    if (!F) this.cache.set(k, info);
+    return info;
+  },
+  system(g, s) { return Universe.system(g, s).detail.planets.map((p, i) => this.of(g, s, i)); },
+  label(c) { return c && c.level ? `${c.lvNome} · ${c.cidade} (${c.alCurto})` : 'Desabitado'; },
+  here() { const m = G.mode; return m && m.isSurface && m.planet ? this.of(m.gi, m.si, m.pi) : null; },
+  rec(info) {
+    const d = G.d; if (!d) return { rep: 0, crimes: 0, wanted: 0, trades: 0 };
+    const P = (d.civ || (d.civ = { p: {} })).p || (d.civ.p = {});
+    return P[info.key] || (P[info.key] = { rep: 0, crimes: 0, wanted: 0, trades: 0 });
+  },
+  wanted(info) { const r = this.rec(info); return r.wanted > (G.d ? G.d.playTime : 0); },
+};
+Bus.on('save:ready', d => {
+  d.civ = d.civ && typeof d.civ === 'object' ? d.civ : {}; d.civ.p = d.civ.p && typeof d.civ.p === 'object' ? d.civ.p : {};
+  for (const k in d.civ.p) { const r = d.civ.p[k]; if (!r || typeof r !== 'object') { delete d.civ.p[k]; continue; } r.rep = clamp(+r.rep || 0, -100, 100); r.crimes |= 0; r.wanted = +r.wanted || 0; r.trades |= 0; }
+  if (window.CORSARIO) window.CORSARIO.civ = Civ;
+});
+Object.assign(G, { civ: Civ });
+
+// ---------------------------------------------------------------------
+//  2. GEOMETRIA: moldes, lotes assados e materiais
+// ---------------------------------------------------------------------
+const CIV_T = {};
+function civT(k) {
+  let t = CIV_T[k]; if (t) return t;
+  const i = k.indexOf(':'), n = i < 0 ? k : k.slice(0, i), v = i < 0 ? 0 : +k.slice(i + 1);
+  let geo, kind = 'none';
+  switch (n) {
+    case 'box': geo = new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0); kind = 'box'; break;
+    case 'cyl': geo = new THREE.CylinderGeometry(1, 1, 1, v || 12, 1).translate(0, 0.5, 0); kind = 'cyl'; break;
+    case 'tap': geo = new THREE.CylinderGeometry(v, 1, 1, 12, 1).translate(0, 0.5, 0); kind = 'cyl'; break;
+    case 'cone': geo = new THREE.CylinderGeometry(0, 1, 1, v || 8, 1).translate(0, 0.5, 0); kind = 'cyl'; break;
+    case 'dome': geo = new THREE.SphereGeometry(1, v || 16, Math.max(4, (v || 16) >> 1), 0, TAU, 0, Math.PI / 2); kind = 'dome'; break;
+    case 'sph': geo = new THREE.SphereGeometry(1, v || 10, Math.max(4, Math.round((v || 10) * 0.6))); kind = 'sph'; break;
+    case 'ring': geo = new THREE.TorusGeometry(1, v || 0.05, 4, 24).rotateX(Math.PI / 2); break;
+    case 'ringh': geo = new THREE.TorusGeometry(1, v || 0.05, 4, 56).rotateX(Math.PI / 2); break;
+    case 'arch': geo = new THREE.TorusGeometry(1, v || 0.08, 6, 18, Math.PI); break;
+    case 'oct': geo = new THREE.OctahedronGeometry(1, 0); break;
+    case 'disc': geo = new THREE.CylinderGeometry(1, 1, 1, v || 32, 1).translate(0, 0.5, 0); break;
+    default: geo = new THREE.BoxGeometry(1, 1, 1);
+  }
+  return CIV_T[k] = civTplOf(geo, kind);
+}
+function civTplOf(geo, kind) {
+  const n = geo.attributes.position.count;
+  return { kind, pos: geo.attributes.position.array, nrm: geo.attributes.normal.array, uv: geo.attributes.uv ? geo.attributes.uv.array : new Float32Array(n * 2), idx: geo.index ? geo.index.array : Uint32Array.from({ length: n }, (_, i) => i), nv: n };
+}
+// matriz de composição (posição, giro em y e inclinação, escala) num temporário
+function civMat(x, y, z, ry, sx, sy, sz, rx = 0, rz = 0) {
+  _civEu.set(rx, ry, rz, 'YXZ'); _civQ.setFromEuler(_civEu); return _civM.compose(_civA.set(x, y, z), _civQ, _civS.set(sx, sy, sz));
+}
+// lote de vértices crescente (posição, normal, cor, janela e uv) com índices
+class CivBatch {
+  constructor(win, uv) {
+    this.cap = 2048; this.P = new Float32Array(this.cap * 3); this.N = new Float32Array(this.cap * 3); this.C = new Float32Array(this.cap * 3);
+    this.W = win ? new Float32Array(this.cap * 4) : null; this.U = uv ? new Float32Array(this.cap * 2) : null; this.I = new Uint32Array(4096); this.nv = 0; this.ni = 0;
+  }
+  grow(nv, ni) {
+    if (this.nv + nv > this.cap) {
+      let c = this.cap; while (this.nv + nv > c) c *= 2;
+      const g = (a, k) => { if (!a) return a; const b = new Float32Array(c * k); b.set(a.subarray(0, this.nv * k)); return b; };
+      this.P = g(this.P, 3); this.N = g(this.N, 3); this.C = g(this.C, 3); this.W = g(this.W, 4); this.U = g(this.U, 2); this.cap = c;
+    }
+    if (this.ni + ni > this.I.length) { let c = this.I.length; while (this.ni + ni > c) c *= 2; const b = new Uint32Array(c); b.set(this.I.subarray(0, this.ni)); this.I = b; }
+  }
+  // t: molde; m: matriz (usa a escala sx/sy/sz também para as coordenadas de fachada); wk: tipo de janela
+  add(t, m, col, wk = 0, sx = 1, sy = 1, sz = 1, seed = 0, grad = true, uvs = 0.12) {
+    const nv = t.nv, P = t.pos, N = t.nrm, U = t.uv, ix = t.idx, b = this.nv;
+    this.grow(nv, ix.length);
+    const e = m.elements; _civN3.getNormalMatrix(m); const q = _civN3.elements;
+    const OP = this.P, ON = this.N, OC = this.C, OW = this.W, OU = this.U, cr = col.r, cg = col.g, cb = col.b, kind = t.kind;
+    for (let i = 0; i < nv; i++) {
+      const x = P[i * 3], y = P[i * 3 + 1], z = P[i * 3 + 2], j = (b + i) * 3;
+      OP[j] = e[0] * x + e[4] * y + e[8] * z + e[12]; OP[j + 1] = e[1] * x + e[5] * y + e[9] * z + e[13]; OP[j + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+      const nx = N[i * 3], ny = N[i * 3 + 1], nz = N[i * 3 + 2];
+      const ax = q[0] * nx + q[3] * ny + q[6] * nz, ay = q[1] * nx + q[4] * ny + q[7] * nz, az = q[2] * nx + q[5] * ny + q[8] * nz, l = Math.hypot(ax, ay, az) || 1;
+      ON[j] = ax / l; ON[j + 1] = ay / l; ON[j + 2] = az / l;
+      const k = grad ? 0.84 + 0.16 * clamp(y, 0, 1) : 1;
+      OC[j] = cr * k; OC[j + 1] = cg * k; OC[j + 2] = cb * k;
+      if (OW) {
+        let u = 0, v = 0, kk = wk;
+        if (kk) {
+          const uu = U[i * 2], vv = U[i * 2 + 1];
+          if (kind === 'box') { if (ny > 0.5 || ny < -0.5) kk = 0; else { u = uu * (nx > 0.5 || nx < -0.5 ? sz : sx); v = vv * sy; } }
+          else if (kind === 'cyl') { if (ny > 0.97 || ny < -0.97) kk = 0; else { u = uu * TAU * sx; v = vv * sy; } }
+          else if (kind === 'dome' || kind === 'sph') { u = uu * TAU * sx; v = y * sy; }
+          else if (kind === 'lathe') { u = uu * TAU * sx; v = y; }
+          else kk = 0;
+        }
+        const w = (b + i) * 4; OW[w] = u; OW[w + 1] = v; OW[w + 2] = seed; OW[w + 3] = kk;
+      }
+      if (OU) { OU[(b + i) * 2] = U[i * 2] * Math.max(sx, sz) * uvs; OU[(b + i) * 2 + 1] = U[i * 2 + 1] * sy * uvs; }
+    }
+    const I = this.I; let n = this.ni; for (let k = 0; k < ix.length; k++) I[n++] = ix[k] + b; this.ni = n; this.nv += nv;
+  }
+  geometry() {
+    if (!this.nv) return null;
+    const g = new THREE.BufferGeometry(), n = this.nv;
+    g.setAttribute('position', new THREE.BufferAttribute(this.P.slice(0, n * 3), 3)); g.setAttribute('normal', new THREE.BufferAttribute(this.N.slice(0, n * 3), 3));
+    g.setAttribute('color', new THREE.BufferAttribute(this.C.slice(0, n * 3), 3));
+    if (this.W) g.setAttribute('aWin', new THREE.BufferAttribute(this.W.slice(0, n * 4), 4));
+    if (this.U) g.setAttribute('uv', new THREE.BufferAttribute(this.U.slice(0, n * 2), 2));
+    g.setIndex(new THREE.BufferAttribute(n > 65535 ? this.I.slice(0, this.ni) : Uint16Array.from(this.I.subarray(0, this.ni)), 1));
+    g.computeBoundingSphere(); return g;
+  }
+}
+// pontos de luz (lampiões, faróis, balizas): posição, cor, tamanho (m) e modo
+class CivPts {
+  constructor() { this.p = []; this.c = []; this.s = []; this.m = []; }
+  add(x, y, z, col, size, mode) { this.p.push(x, y, z); this.c.push(col.r, col.g, col.b); this.s.push(size); this.m.push(mode); }
+  geometry() {
+    if (!this.s.length) return null;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(this.p, 3)); g.setAttribute('aColor', new THREE.Float32BufferAttribute(this.c, 3));
+    g.setAttribute('aSize', new THREE.Float32BufferAttribute(this.s, 1)); g.setAttribute('aMode', new THREE.Float32BufferAttribute(this.m, 1));
+    g.computeBoundingSphere(); return g;
+  }
+}
+// letreiros: quads com recorte do atlas
+class CivHolo {
+  constructor() { this.p = []; this.u = []; this.c = []; this.s = []; this.i = []; }
+  quad(cx, cy, cz, rx, rz, w, h, cell, col, seed, vert) {
+    const n = this.p.length / 3, hw = w / 2, hh = h / 2, ux = cell % 4 / 4, uy = 1 - (Math.floor(cell / 4) + 1) / 4;
+    const xs = [-hw, hw, hw, -hw], ys = [-hh, -hh, hh, hh], us = [0, 1, 1, 0], vs = [0, 0, 1, 1];
+    for (let k = 0; k < 4; k++) {
+      const a = vert ? ys[k] : xs[k], yy = vert ? -xs[k] : ys[k];
+      this.p.push(cx + rx * a, cy + yy, cz + rz * a); this.u.push(ux + us[k] * 0.25, uy + vs[k] * 0.25); this.c.push(col.r, col.g, col.b); this.s.push(seed);
+    }
+    this.i.push(n, n + 1, n + 2, n, n + 2, n + 3);
+  }
+  geometry() {
+    if (!this.s.length) return null;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(this.p, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(this.u, 2));
+    g.setAttribute('color', new THREE.Float32BufferAttribute(this.c, 3)); g.setAttribute('aSeed', new THREE.Float32BufferAttribute(this.s, 1));
+    g.setIndex(this.i); g.computeBoundingSphere(); return g;
+  }
+}
+// funde geometrias (já em coordenadas finais) mantendo só os atributos comuns a todas
+function civMerge(list) {
+  if (!list.length) return null;
+  const names = Object.keys(list[0].attributes).filter(a => list.every(g => g.attributes[a] && g.attributes[a].itemSize === list[0].attributes[a].itemSize));
+  let n = 0; for (const g of list) n += g.attributes.position.count;
+  const out = new THREE.BufferGeometry();
+  for (const a of names) { const sz = list[0].attributes[a].itemSize, arr = new Float32Array(n * sz); let o = 0; for (const g of list) { arr.set(g.attributes[a].array, o); o += g.attributes[a].array.length; } out.setAttribute(a, new THREE.BufferAttribute(arr, sz)); }
+  out.computeBoundingSphere(); return out;
+}
+
+// ---------- uniforms e materiais (criados uma vez) ----------
+const CIVU = { night: { value: 0 }, time: { value: 0 }, base: { value: 0 }, lit: { value: new THREE.Color(1, 0.8, 0.5) }, glow: { value: 1 }, fogX: { value: 1.35 }, scale: { value: 500 }, hip: { value: 0.9 }, sh: { value: 1.5 } };
+const CIV_CURV0 = { uCurv: { value: 0 }, uC0: { value: 1e9 } };
+function civCurvU() { const S = G.surface, sh = S && S.atm && S.atm.far && S.atm.far.shared; return sh && sh.uCurv ? sh : CIV_CURV0; }
+const CIV_CURV_V = '\n{vec4 cvW0=modelMatrix*vec4(transformed,1.0);vec2 cvDD=cvW0.xz-cameraPosition.xz;float cvDL=max(length(cvDD)-uC0,0.0);transformed.y-=cvDL*cvDL*uCurv;cvWY=cvW0.y;}';
+const CIV_FOG = '#ifdef USE_FOG\nfloat fogFactor=smoothstep(fogNear,fogFar*uFogX,vFogDepth);gl_FragColor.rgb=mix(gl_FragColor.rgb,fogColor,fogFactor);\n#endif';
+const CIV_FOG_ADD = '#ifdef USE_FOG\nfloat fogFactor=smoothstep(fogNear,fogFar*uFogX*1.25,vFogDepth);gl_FragColor.rgb*=1.0-fogFactor;\n#endif';
+const CIV_WIN_FS = `
+{ float k=vWin.w; cvGl=0.0; cvEm=vec3(0.0);
+  diffuseColor.rgb*=0.6+0.4*smoothstep(0.0,7.0,cvY-uBase);
+  if(k>0.5){
+    vec2 cs=k<1.5?vec2(3.2,3.7):k<2.5?vec2(4.0,3.4):k<3.5?vec2(3.0,3.4):vec2(1.7,5.6);
+    vec2 g=vWin.xy/cs,cell=floor(g),f=fract(g);float w,avg;
+    if(k<1.5){w=step(0.2,f.x)*step(f.x,0.8)*step(0.3,f.y)*step(f.y,0.86);avg=0.33;}
+    else if(k<2.5){w=step(0.36,f.y)*step(f.y,0.78);avg=0.42;}
+    else if(k<3.5){w=1.0-smoothstep(0.26,0.32,length(f-0.5));avg=0.27;}
+    else{w=step(0.38,f.x)*step(f.x,0.62)*step(0.08,f.y)*step(f.y,0.92);avg=0.2;}
+    float r=cvH(cell+vWin.z*31.7),on=step(0.5,r);
+#ifdef CIV_AA
+    vec2 fw=fwidth(g);float aa=clamp(1.6-max(fw.x,fw.y)*1.7,0.0,1.0);w=mix(avg,w,aa);on=mix(0.54,on,aa);
+#endif
+    float rc=fract(r*7.13);vec3 wc=rc<0.45?uLit:rc<0.8?vec3(1.0,0.74,0.42):vec3(0.72,0.86,1.0);
+    cvGl=w;cvEm=wc*w*on*(0.5+0.8*fract(r*3.7));
+    diffuseColor.rgb=mix(diffuseColor.rgb,vec3(0.09,0.115,0.15),w*0.8);
+  }
+}`;
+let CIV_MATS = null;
+function civMats() {
+  if (CIV_MATS) return CIV_MATS;
+  const aa = renderer.capabilities.isWebGL2;
+  const curvVS = (sh, extra = '') => {
+    const cu = civCurvU(); sh.uniforms.uCurv = cu.uCurv; sh.uniforms.uC0 = cu.uC0; sh.uniforms.uFogX = CIVU.fogX;
+    sh.vertexShader = 'uniform float uCurv;uniform float uC0;varying float cvY;' + extra + '\n' + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>' + CIV_CURV_V.replace('cvWY=cvW0.y;', 'cvY=cvW0.y;'));
+  };
+  // prédios: janelas por coordenada de fachada, vidro escuro de dia, acesas à noite; névoa mais rala (horizonte urbano)
+  const wall = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.74, metalness: 0.14 });
+  wall.onBeforeCompile = sh => {
+    curvVS(sh, 'attribute vec4 aWin;varying vec4 vWin;');
+    Object.assign(sh.uniforms, { uNight: CIVU.night, uBase: CIVU.base, uLit: CIVU.lit });
+    sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvWin=aWin;');
+    sh.fragmentShader = (aa ? '#define CIV_AA\n' : '') + 'uniform float uFogX;uniform float uNight;uniform float uBase;uniform vec3 uLit;varying vec4 vWin;varying float cvY;\nfloat cvH(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}\nfloat cvGl;vec3 cvEm;\n'
+      + sh.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>' + CIV_WIN_FS)
+        .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor=mix(roughnessFactor,0.1,cvGl);')
+        .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\nmetalnessFactor=mix(metalnessFactor,0.6,cvGl);')
+        .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance+=cvEm*(uNight*2.3+0.04);')
+        .replace('#include <fog_fragment>', CIV_FOG);
+  };
+  wall.customProgramCacheKey = () => 'civ-wall2' + aa;
+  // neon, faixas de luz e lâmpadas: brilham mais à noite (o bloom pega)
+  const emit = new THREE.MeshBasicMaterial({ vertexColors: true });
+  emit.onBeforeCompile = sh => {
+    curvVS(sh); sh.uniforms.uGlow = CIVU.glow;
+    sh.fragmentShader = 'uniform float uFogX;uniform float uGlow;\n' + sh.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb*=uGlow;').replace('#include <fog_fragment>', CIV_FOG);
+  };
+  emit.customProgramCacheKey = () => 'civ-emit1';
+  // calçamento (ruas, praças, pistas): ladrilhos no mundo, sem brigar com o terreno
+  const ground = new THREE.MeshLambertMaterial({ vertexColors: true, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -6 });
+  ground.onBeforeCompile = sh => {
+    curvVS(sh, 'varying vec2 cvXZ;'); sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\ncvXZ=(modelMatrix*vec4(transformed,1.0)).xz;');
+    sh.fragmentShader = 'uniform float uFogX;varying vec2 cvXZ;\n' + sh.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\n{vec2 t=fract(cvXZ*0.25);float gr=step(0.045,t.x)*step(0.045,t.y);diffuseColor.rgb*=0.9+0.1*gr;}').replace('#include <fog_fragment>', CIV_FOG);
+  };
+  ground.customProgramCacheKey = () => 'civ-ground1';
+  // vidro das cúpulas grandes
+  const glass = new THREE.MeshStandardMaterial({ color: 0x9ad8ff, transparent: true, opacity: 0.32, roughness: 0.05, metalness: 0.9, depthWrite: false, side: THREE.DoubleSide });
+  glass.onBeforeCompile = sh => { curvVS(sh); sh.fragmentShader = 'uniform float uFogX;\n' + sh.fragmentShader.replace('#include <fog_fragment>', CIV_FOG); };
+  glass.customProgramCacheKey = () => 'civ-glass1';
+  // pontos de luz com tamanho no mundo (mínimo de 1,6 px, que esmaece em vez de piscar)
+  const pts = new THREE.ShaderMaterial({
+    uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { uScale: { value: 500 } }]), fog: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    vertexShader: `attribute vec3 aColor;attribute float aSize;attribute float aMode;uniform float uScale;uniform float uNight;uniform float uTime;uniform float uCurv;uniform float uC0;varying vec3 vC;varying float vA;
+#include <fog_pars_vertex>
+void main(){vec4 w=modelMatrix*vec4(position,1.0);vec2 dd=w.xz-cameraPosition.xz;float dl=max(length(dd)-uC0,0.0);w.y-=dl*dl*uCurv;
+vec4 mvPosition=viewMatrix*w;float ph=uTime+position.x*0.013+position.z*0.007;
+float a=aMode<0.5?smoothstep(0.12,0.6,uNight):aMode<1.5?step(0.62,fract(ph*0.75))*(0.6+0.4*uNight):aMode<2.5?(0.18+0.82*uNight):(0.5+0.5*sin(uTime*5.0-(position.x+position.z)*0.25))*(0.5+0.5*uNight);
+float px=aSize*uScale/max(-mvPosition.z,0.1);vA=a*clamp(px/1.6,0.2,1.0);vC=aColor;
+gl_PointSize=a>0.001?clamp(px,1.6,120.0):0.0;gl_Position=projectionMatrix*mvPosition;
+#include <fog_vertex>
+}`,
+    fragmentShader: `uniform float uFogX;varying vec3 vC;varying float vA;
+#include <fog_pars_fragment>
+void main(){vec2 c=gl_PointCoord-0.5;float d=length(c)*2.0;if(d>1.0)discard;float a=pow(1.0-d,2.0)*vA;gl_FragColor=vec4(vC*(1.0+2.0*pow(1.0-d,8.0)),a);
+${CIV_FOG_ADD}
+#include <tonemapping_fragment>
+#include <colorspace_fragment>
+}`,
+  });
+  pts.onBeforeCompile = sh => { const cu = civCurvU(); sh.uniforms.uCurv = cu.uCurv; sh.uniforms.uC0 = cu.uC0; sh.uniforms.uFogX = CIVU.fogX; sh.uniforms.uNight = CIVU.night; sh.uniforms.uTime = CIVU.time; sh.uniforms.uScale = CIVU.scale; };
+  pts.customProgramCacheKey = () => 'civ-pts1';
+  // letreiros holográficos (atlas único, cor por vértice, chuvisco e linhas de varredura)
+  const holo = new THREE.MeshBasicMaterial({ map: civAtlas(), vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
+  holo.onBeforeCompile = sh => {
+    curvVS(sh, 'attribute float aSeed;varying float vSeed;varying vec2 vHUv;'); sh.uniforms.uGlow = CIVU.glow; sh.uniforms.uTime = CIVU.time;
+    sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvSeed=aSeed;vHUv=uv;');
+    sh.fragmentShader = 'uniform float uFogX;uniform float uGlow;uniform float uTime;varying float vSeed;varying vec2 vHUv;\n' + sh.fragmentShader.replace('#include <map_fragment>', '#include <map_fragment>\n{float scn=0.74+0.26*sin(vHUv.y*360.0-uTime*7.0);float fl=0.8+0.2*step(0.1,fract(sin(floor(uTime*9.0)+vSeed*91.7)*43758.5));diffuseColor.rgb*=scn*fl*(0.55+0.6*uGlow);}')
+      .replace('#include <fog_fragment>', CIV_FOG_ADD);
+  };
+  holo.customProgramCacheKey = () => 'civ-holo1';
+  // habitantes: passada e balanço no vértice (perna/braço por atributo, fase por instância)
+  const ped = new THREE.MeshLambertMaterial({ vertexColors: true });
+  ped.onBeforeCompile = sh => {
+    Object.assign(sh.uniforms, { uTime: CIVU.time, uHip: CIVU.hip, uSh: CIVU.sh });
+    sh.vertexShader = 'attribute float aPart;attribute vec3 aAnim;uniform float uTime;uniform float uHip;uniform float uSh;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+{float ph=uTime*aAnim.z+aAnim.x,sw=sin(ph)*aAnim.y;
+if(aPart>0.5){float side=(aPart<1.5||aPart>3.5)?1.0:-1.0;float pv=aPart<2.5?uHip:uSh;float ang=sw*side*(aPart<2.5?0.55:0.42);
+float yy=transformed.y-pv,zz=transformed.z;transformed.y=pv+yy*cos(ang)-zz*sin(ang);transformed.z=yy*sin(ang)+zz*cos(ang);}
+transformed.y+=abs(cos(ph))*0.05*min(aAnim.y,1.5);}`);
+  };
+  ped.customProgramCacheKey = () => 'civ-ped1';
+  const car = new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.55, roughness: 0.32 });
+  // estruturas orbitais (espaço)
+  const orb = new THREE.MeshStandardMaterial({ vertexColors: true, map: PANEL, metalness: 0.45, roughness: 0.45 });
+  const orbE = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
+  const orbPts = new THREE.ShaderMaterial({
+    uniforms: { uScale: CIVU.scale, uTime: CIVU.time }, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    vertexShader: `attribute vec3 aColor;attribute float aSize;attribute float aMode;uniform float uScale;uniform float uTime;varying vec3 vC;varying float vA;
+void main(){vec4 mv=modelViewMatrix*vec4(position,1.0);float a=aMode<0.5?1.0:aMode<1.5?step(0.7,fract(uTime*0.6+position.x*0.031+position.y*0.017)):0.55+0.45*sin(uTime*3.0+position.z*0.05);
+float px=aSize*uScale/max(-mv.z,0.1);vA=a*clamp(px/1.8,0.25,1.0);vC=aColor;gl_PointSize=a>0.001?clamp(px,1.8,64.0):0.0;gl_Position=projectionMatrix*mv;}`,
+    fragmentShader: `varying vec3 vC;varying float vA;void main(){vec2 c=gl_PointCoord-0.5;float d=length(c)*2.0;if(d>1.0)discard;float a=pow(1.0-d,2.0)*vA;gl_FragColor=vec4(vC*(1.0+2.0*pow(1.0-d,8.0)),a);
+#include <tonemapping_fragment>
+#include <colorspace_fragment>
+}`,
+  });
+  return CIV_MATS = { wall, emit, ground, glass, pts, holo, ped, car, orb, orbE, orbPts };
+}
+// atlas de letreiros: 16 placas 256×128 (palavras em neon e escrita alienígena), tingidas por vértice
+let CIV_ATLAS = null;
+function civAtlas() {
+  if (CIV_ATLAS) return CIV_ATLAS;
+  const words = ['CANTINA', 'PEÇAS', 'HOTEL', 'MERCADO', 'CLÍNICA', 'SUCATA', 'CASSINO', 'BANCO', 'RAÇÕES', 'TEMPLO', 'OFICINA', 'ARMAS', null, null, null, 'BEM-VINDO'];
+  CIV_ATLAS = canvasTex(1024, 512, (g, W, H) => {
+    const r = mulberry32(911); g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+    const glyphs = (x, y, w, h, n) => { g.lineWidth = 3; for (let i = 0; i < n; i++) { const gx = x + i * w / n + w / n * 0.15, gw = w / n * 0.7; g.beginPath(); const k = r() * 4 | 0; if (k === 0) { g.arc(gx + gw / 2, y + h / 2, gw * 0.35, r() * 3, 3 + r() * 3); } else if (k === 1) { g.moveTo(gx, y); g.lineTo(gx + gw / 2, y + h); g.lineTo(gx + gw, y); } else if (k === 2) { g.moveTo(gx + gw / 2, y); g.lineTo(gx + gw / 2, y + h); g.moveTo(gx, y + h * r()); g.lineTo(gx + gw, y + h * r()); } else { g.rect(gx + gw * 0.15, y + h * 0.2, gw * 0.7, h * 0.6); } g.stroke(); } };
+    for (let c = 0; c < 16; c++) {
+      const x = (c % 4) * 256, y = Math.floor(c / 4) * 128;
+      g.save(); g.translate(x, y); g.strokeStyle = '#fff'; g.fillStyle = '#fff'; g.shadowColor = '#fff'; g.shadowBlur = 14;
+      g.lineWidth = 5; g.beginPath(); g.roundRect ? g.roundRect(8, 8, 240, 112, 18) : g.rect(8, 8, 240, 112); g.stroke();
+      const w = words[c];
+      if (w) {
+        g.font = `bold ${w.length > 7 ? 40 : 50}px "Trebuchet MS", Arial, sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(w, 128, 56);
+        g.globalAlpha = 0.7; glyphs(40, 88, 176, 16, 9); g.globalAlpha = 1;
+      } else { glyphs(26, 26, 204, 76, 5); }
+      g.restore();
+    }
+  });
+  CIV_ATLAS.anisotropy = 4;
+  return CIV_ATLAS;
+}
+
+// ---------------------------------------------------------------------
+//  3. PLANO DA CIDADE (determinístico; feito no genPOIs, antes do terreno)
+// ---------------------------------------------------------------------
+const CIV_PL = [null,
+  { R: 54, d0: 24, rs: 52, pads: 1, lots: 9, hmax: 15, plaza: 0, ring: [], rad: 0, ped: 7, car: 2, bl: 70 },
+  { R: 108, d0: 78, rs: 52, pads: 2, lots: 34, hmax: 30, plaza: 16, ring: [0.62], rad: 3, ped: 14, car: 6, bl: 90 },
+  { R: 170, d0: 116, rs: 54, pads: 3, lots: 78, hmax: 78, plaza: 22, ring: [0.5], rad: 5, ped: 24, car: 11, bl: 110 },
+  { R: 245, d0: 156, rs: 60, pads: 4, lots: 140, hmax: 168, plaza: 28, ring: [0.4, 0.76], rad: 7, ped: 36, car: 18, bl: 130 },
+];
+function civSegDist(x, z, s) {
+  const dx = s.bx - s.ax, dz = s.bz - s.az, l2 = dx * dx + dz * dz; let t = l2 ? ((x - s.ax) * dx + (z - s.az) * dz) / l2 : 0; t = clamp(t, 0, 1);
+  return Math.hypot(x - s.ax - dx * t, z - s.az - dz * t);
+}
+function civRoadDist(P, x, z) {
+  let m = 1e9; for (const s of P.segs) { const d = civSegDist(x, z, s) - s.w / 2; if (d < m) m = d; }
+  const dc = Math.hypot(x - P.cx, z - P.cz); for (const g of P.rings) { const d = Math.abs(dc - g.r) - g.w / 2; if (d < m) m = d; }
+  return m;
+}
+// direção (unitária) da rua mais próxima para (x, z), em out; devolve a distância
+function civRoadDir(P, x, z, out) {
+  let m = 1e9; out.set(0, 0, 1);
+  for (const s of P.segs) {
+    const dx = s.bx - s.ax, dz = s.bz - s.az, l2 = dx * dx + dz * dz; let t = l2 ? ((x - s.ax) * dx + (z - s.az) * dz) / l2 : 0; t = clamp(t, 0, 1);
+    const px = s.ax + dx * t, pz = s.az + dz * t, d = Math.hypot(x - px, z - pz) - s.w / 2; if (d < m) { m = d; out.set(px - x, 0, pz - z); }
+  }
+  const dc = Math.hypot(x - P.cx, z - P.cz);
+  for (const g of P.rings) { const d = Math.abs(dc - g.r) - g.w / 2; if (d < m) { m = d; const k = (g.r - dc) / Math.max(dc, 1e-3); out.set((x - P.cx) * k, 0, (z - P.cz) * k); } }
+  if (out.lengthSq() < 1e-6) out.set(0, 0, 1); out.normalize(); return m;
+}
+function civPlan(S, info) {
+  const T = CIV_PL[info.level], r = new RNG(hash(S.planet.seed, 'civ-plano', info.level)), L = S.landing, f0 = S.flats[0];
+  const q = QUALITY === 'alta' ? 1 : 0.8, wet = S.hasWater && !S.B.ice;
+  // direção da cidade: longe dos pontos de interesse e, em mundos de água, por cima de terra
+  let best = 0, bs = -1e9;
+  for (let i = 0; i < 16; i++) {
+    const a = i / 16 * TAU + r.r(-0.12, 0.12), x = L.x + Math.cos(a) * T.d0, z = L.z + Math.sin(a) * T.d0;
+    let m = 1e9; for (const p of S.pois) m = Math.min(m, Math.hypot(p.x - x, p.z - z) - p.r * 1.75);
+    let w = 0; if (wet) for (let k = 1; k <= 4; k++) if (S.rawH(L.x + Math.cos(a) * T.R * k / 3, L.z + Math.sin(a) * T.R * k / 3) < S.sea + 1) w++;
+    const sc = Math.min(m, T.R + T.bl + 150) - w * 35 + r.r(0, 25);
+    if (sc > bs) { bs = sc; best = a; }
+  }
+  const dx = Math.cos(best), dz = Math.sin(best), cx = L.x + dx * T.d0, cz = L.z + dz * T.d0;
+  // raio que não invade os pontos de interesse (o planalto não pode mexer no chão deles)
+  let R = T.R, bl = T.bl, rs = T.rs;
+  for (const p of S.pois) {
+    if (p.type === 'deposito') continue;
+    const cl = Math.hypot(p.x - cx, p.z - cz) - p.r * 1.75 - 12; if (cl < R + bl) { bl = Math.max(30, Math.min(bl, cl - R)); if (cl - bl < R) R = Math.max(T.R * 0.4, cl - bl); }
+    const cs = Math.hypot(p.x - L.x, p.z - L.z) - p.r * 1.75 - 12; if (cs < rs + bl) bl = Math.max(25, Math.min(bl, cs - rs));
+  }
+  const P = { info, level: info.level, cx, cz, dx, dz, lx: L.x, lz: L.z, R, rs, bl, h0: f0.h, segs: [], rings: [], lots: [], pads: [], paths: [], T, q, ang: best };
+  P.Rt = Math.max(R, Math.hypot(cx - L.x, cz - L.z) + rs) + bl + 8;
+  // ruas: avenida do espaçoporto ao centro e além; anéis; radiais
+  const px = -dz, pz = dx;
+  P.segs.push({ ax: L.x + dx * (rs - 6), az: L.z + dz * (rs - 6), bx: cx + dx * R * 0.9, bz: cz + dz * R * 0.9, w: info.level >= 3 ? 13 : 10, k: 'av' });
+  for (const f of T.ring) P.rings.push({ r: f * R, w: 9 });
+  if (T.rad) { const a0 = best + r.r(0.3, 0.6); for (let i = 0; i < T.rad; i++) { const a = a0 + i / T.rad * TAU; if (Math.abs(Math.atan2(Math.sin(a - best), Math.cos(a - best))) < 0.45) continue; P.segs.push({ ax: cx + Math.cos(a) * (T.plaza + 2), az: cz + Math.sin(a) * (T.plaza + 2), bx: cx + Math.cos(a) * R * 0.9, bz: cz + Math.sin(a) * R * 0.9, w: 8, k: 'rad' }); } }
+  P.plaza = T.plaza;
+  // espaçoporto: sua plataforma na zona de pouso, as outras atrás (longe da cidade)
+  P.pads.push({ x: L.x, z: L.z, r: 15, me: true });
+  for (let i = 0; i < T.pads; i++) { const a = best + Math.PI + (i - (T.pads - 1) / 2) * 0.95, d = 35; P.pads.push({ x: L.x + Math.cos(a) * d, z: L.z + Math.sin(a) * d, r: 12 }); }
+  P.term = { x: L.x + dx * 19 + px * 7, z: L.z + dz * 19 + pz * 7 };
+  P.tower = { x: L.x + Math.cos(best + 1.85) * (rs - 9), z: L.z + Math.sin(best + 1.85) * (rs - 9) };
+  P.hangar = { x: L.x + Math.cos(best - 1.75) * (rs - 13), z: L.z + Math.sin(best - 1.75) * (rs - 13) };
+  // lotes (amostragem com rejeição; prédios mais altos no centro)
+  const want = Math.round(T.lots * q), grid = new Map(), GC = 24;
+  const near = (x, z, rr) => { const gx = Math.floor(x / GC), gz = Math.floor(z / GC); for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) { const L2 = grid.get((gx + i) + ',' + (gz + j)); if (L2) for (const o of L2) if (Math.hypot(o.x - x, o.z - z) < o.r + rr + 3.5) return true; } return false; };
+  for (let t = 0; t < want * 30 && P.lots.length < want; t++) {
+    const a = r.r(0, TAU), d = Math.sqrt(r.n()) * R * 0.93, x = cx + Math.cos(a) * d, z = cz + Math.sin(a) * d, k = d / R;
+    const fr = lerp(info.level >= 3 ? 15 : 10.5, 5.5, k) * r.r(0.72, 1.12);
+    if (d < T.plaza + fr + 5) continue;
+    const dl = Math.hypot(x - L.x, z - L.z); if (dl < rs + fr + 3) continue;
+    if (civRoadDist(P, x, z) < fr + 2.5) continue;
+    if (Math.hypot(x - P.term.x, z - P.term.z) < fr + 8) continue;
+    if (near(x, z, fr)) continue;
+    let bad = false; for (const p of S.pois) if (Math.hypot(p.x - x, p.z - z) < (p.type === 'deposito' ? 6 : p.r * 1.75 + 10) + fr) { bad = true; break; }
+    if (bad) continue;
+    let h = T.hmax * Math.pow(1 - k, 1.6) * r.r(0.42, 1.05) + r.r(5, 9);
+    h = Math.min(h, 10 + (dl - rs) * 0.55); // nada alto na rota de pouso
+    const lot = { x, z, r: fr, h, seed: r.n(), park: info.level >= 2 && r.c(0.07), k };
+    P.lots.push(lot); const key = Math.floor(x / GC) + ',' + Math.floor(z / GC); if (!grid.has(key)) grid.set(key, []); grid.get(key).push(lot);
+  }
+  // grade de ocupação (4 m): 0 livre, 1 bloqueado, 2 parque (flora permitida)
+  const G4 = 4, N4 = Math.ceil(P.Rt * 2 / G4); P.g = { ox: (cx + L.x) / 2 - P.Rt, oz: (cz + L.z) / 2 - P.Rt, n: N4, s: G4, a: new Uint8Array(N4 * N4) };
+  const gx0 = P.g.ox, gz0 = P.g.oz, A = P.g.a;
+  for (let j = 0; j < N4; j++) for (let i = 0; i < N4; i++) {
+    const x = gx0 + (i + 0.5) * G4, z = gz0 + (j + 0.5) * G4;
+    if (Math.hypot(x - cx, z - cz) < R * 0.9 || Math.hypot(x - L.x, z - L.z) < rs + 4 || civRoadDist(P, x, z) < 3) A[j * N4 + i] = 1;
+  }
+  for (const l of P.lots) if (l.park) { const i0 = Math.floor((l.x - l.r - gx0) / G4), i1 = Math.floor((l.x + l.r - gx0) / G4), j0 = Math.floor((l.z - l.r - gz0) / G4), j1 = Math.floor((l.z + l.r - gz0) / G4); for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) if (i >= 0 && j >= 0 && i < N4 && j < N4 && Math.hypot(gx0 + (i + 0.5) * G4 - l.x, gz0 + (j + 0.5) * G4 - l.z) < l.r) A[j * N4 + i] = 2; }
+  // caminhos dos habitantes e veículos de chão
+  const ln = (ax, az, bx, bz, w, closed) => P.paths.push(civPath([[ax, az], [bx, bz]], closed, w));
+  for (const s of P.segs) ln(s.ax, s.az, s.bx, s.bz, s.w, false);
+  for (const g of P.rings) { const pts = []; for (let i = 0; i < 32; i++) { const a = i / 32 * TAU; pts.push([cx + Math.cos(a) * g.r, cz + Math.sin(a) * g.r]); } P.paths.push(civPath(pts, true, g.w)); }
+  if (T.plaza) { const pts = []; for (let i = 0; i < 20; i++) { const a = i / 20 * TAU; pts.push([cx + Math.cos(a) * (T.plaza - 4), cz + Math.sin(a) * (T.plaza - 4)]); } P.paths.push(civPath(pts, true, 6)); }
+  { const pts = []; for (let i = 0; i < 24; i++) { const a = i / 24 * TAU; pts.push([L.x + Math.cos(a) * (rs - 5), L.z + Math.sin(a) * (rs - 5)]); } P.paths.push(civPath(pts, true, 6)); P.apron = P.paths[P.paths.length - 1]; }
+  return P;
+}
+function civPath(pts, closed, w) {
+  const p = pts.map(a => ({ x: a[0], z: a[1] })); if (closed) p.push({ x: p[0].x, z: p[0].z });
+  const cum = [0]; for (let i = 1; i < p.length; i++) cum.push(cum[i - 1] + Math.hypot(p[i].x - p[i - 1].x, p[i].z - p[i - 1].z));
+  return { p, cum, len: cum[cum.length - 1], closed, w };
+}
+// posição ao longo do caminho (s em metros), com deslocamento lateral; out.x/out.z e direção em dir
+function civPathAt(P, s, off, out, dir) {
+  const L = P.len; if (P.closed) s = ((s % L) + L) % L; else s = clamp(s, 0, L);
+  const C = P.cum; let i = 0; while (i < C.length - 2 && C[i + 1] < s) i++;
+  const a = P.p[i], b = P.p[i + 1], sl = (C[i + 1] - C[i]) || 1, t = (s - C[i]) / sl, ux = (b.x - a.x) / sl, uz = (b.z - a.z) / sl;
+  out.x = a.x + (b.x - a.x) * t - uz * off; out.z = a.z + (b.z - a.z) * t + ux * off; dir.set(ux, 0, uz); return out;
+}
+// planalto urbano: o terreno vira chão nivelado dentro da cidade e do espaçoporto (com rampas suaves)
+function civMask(P, x, z) {
+  const ax = x - P.lx, az = z - P.lz, bx = x - P.cx, bz = z - P.cz, da2 = ax * ax + az * az, db2 = bx * bx + bz * bz, ea = P.rs + P.bl, eb = P.R + P.bl;
+  if (da2 > ea * ea && db2 > eb * eb) return 0;
+  return Math.max(1 - smooth(P.rs, ea, Math.sqrt(da2)), 1 - smooth(P.R, eb, Math.sqrt(db2)));
+}
+
+// ---------------------------------------------------------------------
+//  4. GANCHOS NO TERRENO (planalto, cor do chão, flora, fauna)
+// ---------------------------------------------------------------------
+const _civGenPOIs = SurfaceMode.prototype.genPOIs;
+SurfaceMode.prototype.genPOIs = function () {
+  this._civ = null;
+  _civGenPOIs.call(this);
+  try {
+    const info = Civ.of(this.gi, this.si, this.pi);
+    if (info.level > 0) {
+      this._civ = civPlan(this, info);
+      for (const p of this.pois) if (p.type === 'deposito' && civMask(this._civ, p.x, p.z) > 0) p.h = this.heightAt(p.x, p.z); // cristais acompanham o chão novo
+    }
+  } catch (e) { console.error('[civ] plano da cidade', e); this._civ = null; }
+};
+const _civHeight = SurfaceMode.prototype.heightAt;
+SurfaceMode.prototype.heightAt = function (x, z) {
+  const h = _civHeight.call(this, x, z), P = this._civ; if (!P) return h;
+  const m = civMask(P, x, z); return m > 0 ? lerp(h, P.h0, m) : h;
+};
+const _civColor = SurfaceMode.prototype.colorAt;
+SurfaceMode.prototype.colorAt = function (x, z, h, slope, out) {
+  _civColor.call(this, x, z, h, slope, out); const P = this._civ; if (!P) return out;
+  const m = civMask(P, x, z); if (m > 0) out.lerp(P.ground || (P.ground = this.C.low.clone().lerp(_civCol.setRGB(0.42, 0.4, 0.37), 0.72)), Math.min(1, m * 1.2) * 0.8);
+  return out;
+};
+if (SurfaceMode.prototype.floraBlocked) {
+  const _civFlora = SurfaceMode.prototype.floraBlocked;
+  SurfaceMode.prototype.floraBlocked = function (x, z, m) {
+    const P = this._civ;
+    if (P) { const g = P.g, i = Math.floor((x - g.ox) / g.s), j = Math.floor((z - g.oz) / g.s); if (i >= 0 && j >= 0 && i < g.n && j < g.n) { const v = g.a[j * g.n + i]; if (v === 1) return true; if (v === 2) return false; } }
+    return _civFlora.call(this, x, z, m);
+  };
+}
+// fauna selvagem nasce fora da cidade (as guardas dos POIs continuam onde estão)
+const _civSpawnCr = SurfaceMode.prototype.spawnCreature;
+SurfaceMode.prototype.spawnCreature = function (sp, x, z, poi = null) {
+  const P = this._civ;
+  if (P && !poi && civMask(P, x, z) > 0) {
+    const a = Math.atan2(z - P.cz, x - P.cx), d = P.Rt + 25 + Math.random() * 30; x = P.cx + Math.cos(a) * d; z = P.cz + Math.sin(a) * d;
+  }
+  return _civSpawnCr.call(this, sp, x, z, poi);
+};
+
+// ---------------------------------------------------------------------
+//  5. CONSTRUÇÃO DA CIDADE (fatiada em tarefas; termina antes do pouso)
+// ---------------------------------------------------------------------
+const CIV_RED = new THREE.Color(2.2, 0.25, 0.15), CIV_METAL = new THREE.Color(0.42, 0.44, 0.47);
+const civBox = (city, x, z, hw, hd, top) => { const b = { x, z, hw, hd, top, civ: 1 }; city.S.boxes.push(b); city.boxes.push(b); };
+// contexto de construção num ponto (x, z) girado de rot: W = paredes, E = luz, Gd = chão, Gs = vidro, L = ponto de luz
+function civCtx(city, x, z, rot, seed) {
+  const c = Math.cos(rot), s = Math.sin(rot), h0 = city.P.h0, B = city.B;
+  const X = (ox, oz) => x + ox * c + oz * s, Z = (ox, oz) => z - ox * s + oz * c, rk = (t, sx) => sx > 10 && t.startsWith('ring:') ? 'ringh' + t.slice(4) : t;
+  return {
+    x, z, rot, h0, seed, c, s, X, Z,
+    W(t, ox, oy, oz, sx, sy, sz, col, wk = 0, ry = 0, rx = 0, rz = 0) { B.w.add(civT(rk(t, sx)), civMat(X(ox, oz), h0 + oy, Z(ox, oz), rot + ry, sx, sy, sz, rx, rz), col, wk, sx, sy, sz, seed); },
+    E(t, ox, oy, oz, sx, sy, sz, col, ry = 0, rx = 0, rz = 0) { B.e.add(civT(rk(t, sx)), civMat(X(ox, oz), h0 + oy, Z(ox, oz), rot + ry, sx, sy, sz, rx, rz), col, 0, 1, 1, 1, 0, false); },
+    Wp(t, ox, oy, oz, sx, sy, sz, col, ry = 0, rx = 0, rz = 0) { B.wp.add(civT(t), civMat(X(ox, oz), h0 + oy, Z(ox, oz), rot + ry, sx, sy, sz, rx, rz), col, 0, sx, sy, sz, seed); },
+    Ep(t, ox, oy, oz, sx, sy, sz, col, ry = 0, rx = 0, rz = 0) { B.ep.add(civT(t), civMat(X(ox, oz), h0 + oy, Z(ox, oz), rot + ry, sx, sy, sz, rx, rz), col, 0, 1, 1, 1, 0, false); },
+    Gd(t, ox, oy, oz, sx, sy, sz, col, ry = 0) { B.g.add(civT(rk(t, sx)), civMat(X(ox, oz), h0 + oy, Z(ox, oz), rot + ry, sx, sy, sz), col, 0, 1, 1, 1, 0, false); },
+    Gs(t, ox, oy, oz, sx, sy, sz, col) { B.gs.add(civT(t), civMat(X(ox, oz), h0 + oy, Z(ox, oz), rot, sx, sy, sz), col, 0, 1, 1, 1, 0, false); },
+    L(ox, oy, oz, col, size, mode) { B.pts.add(X(ox, oz), h0 + oy, Z(ox, oz), col, size, mode); },
+    box(ox, oz, hw, hd, top) { civBox(city, X(ox, oz), Z(ox, oz), hw * Math.abs(c) + hd * Math.abs(s), hw * Math.abs(s) + hd * Math.abs(c), h0 + top); },
+  };
+}
+// cor de parede do lote: a cor da cultura com variações (mais clara, puxada para o acento, tom secundário)
+function civWallCol(out, r, pal) {
+  const x = r.n();
+  if (x < 0.55) return out.copy(pal.wall).multiplyScalar(r.r(0.86, 1.1));
+  if (x < 0.75) return out.copy(pal.wall).lerp(_civCol.setRGB(0.95, 0.94, 0.9), r.r(0.25, 0.45));
+  if (x < 0.9) return out.copy(pal.wall).lerp(pal.acc, r.r(0.2, 0.35));
+  return out.copy(pal.wall2).multiplyScalar(r.r(1.1, 1.3));
+}
+const _civW = new THREE.Color(), _civW2 = new THREE.Color(), _civLi = new THREE.Color(), _civLi2 = new THREE.Color();
+// estilos de arquitetura: cada um monta um lote (l) com o contexto K
+const CIV_STY = {
+  modular(K, l, r, pal) {
+    const w = l.r * 1.42, d = l.r * r.r(0.95, 1.25), h = Math.max(6, l.h), cW = civWallCol(_civW, r, pal), c2 = pal.wall2, cA = pal.acc;
+    if (h > 26) {
+      let y = 0, ww = w, dd = d; const n = h > 70 ? 3 : 2;
+      for (let i = 0; i < n; i++) {
+        const hi = i === n - 1 ? h - y : h / n * r.r(0.95, 1.15);
+        K.W('box', 0, y, 0, ww, hi, dd, cW, 1); K.W('box', 0, y + hi, 0, ww + 0.8, 0.7, dd + 0.8, c2);
+        K.E('box', 0, y + hi - 0.9, dd / 2 + 0.06, ww * 0.9, 0.22, 0.1, _civLi);
+        K.box(0, 0, ww / 2, dd / 2, y + hi + 0.7); y += hi + 0.7; ww *= 0.7; dd *= 0.7;
+      }
+      K.W('cyl:6', ww * 0.2, y, 0, 0.25, h * 0.16, 0.25, CIV_METAL); K.L(ww * 0.2, y + h * 0.16 + 0.4, 0, CIV_RED, 1.8, 1);
+      return h + 0.7;
+    }
+    K.W('box', 0, 0, 0, w, h, d, cW, 1); K.W('box', 0, h, 0, w + 0.6, 0.55, d + 0.6, cA);
+    K.E('box', w * 0.2, 0.2, d / 2 + 0.04, 1.8, 2.5, 0.1, _civLi); K.E('box', 0, h * 0.68, d / 2 + 0.05, w * 0.86, 0.16, 0.08, _civLi2);
+    if (r.c(0.6)) {
+      const tr = r.r(1.2, 2), th = h * r.r(0.5, 0.85), ox = (w / 2 + tr + 0.2) * (r.c(0.5) ? 1 : -1);
+      K.W('cyl:10', ox, 0, 0, tr, th, tr, c2); K.W('ring:0.1', ox, th * 0.4, 0, tr + 0.05, 1, tr + 0.05, cA); K.W('dome:10', ox, th, 0, tr, tr * 0.5, tr, c2);
+      K.box(ox, 0, tr, tr, th + tr * 0.5);
+    }
+    for (let i = 0, n = r.i(1, 3); i < n; i++) K.Wp('box', r.r(-w / 3, w / 3), h + 0.55, r.r(-d / 3, d / 3), r.r(1, 2), r.r(0.6, 1.4), r.r(1, 2), CIV_METAL);
+    if (r.c(0.45)) { const ax = r.r(-w / 3, w / 3); K.Wp('cyl:4', ax, h + 0.55, 0, 0.12, 5, 0.12, CIV_METAL); K.L(ax, h + 5.8, 0, CIV_RED, 1.2, 1); }
+    K.box(0, 0, w / 2, d / 2, h + 0.55);
+    return h + 0.55;
+  },
+  agulhas(K, l, r, pal) {
+    const rr = l.r * 0.95, h = Math.max(l.h, 12) * 1.15, ph = Math.min(3 + h * 0.06, 9), cW = civWallCol(_civW, r, pal), c2 = pal.wall2, cA = pal.acc;
+    K.W('cyl:12', 0, 0, 0, rr, ph, rr, c2, 2); K.E('ring:0.05', 0, ph, 0, rr * 1.01, 1, rr * 1.01, _civLi);
+    const t = Math.round(r.r(0.18, 0.42) * 20) / 20, tb = rr * r.r(0.5, 0.66), sh = h - ph;
+    K.W('tap:' + t, 0, ph, 0, tb, sh, tb, cW, 4);
+    const nr = h > 60 ? 3 : h > 25 ? 2 : 1;
+    for (let i = 0; i < nr; i++) {
+      const f = 0.25 + 0.6 * (i + 1) / (nr + 1), y = ph + sh * f, rad = tb * lerp(1, t, f) + 1.1;
+      K.W('ring:0.14', 0, y, 0, rad, 1, rad, cA); if (i === nr - 1) K.E('ring:0.05', 0, y + 0.6, 0, rad * 0.97, 1, rad * 0.97, _civLi);
+    }
+    K.W('cone:6', 0, h, 0, Math.max(0.3, tb * t * 0.7), h * 0.16, Math.max(0.3, tb * t * 0.7), CIV_METAL);
+    if (h > 28) K.L(0, h * 1.16 + 0.4, 0, CIV_RED, 2.4, 1);
+    K.box(0, 0, rr * 0.72, rr * 0.72, ph); K.box(0, 0, tb * 0.72, tb * 0.72, h * 0.92);
+    if (l.r > 8.5 && r.c(0.55)) for (const sd of [-1, 1]) { const ox = sd * rr * 0.72, hh = h * r.r(0.35, 0.6); K.W('tap:0.25', ox, ph, rr * 0.2, rr * 0.16, hh, rr * 0.16, c2, 4); K.E('sph:6', ox, ph + hh + 0.4, rr * 0.2, 0.35, 0.35, 0.35, _civLi); }
+    return h * 1.16;
+  },
+  cupulas(K, l, r, pal) {
+    const cW = civWallCol(_civW, r, pal), c2 = pal.wall2, cA = pal.acc, h = l.h;
+    if (h > 26 && r.c(0.75)) { // torre com cúpula no topo
+      const rr = l.r * 0.95, tr = rr * 0.6, th = h - tr * 0.8;
+      K.W('cyl:16', 0, 0, 0, rr, 2.6, rr, c2, 2); K.W('cyl:16', 0, 2.6, 0, tr, th - 2.6, tr, cW, 2);
+      K.W('ring:0.12', 0, th * 0.5, 0, tr + 0.4, 1, tr + 0.4, cA); K.E('ring:0.05', 0, th - 0.3, 0, tr + 0.25, 1, tr + 0.25, _civLi);
+      K.W('dome:16', 0, th, 0, tr * 1.18, tr * 0.95, tr * 1.18, c2, 3); K.W('cyl:8', 0, th + tr * 0.9, 0, tr * 0.14, tr * 0.5, tr * 0.14, cA);
+      K.L(0, th + tr * 1.45, 0, CIV_RED, 2, 1);
+      K.box(0, 0, rr * 0.72, rr * 0.72, 2.6); K.box(0, 0, tr * 0.8, tr * 0.8, th + tr * 0.8);
+      return th + tr * 1.4;
+    }
+    const sat = l.r > 7 && r.c(0.55), rr = l.r * (sat ? 0.7 : 0.98), dh = Math.min(Math.max(h, 6), rr * r.r(0.6, 1.05));
+    K.W('cyl:16', 0, 0, 0, rr, 1.8, rr, c2, 2); K.W('dome:16', 0, 1.8, 0, rr, dh, rr, cW, 3); K.E('ring:0.04', 0, 1.85, 0, rr * 1.005, 1, rr * 1.005, _civLi);
+    K.W('cyl:8', 0, 1.8 + dh - 0.4, 0, rr * 0.16, rr * 0.25, rr * 0.16, cA); K.E('sph:8', 0, 1.8 + dh + rr * 0.27, 0, rr * 0.09, rr * 0.09, rr * 0.09, _civLi);
+    K.L(0, 1.8 + dh + rr * 0.3, 0, _civLi, rr * 0.5, 2); K.box(0, 0, rr * 0.7, rr * 0.7, 1.8 + dh * 0.85);
+    if (sat) for (let i = 0, n = r.i(1, 2); i < n; i++) {
+      const a = r.r(0, TAU), d = l.r * 0.72, r2 = l.r * r.r(0.26, 0.34), ox = Math.cos(a) * d, oz = Math.sin(a) * d;
+      K.W('cyl:12', ox, 0, oz, r2, 1, r2, c2, 2); K.W('dome:12', ox, 1, oz, r2, r2 * 0.85, r2, cW, 3);
+      K.W('cyl:8', Math.cos(a) * rr * 0.8, 1.1, Math.sin(a) * rr * 0.8, 0.55, d - rr * 0.8, 0.55, c2, 0, Math.PI - a, 0, Math.PI / 2);
+      K.box(ox, oz, r2 * 0.7, r2 * 0.7, 1 + r2 * 0.7);
+    }
+    return 1.8 + dh;
+  },
+  organica(K, l, r, pal) {
+    const cW = civWallCol(_civW, r, pal), c2 = pal.wall2, cA = pal.acc;
+    if (l.h < 13 && r.c(0.6)) { // vagens sobre talos
+      let top = 0;
+      for (let i = 0, n = r.i(2, 3); i < n; i++) {
+        const a = i / n * TAU + r.r(0, 1), d = l.r * 0.45, ox = Math.cos(a) * d, oz = Math.sin(a) * d, pr = l.r * r.r(0.3, 0.42), st = r.r(2, 6);
+        K.W('tap:0.6', ox, 0, oz, 0.45, st, 0.45, c2); K.W('sph:10', ox, st + pr * 0.9, oz, pr, pr * 1.15, pr, cW, 3); K.E('ring:0.06', ox, st + pr * 0.9, oz, pr * 1.01, 1, pr * 1.01, _civLi);
+        K.box(ox, oz, pr * 0.7, pr * 0.7, st + pr * 1.9); top = Math.max(top, st + pr * 2);
+      }
+      return top;
+    }
+    const rb = l.r * 0.8, h = Math.max(l.h, 10) * 1.05, N = 10, ph = r.r(0, TAU), bul = r.r(1.1, 2.4), pts = [new THREE.Vector2(0.01, 0)];
+    const rad = f => rb * (1 - 0.6 * f) * (1 + 0.2 * Math.sin(f * Math.PI * bul * 2 + ph));
+    for (let i = 0; i <= N; i++) { const f = i / N; pts.push(new THREE.Vector2(Math.max(0.35, rad(f) * (i === N ? 0.5 : 1)), f * h)); }
+    pts.push(new THREE.Vector2(0.01, h + rb * 0.08));
+    const tpl = civTplOf(new THREE.LatheGeometry(pts, 12), 'lathe'), tilt = r.r(-0.04, 0.04);
+    K.city.B.w.add(tpl, civMat(K.x, K.h0, K.z, K.rot, 1, 1, 1, tilt, -tilt), cW, 3, rb, 1, rb, K.seed, false);
+    for (let i = 1; i <= 3; i++) { const f = i / 4.4, rr = rad(f) + 0.25; K.W('ring:0.1', 0, f * h, 0, rr, 1, rr, i === 2 ? _civLi : cA); }
+    K.E('sph:10', 0, h + rb * 0.1, 0, rb * 0.2, rb * 0.28, rb * 0.2, _civLi); K.L(0, h + rb * 0.2, 0, _civLi, rb * 0.8, 2);
+    K.box(0, 0, rb * 0.72, rb * 0.72, h * 0.85);
+    return h + rb * 0.3;
+  },
+  arcos(K, l, r, pal) {
+    const cW = civWallCol(_civW, r, pal), c2 = pal.wall2, cA = pal.acc, h = Math.max(7, l.h), n = h > 45 ? 4 : h > 18 ? 3 : 2;
+    let y = 0, w = l.r * 1.42, d = l.r * 1.42;
+    for (let i = 0; i < n; i++) {
+      const hi = h / n; K.W('box', 0, y, 0, w, hi, d, i % 2 ? c2 : cW, 1); K.W('box', 0, y + hi - 0.45, 0, w + 0.6, 0.55, d + 0.6, cA);
+      K.E('box', 0, y + hi - 1.05, d / 2 + 0.3, w * 0.8, 0.2, 0.1, _civLi); K.box(0, 0, w / 2, d / 2, y + hi + 0.1);
+      y += hi; w *= 0.74; d *= 0.74;
+    }
+    K.W('cone:4', 0, y, 0, w * 0.5, h * 0.18, w * 0.5, cA, 0, Math.PI / 4); K.E('sph:8', 0, y + h * 0.18 + 0.7, 0, 0.7, 0.7, 0.7, _civLi); K.L(0, y + h * 0.18 + 0.8, 0, _civLi, 3, 2);
+    K.W('arch:0.14', 0, 0, l.r * 0.73, l.r * 0.42, Math.min(h / n * 0.9, l.r * 0.55), 5, cA);
+    return y + h * 0.18;
+  },
+  suspensa(K, l, r, pal) {
+    const cW = civWallCol(_civW, r, pal), c2 = pal.wall2, cA = pal.acc, H = Math.max(l.h, 14), pr = l.r * 1.12, st = Math.max(1.1, l.r * 0.18);
+    K.W('cyl:8', 0, 0, 0, st, H, st, c2, 4); K.W('cyl:8', 0, H * 0.35, 0, st * 1.6, 1.2, st * 1.6, cA);
+    K.W('cone:16', 0, H, 0, pr * 0.9, pr * 0.38, pr * 0.9, c2, 0, 0, Math.PI); K.W('cyl:20', 0, H, 0, pr, 2.2, pr, cW, 2);
+    K.E('ring:0.05', 0, H + 0.15, 0, pr + 0.06, 1, pr + 0.06, _civLi); K.E('ring:0.05', 0, H - pr * 0.36, 0, st * 1.8, 1, st * 1.8, _civLi);
+    let top = H + 2.2;
+    for (let i = 0, n = r.i(1, 3); i < n; i++) {
+      const a = r.r(0, TAU), d = n === 1 ? 0 : pr * r.r(0.25, 0.5), ox = Math.cos(a) * d, oz = Math.sin(a) * d;
+      if (r.c(0.5)) { const bw = pr * r.r(0.35, 0.6), bh = r.r(3, 9); K.W('box', ox, H + 2.2, oz, bw, bh, bw * r.r(0.7, 1.2), _civW2.copy(cW).multiplyScalar(0.92), 1, r.r(0, 1)); top = Math.max(top, H + 2.2 + bh); }
+      else { const dr = pr * r.r(0.25, 0.4); K.W('dome:12', ox, H + 2.2, oz, dr, dr * 0.9, dr, cA, 3); top = Math.max(top, H + 2.2 + dr); }
+    }
+    for (let i = 0; i < 4; i++) { const a = i / 4 * TAU + 0.4; K.L(Math.cos(a) * pr * 0.92, H + 2.9, Math.sin(a) * pr * 0.92, _civLi, 1.8, 0); }
+    K.box(0, 0, st * 1.1, st * 1.1, H + 2.2);
+    l.platY = H + 2.2; l.platR = pr;
+    return top;
+  },
+};
+// marco central (um por cidade) + holograma do emblema da cultura por cima
+function civLandmark(city) {
+  const P = city.P, info = P.info, pal = info.pal, r = new RNG(info.seed ^ 0x51), K = civCtx(city, P.cx, P.cz, P.ang, 0.77), H = P.T.hmax * 1.25, cA = pal.acc, c2 = pal.wall2, cW = pal.wall;
+  let top = 0;
+  switch (info.est) {
+    case 'agulhas': {
+      K.W('cyl:16', 0, 0, 0, 12, 7, 12, c2, 2); K.E('ring:0.05', 0, 7, 0, 12.1, 1, 12.1, _civLi);
+      K.W('tap:0.15', 0, 7, 0, 7, H - 7, 7, cW, 4);
+      for (let i = 1; i <= 4; i++) { const f = i / 5, rr = 7 * lerp(1, 0.15, f) + 1.6; K.W('ring:0.16', 0, 7 + (H - 7) * f, 0, rr, 1, rr, cA); K.E('ring:0.05', 0, 7 + (H - 7) * f + 0.8, 0, rr * 0.95, 1, rr * 0.95, _civLi); }
+      for (const a of [0, 2.1, 4.2]) K.W('tap:0.2', Math.cos(a) * 10, 7, Math.sin(a) * 10, 1.6, H * 0.4, 1.6, c2, 4);
+      K.W('cone:6', 0, H, 0, 1, H * 0.18, 1, CIV_METAL); K.L(0, H * 1.18 + 0.5, 0, CIV_RED, 4, 1);
+      K.box(0, 0, 9, 9, 7); K.box(0, 0, 5.2, 5.2, H * 0.9); top = H * 1.18; break;
+    }
+    case 'cupulas': {
+      const R = Math.min(34, P.plaza + 6), dh = R * 0.8;
+      K.W('cyl:24', 0, 0, 0, R, 4, R, c2, 2); K.Gs('dome:24', 0, 4, 0, R, dh, R, _civW.setRGB(1, 1, 1));
+      K.W('dome:16', 0, 4, 0, R * 0.45, R * 0.75, R * 0.45, cW, 3); K.W('cyl:8', 0, 4 + dh, 0, 1.2, 14, 1.2, CIV_METAL); K.L(0, 4 + dh + 14.5, 0, CIV_RED, 3, 1);
+      for (let i = 0; i < 12; i++) { const a = i / 12 * TAU; K.E('box', Math.cos(a) * R, 1.5, Math.sin(a) * R, 0.5, 2.2, 0.5, _civLi); }
+      for (let i = 0; i < 8; i++) { const a = i / 8 * TAU + 0.2, rr = R * 0.999; K.W('arch:0.03', 0, 4, 0, rr, dh, 1, cA, a); }
+      K.box(0, 0, R * 0.72, R * 0.72, 4 + dh * 0.85); top = 4 + dh + 14; break;
+    }
+    case 'organica': {
+      const rb = 13, h = H * 0.85, pts = [new THREE.Vector2(0.01, 0)];
+      for (let i = 0; i <= 14; i++) { const f = i / 14, rr = rb * (1 - 0.7 * f) * (1 + 0.25 * Math.sin(f * 11 + 1)) + (f > 0.8 ? (f - 0.8) * 40 : 0); pts.push(new THREE.Vector2(Math.max(0.6, rr), f * h)); }
+      pts.push(new THREE.Vector2(0.01, h + 3));
+      city.B.w.add(civTplOf(new THREE.LatheGeometry(pts, 16), 'lathe'), civMat(P.cx, P.h0, P.cz, 0, 1, 1, 1), cW, 3, rb, 1, rb, 0.31, false);
+      for (let i = 0; i < 7; i++) { const a = i / 7 * TAU, d = rb * 1.2, bh = h * r.r(0.25, 0.5); K.W('tap:0.3', Math.cos(a) * d, 0, Math.sin(a) * d, 2.2, bh, 2.2, c2, 3, 0, Math.cos(a) * 0.18, -Math.sin(a) * 0.18); K.E('sph:8', Math.cos(a) * (d + bh * 0.17), bh, Math.sin(a) * (d + bh * 0.17), 1.2, 1.2, 1.2, _civLi); }
+      for (let i = 0; i < 9; i++) { const a = r.r(0, TAU), y = h * r.r(0.85, 1.0), d = r.r(4, 12); K.E('sph:8', Math.cos(a) * d, y, Math.sin(a) * d, 1.4, 1.4, 1.4, _civLi); K.L(Math.cos(a) * d, y, Math.sin(a) * d, _civLi, 4, 2); }
+      K.box(0, 0, rb * 0.7, rb * 0.7, h * 0.8); top = h + 4; break;
+    }
+    case 'arcos': {
+      const n = 6; let y = 0, w = 46;
+      for (let i = 0; i < n; i++) { const hi = H * 0.6 / n; K.W('box', 0, y, 0, w, hi, w, i % 2 ? c2 : cW, 1); K.W('box', 0, y + hi - 0.5, 0, w + 0.8, 0.6, w + 0.8, cA); K.E('box', 0, y + hi - 1.2, w / 2 + 0.42, w * 0.86, 0.25, 0.1, _civLi); K.E('box', 0, y + hi - 1.2, -w / 2 - 0.42, w * 0.86, 0.25, 0.1, _civLi); K.box(0, 0, w / 2, w / 2, y + hi + 0.1); y += hi; w *= 0.8; }
+      K.W('box', 0, y, 0, w * 0.5, 8, w * 0.5, cA); K.E('oct', 0, y + 14, 0, 3, 5, 3, _civLi); K.L(0, y + 14, 0, _civLi, 10, 2);
+      top = y + 18; break;
+    }
+    case 'suspensa': {
+      const Hh = H * 0.75; K.W('tap:0.55', 0, 0, 0, 6, Hh, 6, c2, 4); K.W('cone:24', 0, Hh, 0, 30, 10, 30, c2, 0, 0, Math.PI); K.W('cyl:32', 0, Hh, 0, 34, 3.5, 34, cW, 2);
+      K.E('ring:0.04', 0, Hh + 0.3, 0, 34.1, 1, 34.1, _civLi); K.E('ring:0.04', 0, Hh - 9.5, 0, 7, 1, 7, _civLi);
+      for (let i = 0; i < 6; i++) { const a = i / 6 * TAU; K.W('box', Math.cos(a) * 20, Hh + 3.5, Math.sin(a) * 20, 9, r.r(5, 14), 9, pal.wall, 1, -a); K.L(Math.cos(a) * 32, Hh + 4.5, Math.sin(a) * 32, _civLi, 2.5, 0); }
+      K.W('dome:16', 0, Hh + 3.5, 0, 10, 9, 10, cA, 3);
+      K.box(0, 0, 6.5, 6.5, Hh + 3.5); top = Hh + 14; break;
+    }
+    default: { // modular: torre de controle treliçada com antena
+      const Hh = Math.max(36, H * 0.7);
+      for (const [sx, sz] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) K.W('box', sx * 5, 0, sz * 5, 1.2, Hh, 1.2, CIV_METAL);
+      for (let y = 6; y < Hh; y += 6) { K.W('box', 0, y, 5, 11, 0.5, 0.5, CIV_METAL); K.W('box', 0, y, -5, 11, 0.5, 0.5, CIV_METAL); K.W('box', 5, y, 0, 0.5, 0.5, 11, CIV_METAL); K.W('box', -5, y, 0, 0.5, 0.5, 11, CIV_METAL); }
+      K.W('box', 0, 0, 0, 7, Hh * 0.5, 7, cW, 1); K.W('cyl:12', 0, Hh, 0, 9, 5, 9, c2, 2); K.E('ring:0.05', 0, Hh + 2.5, 0, 9.1, 1, 9.1, _civLi);
+      K.W('dome:12', 0, Hh + 5, 0, 6, 3, 6, cA); K.W('dome:10', 4, Hh + 9, 0, 4, 1.4, 4, CIV_METAL, 0, 0.6); K.W('cyl:5', 0, Hh + 5, 0, 0.3, 16, 0.3, CIV_METAL); K.L(0, Hh + 21.5, 0, CIV_RED, 3, 1);
+      K.box(0, 0, 6.5, 6.5, Hh + 5); top = Hh + 21;
+    }
+  }
+  city.lmTop = top;
+}
+// emblema holográfico (2 draw calls) que gira sobre o marco central
+function civEmblem(city) {
+  const P = city.P, c = city.info.pal.light, g = new THREE.Group(), list = [];
+  const t1 = new THREE.TorusGeometry(9, 0.32, 6, 56), t2 = new THREE.TorusGeometry(6.5, 0.22, 6, 48).rotateX(Math.PI / 2), t3 = new THREE.TorusGeometry(4.2, 0.18, 6, 36).rotateY(Math.PI / 2), core = new THREE.OctahedronGeometry(2.6, 0);
+  for (const x of [t1, t2, t3, core]) list.push(x.index ? x.toNonIndexed() : x);
+  const geo = civMerge(list), mat = new THREE.MeshBasicMaterial({ color: c.clone().multiplyScalar(2.4), transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false });
+  const em = new THREE.Mesh(geo, mat); g.add(em);
+  const bh = 22, beam = new THREE.CylinderGeometry(8, 1.2, bh, 20, 1, true).translate(0, -bh / 2, 0), col = new Float32Array(beam.attributes.position.count * 3);
+  for (let i = 0; i < beam.attributes.position.count; i++) { const y = beam.attributes.position.getY(i), k = y > -bh / 2 ? 0.0 : 0.6; col[i * 3] = c.r * k; col[i * 3 + 1] = c.g * k; col[i * 3 + 2] = c.b * k; }
+  beam.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  const bm = new THREE.Mesh(beam, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false }));
+  g.add(bm); g.position.set(P.cx, P.h0 + city.lmTop + 26, P.cz); g.userData = { em, bm };
+  city.emblem = g; city.root.add(g);
+}
+// chão: ruas, anéis, praça, pátio do espaçoporto e plataformas de pouso, com postes de luz
+function civGround(city) {
+  const P = city.P, info = P.info, pal = info.pal, K0 = civCtx(city, 0, 0, 0, 0);
+  const road = _civCol2.copy(pal.wall2).lerp(_civCol.setRGB(0.16, 0.16, 0.17), 0.72), dash = _civW2.copy(pal.light).multiplyScalar(0.9);
+  const lamp = (x, z, h = 6.2) => { K0.Wp('cyl:4', x, 0, z, 0.13, h, 0.13, CIV_METAL); K0.Ep('sph:5', x, h + 0.15, z, 0.32, 0.22, 0.32, _civLi); K0.L(x, h + 0.1, z, _civLi, 3.4, 0); };
+  const seg = (ax, az, bx, bz, w, lamps, dashes) => {
+    const dx = bx - ax, dz = bz - az, len = Math.hypot(dx, dz), ry = Math.atan2(-dz, dx), ux = dx / len, uz = dz / len;
+    K0.Gd('box', (ax + bx) / 2, -0.3, (az + bz) / 2, len, 0.42, w, road, ry);
+    if (dashes) for (let s = 4; s < len - 2; s += 8) K0.Ep('box', ax + ux * s, 0.13, az + uz * s, 3, 0.04, 0.22, dash, ry);
+    if (lamps) for (let s = 10; s < len - 4; s += 24) for (const sd of [-1, 1]) lamp(ax + ux * s - uz * sd * (w / 2 + 0.9), az + uz * s + ux * sd * (w / 2 + 0.9));
+  };
+  for (const s of P.segs) seg(s.ax, s.az, s.bx, s.bz, s.w, true, true);
+  for (const g of P.rings) {
+    const n = Math.max(24, Math.round(g.r * TAU / 14));
+    for (let i = 0; i < n; i++) { const a0 = i / n * TAU, a1 = (i + 1) / n * TAU, rr = g.r / Math.cos(Math.PI / n); seg(P.cx + Math.cos(a0) * rr, P.cz + Math.sin(a0) * rr, P.cx + Math.cos(a1) * rr, P.cz + Math.sin(a1) * rr, g.w, false, i % 2 === 0); }
+    for (let i = 0, n2 = Math.round(g.r * TAU / 26); i < n2; i++) { const a = i / n2 * TAU; for (const sd of [-1, 1]) lamp(P.cx + Math.cos(a) * (g.r + sd * (g.w / 2 + 0.9)), P.cz + Math.sin(a) * (g.r + sd * (g.w / 2 + 0.9))); }
+  }
+  if (P.plaza) {
+    K0.Gd('disc:48', P.cx, -0.3, P.cz, P.plaza, 0.44, P.plaza, _civW.copy(pal.wall).lerp(road, 0.35));
+    K0.Gd('disc:48', P.cx, -0.28, P.cz, P.plaza * 0.72, 0.44, P.plaza * 0.72, _civW.copy(pal.acc).lerp(road, 0.55));
+    K0.E('ring:0.05', P.cx, 0.17, P.cz, P.plaza - 1, 1, P.plaza - 1, _civLi);
+    for (let i = 0, n = Math.round(P.plaza / 3); i < n; i++) { const a = i / n * TAU; lamp(P.cx + Math.cos(a) * (P.plaza - 2.5), P.cz + Math.sin(a) * (P.plaza - 2.5), 5); }
+  }
+  // espaçoporto
+  const ap = _civW.setRGB(0.3, 0.31, 0.33).lerp(pal.wall2, 0.15);
+  K0.Gd('disc:48', P.lx, -0.36, P.lz, P.rs, 0.46, P.rs, ap);
+  for (const pd of P.pads) {
+    K0.Gd('disc:40', pd.x, -0.3, pd.z, pd.r, 0.48, pd.r, _civW2.setRGB(0.19, 0.2, 0.22));
+    K0.E('ring:0.04', pd.x, 0.19, pd.z, pd.r * 0.84, 1, pd.r * 0.84, pd.me ? _civCol.setRGB(1.6, 1.1, 0.4) : _civLi2);
+    const a0 = Math.atan2(P.lz - pd.z, P.lx - pd.x);
+    if (pd.me) { for (const sd of [-1, 1]) K0.E('box', pd.x + Math.cos(a0 + Math.PI / 2) * sd * 3, 0.19, pd.z + Math.sin(a0 + Math.PI / 2) * sd * 3, 7, 0.04, 0.6, _civCol.setRGB(1.6, 1.1, 0.4), -a0); K0.E('box', pd.x, 0.19, pd.z, 0.6, 0.04, 6, _civCol.setRGB(1.6, 1.1, 0.4), -a0); }
+    else for (let k = 0; k < 3; k++) K0.E('box', pd.x + Math.cos(a0) * (k * 2.4 - 2.4), 0.19, pd.z + Math.sin(a0) * (k * 2.4 - 2.4), 1.2, 0.04, 4, _civLi2, -a0 + Math.PI / 2);
+    for (let i = 0, n = pd.me ? 14 : 10; i < n; i++) { const a = i / n * TAU; K0.L(pd.x + Math.cos(a) * (pd.r - 0.6), 0.5, pd.z + Math.sin(a) * (pd.r - 0.6), pd.me ? _civCol.setRGB(1.4, 0.9, 0.3) : _civLi2, 0.9, 3); }
+  }
+  for (let i = 0, n = Math.round(P.rs * TAU / 28); i < n; i++) { const a = i / n * TAU + 0.3, x = P.lx + Math.cos(a) * (P.rs - 1.5), z = P.lz + Math.sin(a) * (P.rs - 1.5); if (civRoadDist(P, x, z) < 2) continue; K0.Wp('cyl:4', x, 0, z, 0.18, 9, 0.18, CIV_METAL); K0.Ep('box', x, 9, z, 0.7, 0.3, 0.7, _civLi); K0.L(x, 9, z, _civLi, 4.5, 0); }
+}
+// espaçoporto: torre de controle, hangar, terminal de comércio, contêineres e tanques
+function civPort(city) {
+  const P = city.P, info = P.info, pal = info.pal, r = new RNG(info.seed ^ 0x9071), lv = info.level;
+  { const K = civCtx(city, P.tower.x, P.tower.z, P.ang, 0.4), h = 16 + lv * 4;
+    K.W('cyl:10', 0, 0, 0, 2.6, h, 2.6, pal.wall2, 2); K.W('cyl:12', 0, h, 0, 4.6, 3.6, 4.6, _civW.setRGB(0.12, 0.15, 0.2), 2); K.E('ring:0.05', 0, h + 1.8, 0, 4.65, 1, 4.65, _civLi);
+    K.W('cone:12', 0, h + 3.6, 0, 5, 1.8, 5, pal.acc); K.W('cyl:5', 0, h + 5.4, 0, 0.2, 7, 0.2, CIV_METAL); K.L(0, h + 12.8, 0, CIV_RED, 2.2, 1);
+    K.W('dome:10', 2.5, h + 5.6, 0, 2.2, 0.9, 2.2, CIV_METAL, 0, 0, 0.7); K.box(0, 0, 3.4, 3.4, h + 5.4); }
+  if (lv >= 3) { const K = civCtx(city, P.hangar.x, P.hangar.z, Math.atan2(P.lx - P.hangar.x, P.lz - P.hangar.z), 0.5);
+    K.W('cyl:16', 0, 0, -16, 13, 32, 13, pal.wall2, 2, 0, Math.PI / 2); for (let z = -14; z <= 14; z += 7) K.W('arch:0.06', 0, 0, z, 13.4, 13.4, 6, pal.acc);
+    K.W('box', 0, 0, 16.2, 22, 10, 0.6, CIV_METAL); K.E('box', 0, 0.2, 16.6, 16, 8.4, 0.2, _civW.copy(pal.light).multiplyScalar(0.5)); K.E('box', 0, 8.8, 16.6, 16, 0.25, 0.25, _civLi); K.L(0, 11, 16.8, CIV_RED, 2, 1);
+    K.box(0, 0, 13, 16, 12); }
+  { const T = P.term, ry = Math.atan2(P.lx - T.x, P.lz - T.z), K = civCtx(city, T.x, T.z, ry, 0.6);
+    K.W('cyl:12', 0, 0, 0, 2.4, 0.5, 2.4, pal.wall2); K.W('box', 0, 0.5, 0, 0.7, 1.6, 0.5, CIV_METAL); K.E('box', 0, 1.35, 0.3, 1.9, 1.1, 0.06, _civCol.setRGB(0.5, 1.6, 1.1));
+    for (const sx of [-2.6, 2.6]) K.W('cyl:6', sx, 0, -1.2, 0.12, 4.4, 0.12, CIV_METAL);
+    K.W('box', 0, 4.4, -0.6, 6.4, 0.2, 3.4, pal.acc); K.E('box', 0, 4.35, 1.1, 6.4, 0.1, 0.1, _civLi);
+    K.L(0, 3.2, 0.4, _civCol.setRGB(0.6, 1.4, 1.0), 2.2, 2);
+    city.B.holo.quad(K.X(0, -0.4), K.h0 + 6.2, K.Z(0, -0.4), Math.cos(ry), -Math.sin(ry), 5, 2.5, 3, _civCol.setRGB(0.5, 1.5, 1.0), 0.3, false);
+    city.term = new V3(T.x, P.h0, T.z); K.box(0, 0, 0.8, 0.6, 2.1); }
+  // contêineres e tanques na borda do pátio, longe das plataformas
+  const CC = [0xc8642a, 0x2a7a8a, 0x8a8a3a, 0x9a3a2a, 0x6a6a72];
+  for (let i = 0, n = 2 + lv; i < n; i++) {
+    let x = 0, z = 0, ok = false;
+    for (let t = 0; t < 20 && !ok; t++) { const a = r.r(0, TAU), d = P.rs - r.r(6, 10); x = P.lx + Math.cos(a) * d; z = P.lz + Math.sin(a) * d; ok = civRoadDist(P, x, z) > 6 && P.pads.every(p => Math.hypot(p.x - x, p.z - z) > p.r + 7) && Math.hypot(P.term.x - x, P.term.z - z) > 9 && Math.hypot(P.tower.x - x, P.tower.z - z) > 8 && (lv < 3 || Math.hypot(P.hangar.x - x, P.hangar.z - z) > 22); }
+    if (!ok) continue;
+    const K = civCtx(city, x, z, Math.atan2(P.lx - x, P.lz - z) + Math.PI / 2, 0.2), st = r.i(1, 3);
+    if (r.c(0.7)) { for (let k = 0; k < st; k++) K.W('box', r.r(-0.3, 0.3), k * 2.6, 0, 6, 2.6, 2.5, _civW.setHex(r.p(CC)).multiplyScalar(0.8)); K.box(0, 0, 3.1, 1.4, st * 2.6); }
+    else { for (const sd of [-1.6, 1.6]) K.W('cyl:12', sd, 1.5, -3, 1.4, 6, 1.4, _civW.setRGB(0.75, 0.75, 0.72), 0, 0, Math.PI / 2); K.box(0, 0, 3.2, 3.2, 3); }
+  }
+}
+// letreiros nas fachadas viradas para as ruas
+function civSigns(city) {
+  const P = city.P, r = new RNG(P.info.seed ^ 0x5161);
+  for (const l of P.lots) {
+    if (l.park || !l.top || l.top < 6 || r.c(0.45)) continue;
+    const d = civRoadDir(P, l.x, l.z, _civA); if (d > 9) continue;
+    const off = l.r * (P.info.est === 'cupulas' || P.info.est === 'organica' ? 0.9 : 0.75) + 0.6, x = l.x + _civA.x * off, z = l.z + _civA.z * off;
+    const cell = r.c(0.25) ? r.p([12, 13, 14]) : r.i(0, 11), col = r.c(0.5) ? P.info.pal.light : _civCol.setHSL(r.n(), 0.85, 0.6).multiplyScalar(1.3);
+    const vert = l.top > 30 && r.c(0.5);
+    if (vert) city.B.holo.quad(x, P.h0 + Math.min(l.top * 0.55, 24), z, _civA.z, -_civA.x, 9, 3.2, r.p([12, 13, 14]), col, r.n(), true);
+    else city.B.holo.quad(x, P.h0 + clamp(l.top * 0.35, 3.2, 9), z, _civA.z, -_civA.x, 5.2, 2.6, cell, col, r.n(), false);
+  }
+  if (P.plaza) { // painel grande de boas-vindas na praça, de frente para o espaçoporto
+    const ax = P.lx - P.cx, az = P.lz - P.cz, l = Math.hypot(ax, az), ux = ax / l, uz = az / l;
+    city.B.holo.quad(P.cx + ux * (P.plaza + 1), P.h0 + 9, P.cz + uz * (P.plaza + 1), uz, -ux, 12, 6, 15, P.info.pal.light, 0.9, false);
+  }
+}
+// pontes entre plataformas suspensas próximas
+function civBridges(city) {
+  const P = city.P, L = P.lots.filter(l => l.platY), K0 = civCtx(city, 0, 0, 0, 0); let n = 0;
+  for (let i = 0; i < L.length && n < 14; i++) for (let j = i + 1; j < L.length && n < 14; j++) {
+    const a = L[i], b = L[j], dx = b.x - a.x, dz = b.z - a.z, d = Math.hypot(dx, dz);
+    if (d > a.platR + b.platR + 38 || Math.abs(a.platY - b.platY) > 9) continue;
+    const ux = dx / d, uz = dz / d, sx = a.x + ux * a.platR * 0.9, sz = a.z + uz * a.platR * 0.9, len = d - (a.platR + b.platR) * 0.9;
+    if (len < 2) continue;
+    const y = Math.min(a.platY, b.platY) - 0.6, ry = Math.atan2(-dz, dx), mx = sx + ux * len / 2, mz = sz + uz * len / 2;
+    K0.W('box', mx, y, mz, len, 0.7, 2.4, P.info.pal.wall2, 0, ry); K0.E('box', mx, y + 0.72, mz + 0, len, 0.08, 0.12, _civLi, ry);
+    n++;
+  }
+}
+// naves estacionadas nas plataformas (assadas por material: 3-5 draw calls para todas)
+function civParked(city, pad, type, pal, yaw) {
+  const b = buildShip(type, pal), g = b.g, bottom = -new THREE.Box3().setFromObject(g).min.y;
+  g.position.set(pad.x, city.P.h0 + 0.2 + bottom, pad.z); g.rotation.set(0, yaw, 0); g.updateMatrixWorld(true);
+  g.traverse(o => { if (!o.isMesh) return; const geo = (o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone()).applyMatrix4(o.matrixWorld); let L = city.parkGeo.get(o.material); if (!L) city.parkGeo.set(o.material, L = []); L.push(geo); });
+  pad.busy = 'parked';
+  city.boxes.push({ x: pad.x, z: pad.z, hw: SHIP_TYPES[type].radius * 0.55, hd: SHIP_TYPES[type].radius * 0.55, top: city.P.h0 + 0.2 + bottom * 1.6, civ: 1 }); city.S.boxes.push(city.boxes[city.boxes.length - 1]);
+}
+function civLights(pal) { _civLi.copy(pal.light).multiplyScalar(1.5); _civLi2.copy(pal.acc).lerp(pal.light, 0.5).multiplyScalar(1.3); }
+function civBuildPlan(city) {
+  const P = city.P, info = P.info, J = city.jobs, pal = info.pal;
+  J.push(() => { civLights(pal); civGround(city); });
+  for (let i = 0; i < P.lots.length; i += 6) J.push(() => {
+    civLights(pal);
+    for (let k = i; k < Math.min(i + 6, P.lots.length); k++) {
+      const l = P.lots[k], r = new RNG(hash(info.seed, 'lote', k));
+      let rot = Math.atan2(P.cx - l.x, P.cz - l.z);
+      if (info.est === 'modular' || info.est === 'arcos') { civRoadDir(P, l.x, l.z, _civA); rot = Math.atan2(_civA.x, _civA.z); }
+      const K = civCtx(city, l.x, l.z, rot, l.seed); K.city = city;
+      if (l.park) { // praça verde: canteiro baixo com bancos e um poste
+        const S2 = city.S, lawn = _civW.copy(S2.C.low).lerp(_civCol.setRGB(0.3, 0.32, 0.25), 0.35), crown = _civW2.copy(S2.C.mid).lerp(pal.acc, 0.25).multiplyScalar(1.15);
+        K.Gd('cyl:20', 0, -0.4, 0, l.r * 0.95, 0.55, l.r * 0.95, lawn); K.W('ring:0.12', 0, 0.12, 0, l.r * 0.95, 1, l.r * 0.95, pal.wall2);
+        for (let t = 0, n = r.i(3, 5); t < n; t++) { const a = t / n * TAU + r.r(0, 1), d = l.r * r.r(0.3, 0.7), th = r.r(2.5, 5), cr = r.r(1.4, 2.6), ox = Math.cos(a) * d, oz = Math.sin(a) * d; K.Wp('tap:0.6', ox, 0, oz, 0.3, th, 0.3, _civCol.setRGB(0.3, 0.22, 0.16)); K.Wp('sph:8', ox, th + cr * 0.55, oz, cr, cr * 0.8, cr, crown); }
+        K.Wp('cyl:4', 0, 0, 0, 0.14, 5.4, 0.14, CIV_METAL); K.Ep('sph:5', 0, 5.5, 0, 0.3, 0.22, 0.3, _civLi); K.L(0, 5.5, 0, _civLi, 3, 0);
+        l.top = 0; continue;
+      }
+      K.Gd(info.est === 'modular' || info.est === 'arcos' ? 'box' : 'cyl:16', 0, -0.45, 0, l.r * (info.est === 'modular' || info.est === 'arcos' ? 1.62 : 1.04), 0.65, l.r * (info.est === 'modular' || info.est === 'arcos' ? 1.62 : 1.04), _civW.copy(pal.wall2).lerp(_civCol.setRGB(0.5, 0.5, 0.5), 0.4));
+      l.top = (CIV_STY[info.est] || CIV_STY.modular)(K, l, r, pal);
+    }
+  });
+  J.push(() => { civLights(pal); civLandmark(city); if (info.est === 'suspensa') civBridges(city); });
+  J.push(() => { civLights(pal); civPort(city); civSigns(city); });
+  { // naves estacionadas (uma por tarefa: a primeira montagem de um tipo de nave custa)
+    const r = new RNG(info.seed ^ 0x9a7c), np = [0, 1, 1, 2, 2][info.level], pals = info.al === 'pirata' ? ['mercante', 'pirata'] : info.al === 'patrulha' ? ['mercante', 'patrulha'] : ['mercante'];
+    const free = P.pads.filter(p => !p.me);
+    for (let i = 0; i < np && i < free.length; i++) { const pd = free[free.length - 1 - i], type = r.p(['mula', 'andarilha', 'corsario', 'canhoneira', 'vespa']), pal = r.p(pals), yaw = Math.atan2(P.lx - pd.x, P.lz - pd.z) + r.r(-0.5, 0.5); J.push(() => civParked(city, pd, type, pal, yaw)); }
+  }
+  J.push(() => civFinishGeo(city));
+  J.push(() => { civEmblem(city); civLife(city); });
+  { const r = new RNG(info.seed ^ 0x51f), nS = [0, 0, 1, 1, 2][info.level]; for (let k = 0; k < nS; k++) J.push(() => city.ships.push(civPortShip(city, k, r))); }
+  J.push(() => civFinish(city));
+}
+function civFinishGeo(city) {
+  const B = city.B, M = city.M, root = city.root, add = (geo, mat, ro = 0) => { if (!geo) return null; const m = new THREE.Mesh(geo, mat); m.renderOrder = ro; m.matrixAutoUpdate = false; root.add(m); return m; };
+  city.mWall = add(B.w.geometry(), M.wall); city.mEmit = add(B.e.geometry(), M.emit); city.mGround = add(B.g.geometry(), M.ground); city.mGlass = add(B.gs.geometry(), M.glass, 2);
+  city.mWallP = add(B.wp.geometry(), M.wall); city.mEmitP = add(B.ep.geometry(), M.emit);
+  const pg = B.pts.geometry(); if (pg) { city.mPts = new THREE.Points(pg, M.pts); city.mPts.renderOrder = 6; city.mPts.matrixAutoUpdate = false; root.add(city.mPts); }
+  city.mHolo = add(B.holo.geometry(), M.holo, 4);
+  city.mPark = []; for (const [mat, list] of city.parkGeo) { const m = add(civMerge(list), mat); if (m) city.mPark.push(m); for (const g of list) g.dispose(); }
+  city.parkGeo.clear(); city.B = null;
+}
+function civFinish(city) {
+  if (city.B) civFinishGeo(city);
+  if (!city.pedIM) { civEmblem(city); civLife(city); }
+  if (city.warm) { city.root.remove(city.warm); city.warm = null; }
+  city.done = true;
+}
+// moldes que fazem o Atmosfera pré-compilar os shaders da cidade durante a aproximação
+function civWarm(city) {
+  const M = city.M, g = new THREE.Group(), tri = new THREE.BufferGeometry();
+  tri.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0.01, 0, 0, 0, 0.01, 0], 3)); tri.setAttribute('normal', new THREE.Float32BufferAttribute([0, 1, 0, 0, 1, 0, 0, 1, 0], 3));
+  tri.setAttribute('color', new THREE.Float32BufferAttribute([1, 1, 1, 1, 1, 1, 1, 1, 1], 3)); tri.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 0, 1], 2));
+  for (const m of [M.wall, M.emit, M.ground, M.glass, M.holo]) g.add(new THREE.Mesh(tri, m));
+  const pg = new THREE.BufferGeometry(); pg.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0], 3)); g.add(new THREE.Points(pg, M.pts));
+  for (const m of [M.ped, M.car]) { const im = new THREE.InstancedMesh(tri, m, 1); im.setColorAt(0, _civCol.setRGB(1, 1, 1)); g.add(im); }
+  g.position.set(city.P.cx, city.P.h0 - 50, city.P.cz); g.traverse(o => { o.frustumCulled = false; }); g.visible = false;
+  city.warm = g; city.root.add(g);
+}
+function civStart(S) {
+  civDispose(S);
+  const P = S._civ; if (!P) return null;
+  const city = {
+    S, P, info: P.info, root: new THREE.Group(), M: civMats(), boxes: [], jobs: [], done: false, parkGeo: new Map(), peds: [], cars: [], ships: [], guards: [],
+    B: { w: new CivBatch(true, false), e: new CivBatch(false, false), g: new CivBatch(false, false), gs: new CivBatch(false, false), wp: new CivBatch(true, false), ep: new CivBatch(false, false), pts: new CivPts(), holo: new CivHolo() },
+    ms: 0, msMax: 0, crimeT: -99, vandal: 0, vandalT: 0, panicT: -99, near: null, welcome: false, shotT: -99, shotPos: new V3(), lmTop: 20, term: null, guardPoi: null, calmT: 0, greetT: 0,
+  };
+  city.root.name = 'civ'; S.scene.add(city.root); S._civCity = city; Civ.city = city;
+  civWarm(city); civBuildPlan(city);
+  return city;
+}
+function civStep(city, budget) {
+  const t0 = performance.now();
+  while (city.jobs.length && (budget === Infinity || performance.now() - t0 < budget)) {
+    const j = city.jobs.shift(), a = performance.now();
+    try { j(); } catch (e) { console.error('[civ] obra', e); }
+    const d = performance.now() - a; city.ms += d; city.msMax = Math.max(city.msMax, d);
+  }
+  if (!city.jobs.length && !city.done) { try { civFinish(city); } catch (e) { console.error('[civ] final', e); city.done = true; } }
+}
+function civDispose(S) {
+  const c = S._civCity; if (!c) return;
+  if (c.root.parent) c.root.parent.remove(c.root);
+  const skip = new Set(); for (const sh of c.ships) skip.add(sh.g); // naves e carros usam geometria compartilhada (cache): não descartar
+  const visit = o => { if (skip.has(o)) return; if (o.isInstancedMesh) o.dispose(); if (o.geometry && o.geometry !== CIV_CARGEO) o.geometry.dispose(); for (const ch of o.children) visit(ch); };
+  visit(c.root);
+  for (const s of c.ships) if (s.mat) s.mat.dispose();
+  for (const g of c.guards) if (g.g.parent) g.g.parent.remove(g.g);
+  if (S.troopers) S.troopers = S.troopers.filter(t => !t.civGuard);
+  S._civCity = null; if (Civ.city === c) Civ.city = null;
+}
+
+// ---------------------------------------------------------------------
+//  6. VIDA NA CIDADE: habitantes, veículos e naves do espaçoporto
+// ---------------------------------------------------------------------
+// silhuetas por espécie (partes: 0 corpo, 1/2 pernas, 3/4 braços); de frente para −Z
+function civBody(kind, pal) {
+  const parts = [], skin = new THREE.Color(), cloth = new THREE.Color(1, 1, 1), dark = new THREE.Color(0.08, 0.08, 0.1);
+  const add = (geo, x, y, z, sx, sy, sz, col, part, rx = 0, rz = 0) => { const g = geo.index ? geo.toNonIndexed() : geo; g.applyMatrix4(civMat(x, y, z, 0, sx, sy, sz, rx, rz)); parts.push({ g, col: col.clone(), part }); };
+  const box = () => new THREE.BoxGeometry(1, 1, 1), cyl = (t = 1, s = 8) => new THREE.CylinderGeometry(t, 1, 1, s), sph = (s = 10) => new THREE.SphereGeometry(1, s, Math.max(4, Math.round(s * 0.6)));
+  const dome = () => new THREE.SphereGeometry(1, 12, 6, 0, TAU, 0, Math.PI / 2), oct = () => new THREE.OctahedronGeometry(1, 0);
+  let hip = 0.9, sh = 1.5, h = 1.8, spd = 1, rad = 0.45;
+  switch (kind) {
+    case 'esguio':
+      skin.setRGB(0.78, 0.82, 0.9); hip = 1.4; sh = 2.2; h = 2.65; spd = 0.85; rad = 0.4;
+      for (const s of [-1, 1]) add(cyl(1, 6), s * 0.12, 0.7, 0, 0.06, 1.4, 0.06, skin, s < 0 ? 1 : 2);
+      add(cyl(1.6, 8), 0, 1.36, 0, 0.17, 0.62, 0.17, cloth, 0); add(cyl(1.5, 8), 0, 1.82, 0, 0.13, 0.82, 0.13, cloth, 0);
+      add(cyl(1, 6), 0, 2.33, 0, 0.05, 0.28, 0.05, skin, 0); add(sph(10), 0, 2.58, 0.03, 0.13, 0.27, 0.15, skin, 0, 0.35);
+      for (const s of [-1, 1]) { add(sph(6), s * 0.06, 2.6, -0.12, 0.035, 0.05, 0.02, dark, 0); add(cyl(0.7, 6), s * 0.24, 1.72, 0, 0.045, 0.98, 0.045, skin, s < 0 ? 3 : 4); }
+      break;
+    case 'carapaca':
+      skin.setRGB(0.55, 0.42, 0.3); hip = 0.5; sh = 1.0; h = 1.5; spd = 0.75; rad = 0.6;
+      for (const s of [-1, 1]) add(box(), s * 0.2, 0.25, 0, 0.2, 0.5, 0.24, skin, s < 0 ? 1 : 2);
+      add(sph(12), 0, 0.86, 0, 0.42, 0.4, 0.48, cloth, 0); add(dome(), 0, 0.88, 0.05, 0.52, 0.45, 0.6, _civCol.copy(pal.wall2).multiplyScalar(0.8), 0, -0.3);
+      add(sph(8), 0, 0.98, -0.42, 0.17, 0.15, 0.17, skin, 0); for (const s of [-1, 1]) add(sph(6), s * 0.08, 1.02, -0.56, 0.035, 0.035, 0.035, dark, 0);
+      for (const s of [-1, 1]) add(box(), s * 0.42, 0.78, -0.08, 0.1, 0.42, 0.1, skin, s < 0 ? 3 : 4);
+      break;
+    case 'fungo':
+      skin.setRGB(0.86, 0.82, 0.72); hip = 0.45; sh = 1.35; h = 2.0; spd = 0.7; rad = 0.5;
+      for (const s of [-1, 1]) add(cyl(1, 6), s * 0.1, 0.23, 0, 0.08, 0.46, 0.08, skin, s < 0 ? 1 : 2);
+      add(cyl(0.78, 8), 0, 0.98, 0, 0.22, 1.06, 0.22, skin, 0); add(dome(), 0, 1.5, 0, 0.56, 0.42, 0.56, _civCol.copy(pal.acc).multiplyScalar(1.1), 0);
+      add(cyl(1, 12), 0, 1.5, 0, 0.5, 0.05, 0.5, _civCol.copy(pal.acc).multiplyScalar(0.45), 0);
+      for (const s of [-1, 1]) { add(sph(6), s * 0.08, 1.28, -0.19, 0.04, 0.05, 0.03, dark, 0); add(cyl(0.6, 5), s * 0.24, 1.05, 0, 0.04, 0.62, 0.04, skin, s < 0 ? 3 : 4); }
+      break;
+    case 'cristal':
+      skin.copy(pal.light).lerp(_civCol.setRGB(0.7, 0.75, 0.85), 0.5); hip = 1.0; sh = 1.7; h = 2.3; spd = 0.9; rad = 0.45;
+      for (const s of [-1, 1]) add(cyl(1.7, 5), s * 0.13, 0.5, 0, 0.045, 1.0, 0.045, skin, s < 0 ? 1 : 2);
+      add(oct(), 0, 1.45, 0, 0.36, 0.6, 0.26, cloth, 0); add(new THREE.ConeGeometry(1, 1, 6), 0, 2.18, 0, 0.16, 0.5, 0.16, skin, 0);
+      for (const s of [-1, 1]) { add(oct(), s * 0.32, 1.78, 0, 0.12, 0.2, 0.1, skin, 0); add(cyl(0.6, 5), s * 0.33, 1.37, 0, 0.05, 0.68, 0.05, skin, s < 0 ? 3 : 4); }
+      break;
+    case 'polvo':
+      skin.setRGB(0.62, 0.42, 0.58).lerp(pal.wall, 0.3); hip = 0.85; sh = 1.15; h = 1.85; spd = 0.8; rad = 0.5;
+      add(sph(12), 0, 1.32, 0.04, 0.42, 0.56, 0.44, skin, 0); add(cyl(1, 10), 0, 0.9, 0, 0.3, 0.12, 0.3, cloth, 0);
+      for (const s of [-1, 1]) { add(sph(8), s * 0.17, 1.3, -0.34, 0.1, 0.1, 0.06, _civCol.setRGB(0.95, 0.95, 0.9), 0); add(sph(6), s * 0.17, 1.3, -0.4, 0.045, 0.06, 0.02, dark, 0); }
+      { let k = 0; for (const [x, z] of [[-0.18, -0.12], [0.18, -0.12], [-0.16, 0.16], [0.16, 0.16]]) add(cyl(3, 6), x, 0.43, z, 0.03, 0.86, 0.03, skin, (k++ % 2) ? 2 : 1); }
+      for (const s of [-1, 1]) add(cyl(2.5, 6), s * 0.33, 0.98, -0.05, 0.035, 0.6, 0.035, skin, s < 0 ? 3 : 4);
+      break;
+    default: // humano
+      skin.setRGB(0.78, 0.6, 0.48); hip = 0.88; sh = 1.48; h = 1.8;
+      for (const s of [-1, 1]) add(box(), s * 0.11, 0.44, 0, 0.17, 0.88, 0.2, _civCol.setRGB(0.42, 0.42, 0.45), s < 0 ? 1 : 2);
+      add(box(), 0, 1.2, 0, 0.46, 0.62, 0.26, cloth, 0); add(sph(10), 0, 1.66, 0, 0.125, 0.14, 0.125, skin, 0); add(box(), 0, 1.24, 0.17, 0.3, 0.38, 0.12, _civCol.setRGB(0.3, 0.3, 0.32), 0);
+      for (const s of [-1, 1]) add(box(), s * 0.31, 1.2, 0, 0.12, 0.6, 0.13, cloth, s < 0 ? 3 : 4);
+  }
+  let n = 0; for (const p of parts) n += p.g.attributes.position.count;
+  const P = new Float32Array(n * 3), N = new Float32Array(n * 3), C = new Float32Array(n * 3), A = new Float32Array(n); let o = 0;
+  for (const p of parts) {
+    const c = p.g.attributes.position.count; P.set(p.g.attributes.position.array, o * 3); N.set(p.g.attributes.normal.array, o * 3);
+    for (let i = 0; i < c; i++) { C[(o + i) * 3] = p.col.r; C[(o + i) * 3 + 1] = p.col.g; C[(o + i) * 3 + 2] = p.col.b; A[o + i] = p.part; }
+    o += c; p.g.dispose();
+  }
+  const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.BufferAttribute(P, 3)); geo.setAttribute('normal', new THREE.BufferAttribute(N, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(C, 3)); geo.setAttribute('aPart', new THREE.BufferAttribute(A, 1)); geo.computeBoundingSphere();
+  return { geo, hip, sh, h, spd, rad };
+}
+// carro voador / jipe flutuante (1 geometria, pintura por instância)
+let CIV_CARGEO = null;
+function civCarGeo() {
+  if (CIV_CARGEO) return CIV_CARGEO;
+  const parts = [], add = (geo, x, y, z, sx, sy, sz, r, g, b, rx = 0) => { const q = (geo.index ? geo.toNonIndexed() : geo).applyMatrix4(civMat(x, y, z, 0, sx, sy, sz, rx)); vc(q, _civCol.setRGB(r, g, b)); parts.push(q); };
+  add(taperZ(new THREE.BoxGeometry(1, 1, 1, 1, 1, 2), 0.55, 0.6), 0, 0, 0, 1.8, 0.7, 4.2, 1, 1, 1);
+  add(new THREE.SphereGeometry(1, 10, 6, 0, TAU, 0, Math.PI / 2), 0, 0.3, -0.3, 0.72, 0.45, 1.25, 0.08, 0.11, 0.15);
+  for (const s of [-1, 1]) { add(new THREE.CylinderGeometry(0.32, 0.36, 1.7, 8).rotateX(Math.PI / 2), s * 1.0, -0.1, 0.5, 1, 1, 1, 0.22, 0.23, 0.25); add(new THREE.BoxGeometry(0.12, 0.5, 0.8), s * 0.55, 0.5, 1.6, 1, 1, 1, 0.3, 0.3, 0.32); }
+  CIV_CARGEO = mergeGeos(parts); return CIV_CARGEO;
+}
+function civLife(city) {
+  const P = city.P, info = P.info, q = QUALITY === 'alta' ? 1 : 0.75, r = new RNG(info.seed ^ 0x1ee7), h0 = P.h0;
+  // habitantes
+  const nP = Math.max(5, Math.round(P.T.ped * q)), body = city.body = civBody(info.corpo, info.pal);
+  const anim = new THREE.InstancedBufferAttribute(new Float32Array(nP * 3), 3); anim.setUsage(THREE.DynamicDrawUsage); body.geo.setAttribute('aAnim', anim);
+  const im = new THREE.InstancedMesh(body.geo, city.M.ped, nP); im.instanceMatrix.setUsage(THREE.DynamicDrawUsage); im.frustumCulled = false;
+  for (let i = 0; i < nP; i++) im.setColorAt(i, _civCol.setHSL(r.n(), r.r(0.25, 0.55), r.r(0.5, 0.78)));
+  city.pedIM = im; city.pedAnim = anim; city.root.add(im);
+  const paths = P.paths, tot = paths.reduce((a, p) => a + p.len, 0);
+  for (let i = 0; i < nP; i++) {
+    let x = r.n() * tot, path = paths[0]; for (const p of paths) { x -= p.len; if (x <= 0) { path = p; break; } }
+    city.peds.push({ i, path, s: r.r(0, path.len), dir: r.c(0.5) ? 1 : -1, off: (r.c(0.5) ? 1 : -1) * Math.max(0.6, path.w / 2 - 1.1 + r.r(-0.4, 0.4)), sp: r.r(1.0, 1.6) * body.spd, state: r.c(0.2) ? 'idle' : 'walk', t: r.r(2, 14), pos: new V3(0, h0, 0), yaw: r.r(0, TAU), alive: true, vis: 1, fall: 0, dead: 0, flee: new V3(), fsp: 5, sc: r.r(0.88, 1.12), ph: r.r(0, TAU), respawn: 0 });
+  }
+  // veículos (voadores na cidade grande, jipes flutuantes no chão nas menores)
+  const lanes = [], loop = (ax, az, bx, bz, o) => { const dx = bx - ax, dz = bz - az, l = Math.hypot(dx, dz), px = -dz / l * o, pz = dx / l * o; return civPath([[ax + px, az + pz], [bx + px, bz + pz], [bx - px, bz - pz], [ax - px, az - pz]], true, 4); };
+  const av = P.segs[0];
+  if (info.level >= 3) {
+    for (const g of P.rings) { const ring = civPath(Array.from({ length: 32 }, (_, i) => [P.cx + Math.cos(i / 32 * TAU) * g.r, P.cz + Math.sin(i / 32 * TAU) * g.r]), true, g.w); lanes.push({ path: ring, y: h0 + r.r(18, 28), air: 1, off: 2.5 }, { path: ring, y: h0 + r.r(34, 50), air: 1, off: -2.5, rev: 1 }); }
+    if (info.level >= 4) lanes.push({ path: civPath(Array.from({ length: 40 }, (_, i) => [P.cx + Math.cos(i / 40 * TAU) * P.R * 0.95, P.cz + Math.sin(i / 40 * TAU) * P.R * 0.95]), true, 6), y: h0 + 64, air: 1, off: 0 });
+    lanes.push({ path: loop(av.ax, av.az, av.bx, av.bz, 3), y: h0 + 15, air: 1, off: 0 });
+  } else {
+    lanes.push({ path: loop(av.ax, av.az, av.bx, av.bz, 2), y: h0 + 0.8, air: 0, off: 0 });
+    for (const g of P.rings) lanes.push({ path: civPath(Array.from({ length: 32 }, (_, i) => [P.cx + Math.cos(i / 32 * TAU) * g.r, P.cz + Math.sin(i / 32 * TAU) * g.r]), true, g.w), y: h0 + 0.8, air: 0, off: 2 });
+    lanes.push({ path: P.apron, y: h0 + 0.8, air: 0, off: 0 });
+  }
+  const nC = Math.max(2, Math.round(P.T.car * (QUALITY === 'alta' ? 1 : 0.7))), nD = info.level >= 2 ? 2 : 0;
+  const cim = new THREE.InstancedMesh(civCarGeo(), city.M.car, nC + nD); cim.instanceMatrix.setUsage(THREE.DynamicDrawUsage); cim.frustumCulled = false;
+  const lp = new Float32Array((nC + nD) * 6), lc = new Float32Array((nC + nD) * 6), ls = new Float32Array((nC + nD) * 2), lm = new Float32Array((nC + nD) * 2).fill(2);
+  for (let i = 0; i < nC + nD; i++) {
+    const drone = i >= nC, lane = drone ? { path: P.apron, y: h0 + 9 + i * 3, air: 1, off: -8 } : lanes[i % lanes.length];
+    cim.setColorAt(i, drone ? _civCol.setRGB(0.95, 0.75, 0.2) : r.c(0.5) ? _civCol.copy(info.pal.acc).lerp(_civCol2.setRGB(1, 1, 1), 0.2) : _civCol.setHSL(r.n(), r.r(0.2, 0.6), r.r(0.35, 0.7)));
+    city.cars.push({ i, lane, s: r.r(0, lane.path.len), sp: drone ? 7 : lane.air ? r.r(13, 22) : r.r(7, 11), dir: lane.rev ? -1 : 1, yaw: 0, ph: r.r(0, TAU), sc: drone ? 0.45 : r.r(0.92, 1.12), pos: new V3() });
+    lc.set([0.8, 0.9, 1.4, 0.8, 0.9, 1.4].map((v, k) => k < 3 ? v : [1.8, 0.15, 0.1][k - 3]), i * 6); ls[i * 2] = drone ? 0.7 : 1.2; ls[i * 2 + 1] = drone ? 0.5 : 0.8;
+  }
+  city.carIM = cim; city.root.add(cim);
+  const lg = new THREE.BufferGeometry(); lg.setAttribute('position', new THREE.BufferAttribute(lp, 3).setUsage(THREE.DynamicDrawUsage)); lg.setAttribute('aColor', new THREE.BufferAttribute(lc, 3));
+  lg.setAttribute('aSize', new THREE.BufferAttribute(ls, 1)); lg.setAttribute('aMode', new THREE.BufferAttribute(lm, 1));
+  city.carPts = new THREE.Points(lg, city.M.pts); city.carPts.frustumCulled = false; city.carPts.renderOrder = 6; city.root.add(city.carPts);
+}
+function civPortShip(city, k, r) {
+  const info = city.info, type = r.p(['mula', 'andarilha', 'corsario', 'vespa', 'canhoneira', 'mula']), pal = info.al === 'pirata' && r.c(0.5) ? 'pirata' : info.al === 'patrulha' && r.c(0.35) ? 'patrulha' : 'mercante';
+  const b = buildShip(type, pal), g = new THREE.Group(); g.add(b.g); g.visible = false; city.root.add(g);
+  const col = new THREE.Color((PALETTES[pal] || PALETTES.mercante).engine), mat = new THREE.SpriteMaterial({ map: GLOW, color: col, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true });
+  const glows = b.engines.map(e => { const s = new THREE.Sprite(mat); s.position.copy(e.p); b.g.add(s); return s; });
+  return { g, b, type, glows, mat, col, eng: b.engines, bottom: -new THREE.Box3().setFromObject(b.g).min.y, state: 'off', t: 4 + k * 14 + r.r(0, 6), T: 1, pad: null, p0: new V3(), p1: new V3(), p2: new V3(), out: new V3(), thr: 0, yaw: 0, dustT: 0 };
+}
+const civBez = (a, b, c, t, out) => { const u = 1 - t; return out.set(u * u * a.x + 2 * u * t * b.x + t * t * c.x, u * u * a.y + 2 * u * t * b.y + t * t * c.y, u * u * a.z + 2 * u * t * b.z + t * t * c.z); };
+function civShipsUpd(city, dt) {
+  const P = city.P, S = city.S, h0 = P.h0, ps = S.ship;
+  for (const sh of city.ships) {
+    sh.t -= dt; const g = sh.g;
+    if (sh.state === 'off') {
+      if (sh.t > 0) continue;
+      const free = P.pads.filter(p => !p.me && !p.busy && !(ps && Math.hypot(ps.pos.x - p.x, ps.pos.z - p.z) < p.r + 14));
+      if (!free.length) { sh.t = 6; continue; }
+      const pd = sh.pad = pickR(free); pd.busy = 'ship';
+      const a = Math.atan2(P.lz - P.cz, P.lx - P.cx) + rand(-0.7, 0.7); sh.out.set(Math.cos(a), 0, Math.sin(a));
+      sh.p2.set(pd.x, h0 + 0.2 + sh.bottom, pd.z); sh.p1.copy(sh.p2).addScaledVector(sh.out, 60); sh.p1.y += 42;
+      sh.p0.copy(sh.p2).addScaledVector(sh.out, 760); sh.p0.y += 420; sh.state = 'in'; sh.T = sh.t = 13; g.visible = true; sh.yaw = Math.atan2(-sh.out.x, -sh.out.z) + Math.PI;
+    }
+    const pos = g.position;
+    if (sh.state === 'in') {
+      const u = 1 - sh.t / sh.T, e = 1 - Math.pow(1 - clamp(u, 0, 1), 2.2);
+      _civD.copy(sh.p1).lerp(sh.p2, -0.6).setY(sh.p1.y + 30); civBez(sh.p0, _civD, sh.p1, e, pos);
+      civBez(sh.p0, _civD, sh.p1, Math.min(1, e + 0.02), _civE).sub(pos);
+      if (_civE.lengthSq() > 1e-6) { _civE.y *= 0.5; g.lookAt(_civA.copy(pos).sub(_civE)); }
+      sh.thr = 0.7; if (sh.t <= 0) { sh.state = 'down'; sh.T = sh.t = 5; }
+    } else if (sh.state === 'down') {
+      const u = 1 - sh.t / sh.T, e = 1 - Math.pow(1 - clamp(u, 0, 1), 2.4); pos.lerpVectors(sh.p1, sh.p2, e);
+      _civQ.setFromEuler(_civEu.set(0, Math.atan2(sh.out.x, sh.out.z), 0, 'YXZ')); g.quaternion.slerp(_civQ, 1 - Math.exp(-3 * dt));
+      sh.thr = 0.5; civShipDust(city, sh, dt);
+      if (sh.t <= 0) { pos.copy(sh.p2); sh.state = 'parked'; sh.t = rand(14, 30); sh.thr = 0; const v = Sfx.vol(pos.distanceTo(camera.position), 60); if (v > 0.05) { (Sfx.at ? Sfx.at(pos) : Sfx).noise(0.5, 0.3 * v, 260, 60); } FX.puff(_civA.set(pos.x, h0 + 0.4, pos.z), _civCol.copy(S.C.low).lerp(COL.dust, 0.6), 10, 3, 6); }
+    } else if (sh.state === 'parked') {
+      sh.thr = 0; if (sh.t <= 0) { sh.state = 'up'; sh.T = sh.t = 4.5; sh.p1.copy(pos); sh.p1.y += 34; const v = Sfx.vol(pos.distanceTo(camera.position), 80); if (v > 0.05) { const X = Sfx.at ? Sfx.at(pos) : Sfx; X.noise(3, 0.34 * v, 180, 900, 'lowpass', 1); X.tone('sawtooth', 55, 110, 2.6, 0.06 * v); } }
+    } else if (sh.state === 'up') {
+      const u = 1 - sh.t / sh.T, e = u * u * (3 - 2 * u); pos.lerpVectors(sh.p2, sh.p1, clamp(e, 0, 1)); sh.thr = 0.85; civShipDust(city, sh, dt);
+      if (sh.t <= 0) { sh.state = 'out'; sh.T = sh.t = 11; const a = Math.atan2(P.lz - P.cz, P.lx - P.cx) + rand(-1.2, 1.2); sh.out.set(Math.cos(a), 0.55, Math.sin(a)).normalize(); sh.p0.copy(pos); }
+    } else if (sh.state === 'out') {
+      const u = sh.T - sh.t, d = 6 * u + 9 * u * u; pos.copy(sh.p0).addScaledVector(sh.out, d);
+      _civE.copy(sh.out); _civE.y *= Math.min(1, u * 0.5); g.lookAt(_civA.copy(pos).sub(_civE)); sh.thr = 1.3;
+      if (sh.t <= 0) { sh.state = 'off'; g.visible = false; sh.t = rand(10, 24); if (sh.pad) sh.pad.busy = null; sh.pad = null; }
+    }
+    // motores: brilho e rastro
+    const k = sh.thr, fl = 0.85 + Math.random() * 0.3;
+    for (let i = 0; i < sh.glows.length; i++) sh.glows[i].scale.setScalar(sh.eng[i].r * 2.2 * (0.25 + k) * fl * (k > 0 ? 1 : 0.01));
+    if (k > 0.1 && pos.distanceToSquared(camera.position) < 700 * 700) {
+      g.getWorldDirection(_civC); // +Z do grupo = traseira da nave
+      for (const e of sh.eng) { _civA.copy(e.p).applyQuaternion(g.quaternion).add(pos); FX.add.emit(_civA.x, _civA.y, _civA.z, _civC.x * 26 + rand(-1, 1), _civC.y * 26 - (sh.state === 'down' || sh.state === 'up' ? 10 : 0), _civC.z * 26 + rand(-1, 1), sh.col, e.r * 1.4 * k, 0.3 + 0.3 * k, -0.5, 0.6); }
+    }
+  }
+}
+function civShipDust(city, sh, dt) {
+  const p = sh.g.position, h = p.y - city.P.h0; sh.dustT -= dt; if (h > 26 || sh.dustT > 0) return; sh.dustT = 0.05;
+  const k = 1 - h / 26, a = rand(0, TAU); _civCol.copy(city.S.C.low).lerp(COL.dust, 0.6);
+  FX.smoke.emit(p.x + Math.cos(a) * 3, city.P.h0 + 0.4, p.z + Math.sin(a) * 3, Math.cos(a) * 14 * k, rand(0.5, 2), Math.sin(a) * 14 * k, _civCol, rand(3, 5) * (0.6 + k), rand(0.8, 1.4), 2.2, 1.4, 0, 0.55 * k);
+}
+function civPedRespawn(city, c, pp) {
+  const P = city.P;
+  for (let t = 0; t < 6; t++) { c.path = pickR(P.paths); c.s = rand(0, c.path.len); civPathAt(c.path, c.s, c.off, c.pos, _civC); if (Math.hypot(c.pos.x - pp.x, c.pos.z - pp.z) > 35) break; }
+  c.off = (Math.random() < 0.5 ? 1 : -1) * Math.max(0.6, c.path.w / 2 - 1.1); c.alive = true; c.state = 'walk'; c.vis = 0; c.fall = 0; c.dead = 0; c.t = rand(5, 15);
+}
+function civPanic(city, pos, rad) {
+  city.panicT = G.time;
+  for (const c of city.peds) {
+    if (!c.alive || c.state === 'flee') continue;
+    const dx = c.pos.x - pos.x, dz = c.pos.z - pos.z, d = Math.hypot(dx, dz); if (d > rad) continue;
+    if (d > 0.1) c.flee.set(dx / d, 0, dz / d); else randDir(c.flee).setY(0).normalize();
+    c.state = 'flee'; c.t = rand(5, 9); c.fsp = rand(4.5, 6.5) * (0.6 + 0.4 * city.body.spd);
+  }
+}
+function civPedsUpd(city, dt, pp) {
+  const P = city.P, S = city.S, im = city.pedIM, A = city.pedAnim.array, h0 = P.h0, calm = G.time - city.panicT > 25 && G.time - city.crimeT > 60;
+  for (const c of city.peds) {
+    if (!c.alive) {
+      if (c.state === 'dead') { c.dead += dt; c.fall = Math.min(1, c.fall + dt * 2.6); if (c.dead > 8) { c.vis -= dt * 0.8; if (c.vis <= 0) { c.vis = 0; c.state = 'gone'; c.respawn = rand(40, 70); } } }
+      else if (c.state === 'hide') { c.vis -= dt * 2.2; if (c.vis <= 0) { c.vis = 0; c.state = 'gone'; c.respawn = rand(12, 30); } }
+      else if (c.state === 'gone') { c.respawn -= dt; if (c.respawn <= 0 && calm) civPedRespawn(city, c, pp); }
+    } else if (c.state === 'flee') {
+      c.t -= dt; c.pos.x += c.flee.x * c.fsp * dt; c.pos.z += c.flee.z * c.fsp * dt;
+      _civB.set(c.pos.x, h0 + 0.2, c.pos.z); S.pushOut(_civB, 0.4); c.pos.x = _civB.x; c.pos.z = _civB.z;
+      if (civMask(P, c.pos.x, c.pos.z) < 0.95) { c.flee.set(P.cx - c.pos.x, 0, P.cz - c.pos.z).normalize(); }
+      c.yaw = angDamp(c.yaw, Math.atan2(-c.flee.x, -c.flee.z), 10, dt);
+      if (c.t <= 0) { c.alive = false; c.state = 'hide'; }
+    } else {
+      if (c.state === 'idle') { c.t -= dt; if (c.t <= 0) { c.state = 'walk'; c.t = rand(8, 22); if (Math.random() < 0.3) c.dir *= -1; } }
+      else { c.s += c.dir * c.sp * dt; if (!c.path.closed && (c.s < 0 || c.s > c.path.len)) { c.dir *= -1; c.s = clamp(c.s, 0, c.path.len); } c.t -= dt; if (c.t <= 0) { c.state = 'idle'; c.t = rand(2, 7); } }
+      civPathAt(c.path, c.s, c.off, c.pos, _civC); c.pos.y = h0 + 0.14;
+      if (c.state === 'walk') c.yaw = angDamp(c.yaw, Math.atan2(-_civC.x * c.dir, -_civC.z * c.dir), 8, dt);
+      if (c.vis < 1) c.vis = Math.min(1, c.vis + dt * 1.5);
+    }
+    const walk = c.alive && c.state === 'walk', run = c.alive && c.state === 'flee';
+    A[c.i * 3] = c.ph; A[c.i * 3 + 1] = run ? 1.8 : walk ? 1 : 0; A[c.i * 3 + 2] = run ? 11 : c.sp * (city.body.h > 2.2 ? 3.4 : 5);
+    _civEu.set(-c.fall * 1.48, c.yaw, 0, 'YXZ'); _civQ.setFromEuler(_civEu); const s = c.sc * Math.max(0.001, c.vis);
+    _civM.compose(_civA.copy(c.pos), _civQ, _civS.set(s, s, s)); im.setMatrixAt(c.i, _civM);
+  }
+  im.instanceMatrix.needsUpdate = true; city.pedAnim.needsUpdate = true;
+}
+function civCarsUpd(city, dt) {
+  const im = city.carIM, L = city.carPts.geometry.attributes.position, LA = L.array;
+  for (const v of city.cars) {
+    v.s += v.sp * v.dir * dt; civPathAt(v.lane.path, v.s, v.lane.off, v.pos, _civC);
+    v.pos.y = v.lane.y + (v.lane.air ? Math.sin(G.time * 1.3 + v.ph) * 0.6 : Math.sin(G.time * 3 + v.ph) * 0.06);
+    const ty = Math.atan2(-_civC.x * v.dir, -_civC.z * v.dir), dy = ((ty - v.yaw + Math.PI) % TAU + TAU) % TAU - Math.PI;
+    v.yaw = angDamp(v.yaw, ty, 5, dt);
+    _civEu.set(0, v.yaw, clamp(dy * (v.lane.air ? 1.2 : 0.2), -0.5, 0.5), 'YXZ'); _civQ.setFromEuler(_civEu);
+    _civM.compose(v.pos, _civQ, _civS.set(v.sc, v.sc, v.sc)); im.setMatrixAt(v.i, _civM);
+    const fx = -Math.sin(v.yaw), fz = -Math.cos(v.yaw), k = v.i * 6, f = 2.2 * v.sc;
+    LA[k] = v.pos.x + fx * f; LA[k + 1] = v.pos.y + 0.05; LA[k + 2] = v.pos.z + fz * f; LA[k + 3] = v.pos.x - fx * f; LA[k + 4] = v.pos.y + 0.1; LA[k + 5] = v.pos.z - fz * f;
+  }
+  im.instanceMatrix.needsUpdate = true; L.needsUpdate = true;
+}
+
+// ---------------------------------------------------------------------
+//  7. CRIMES NA SUPERFÍCIE: tiros em civis e prédios, milícia da cidade
+// ---------------------------------------------------------------------
+function civCrime(city, why, pos, cool = 6) {
+  if (G.time - city.crimeT < cool) { city.crimeT = G.time; civPanic(city, pos, 90); return; }
+  city.crimeT = G.time; const d = G.d, info = city.info, rec = Civ.rec(info);
+  rec.crimes++; rec.rep = Math.max(-100, rec.rep - 25); rec.wanted = d.playTime + 300;
+  d.notoriety = Math.min(5, d.notoriety + 1); d.notT = 0;
+  Bus.emit('crime', { faction: 'civil', name: info.cidade, civ: info, pos: pos.clone() }); Bus.emit('civ:crime', info, why, pos);
+  G.msg(`Crime em ${info.cidade}: ${why}. Notoriedade ${'★'.repeat(d.notoriety)}. A milícia local foi acionada.`, 'warn');
+  if (Sfx.gate('civAlarm', 4000)) Sfx.alarm();
+  civPanic(city, pos, 160); civGuards(city, pos);
+}
+// guardas da cidade: soldados da milícia que caem no seu encalço (IA da milícia do núcleo)
+function civGuards(city, at) {
+  const S = city.S; if (!S.troopers) return;
+  const alive = city.guards.filter(g => g.alive).length, want = Math.min(3 + city.info.level * 2, alive + 2 + city.info.level);
+  const poi = city.guardPoi || (city.guardPoi = { type: 'cidade', id: 'civ-guarda', x: at.x, z: at.z, r: 60, h: city.P.h0, alert: true, spawned: true, ents: [] });
+  poi.x = at.x; poi.z = at.z; poi.alert = true;
+  for (let i = alive; i < want; i++) {
+    const a = rand(0, TAU), d = rand(55, 85); _civA.set(at.x + Math.cos(a) * d, 0, at.z + Math.sin(a) * d);
+    if (civMask(city.P, _civA.x, _civA.z) < 0.5) _civA.set(lerp(at.x, city.P.cx, 0.6) + rand(-15, 15), 0, lerp(at.z, city.P.cz, 0.6) + rand(-15, 15));
+    _civA.y = S.groundAt(_civA.x, _civA.z) + 1; S.pushOut(_civA, 0.6); _civA.y = S.groundAt(_civA.x, _civA.z);
+    const tr = buildTrooper(); tr.g.position.copy(_civA); S.scene.add(tr.g);
+    const e = { kind: 'trooper', g: tr.g, legs: tr.legs, pos: tr.g.position, c: new V3(), vel: new V3(), home: new V3(at.x, 0, at.z), wp: tr.g.position.clone(), hp: 55 * (0.8 + 0.2 * S.danger), alive: true, faction: 'milicia', radius: 0.9, fireT: rand(1.2, 2.4), poi, heading: a + Math.PI, strafe: 1, ph: 0, deadT: 0, t: 0, civGuard: true };
+    e.maxHp = e.hp; e.damage = (a2, s, p) => S.npcDamage(e, a2, s, p); S.troopers.push(e); city.guards.push(e);
+    FX.puff(_civB.set(_civA.x, _civA.y + 0.5, _civA.z), COL.dust, 6, 1.5, 3);
+  }
+}
+function civGuardsUpd(city, dt, pp) {
+  const S = city.S; if (!city.guards.length) return;
+  const far = Math.hypot(pp.x - city.P.cx, pp.z - city.P.cz) > city.P.Rt + 380, calm = G.time - city.crimeT > 80;
+  city.gT = (city.gT || 0) - dt; const re = city.gT <= 0; if (re) city.gT = 1.2;
+  for (let i = city.guards.length - 1; i >= 0; i--) {
+    const g = city.guards[i];
+    if ((!g.alive && g.deadT < -6) || far || (calm && g.alive && g.pos.distanceTo(pp) > 70)) {
+      S.scene.remove(g.g); city.guards.splice(i, 1); const k = S.troopers.indexOf(g); if (k >= 0) S.troopers.splice(k, 1); continue;
+    }
+    if (re && g.alive && !calm) g.home.set(pp.x, 0, pp.z); // perseguem o criminoso
+  }
+}
+function civBoxTop(city, x, z) { let top = null; for (const b of city.boxes) if (Math.abs(x - b.x) < b.hw && Math.abs(z - b.z) < b.hd) top = Math.max(top ?? -1e9, b.top); return top; }
+// tiros: civis atingidos, dano aos prédios, pânico de quem está perto
+const _civProjHit = SurfaceMode.prototype.projectileHit;
+SurfaceMode.prototype.projectileHit = function (p) {
+  const city = this._civCity;
+  if (city && city.done && p.owner && p.owner.isPlayer) {
+    const P = city.P, dx = p.pos.x - P.cx, dz = p.pos.z - P.cz, Rt = P.Rt + 15;
+    if (dx * dx + dz * dz < Rt * Rt && p.pos.y < P.h0 + 260) {
+      for (const c of city.peds) {
+        if (!c.alive || c.vis < 0.5) continue;
+        _civA.set(c.pos.x, c.pos.y + city.body.h * 0.5 * c.sc, c.pos.z);
+        if (_civA.distanceToSquared(p.pos) > 900) continue;
+        if (segHit(p.prev, p.pos, _civA, city.body.rad * c.sc + 0.15) >= 0) {
+          c.alive = false; c.state = 'dead'; c.dead = 0; c.fall = 0; FX.sparks(HITP, COL.spark, 10, 10, 0.5, 9);
+          if (p.d.homing || p.type === 'canhao') FX.explosion(HITP, p.d.homing ? 0.5 : 0.18, true);
+          if (p.owner.isPlayer) G.hitMarker();
+          civCrime(city, `um morador ${city.info.especie === 'humano' ? 'humano' : city.info.spNome.replace(/s$/, '')} abatido`, c.pos);
+          return true;
+        }
+      }
+      if (G.time - (city.shotPanicT || 0) > 0.35) { city.shotPanicT = G.time; civPanic(city, p.pos, 24); }
+      const top = civBoxTop(city, p.pos.x, p.pos.z);
+      if (top !== null && p.pos.y < top) {
+        const big = p.d.homing || p.type === 'canhao';
+        if (G.time - city.vandalT > 25) city.vandal = 0; city.vandalT = G.time; city.vandal += big ? 6 : 1;
+        if (city.vandal >= 14) { city.vandal = 0; civCrime(city, 'dano ao patrimônio', p.pos); }
+        else if (city.vandal >= 7 && !city.vandalWarn) { city.vandalWarn = true; G.msg(`Alto-falante de ${city.info.cidade}: "Cessar fogo imediatamente. Último aviso."`, 'warn'); }
+      }
+    }
+  }
+  return _civProjHit.call(this, p);
+};
+Bus.on('npc:killed', (e, m) => { const c = m && m._civCity; if (c && e && e.civGuard) civCrime(c, 'um guarda da milícia abatido', e.pos, 20); });
+
+// ---------------------------------------------------------------------
+//  8. COMÉRCIO LOCAL (terminal do espaçoporto)
+// ---------------------------------------------------------------------
+function civPrices(info) {
+  const r = new RNG(info.seed ^ 0x77ad), day = Math.floor((G.d ? G.d.playTime : 0) / 480), rec = Civ.rec(info), lk = [0, 0.5, 0.8, 1.1, 1.4][info.level], out = {};
+  for (const k of Object.keys(GOODS)) {
+    let mul = r.r(0.9, 1.12), stock = Math.round(r.r(3, 8) * lk), legal = true;
+    const prod = info.eco.p.includes(k), dem = info.eco.d.includes(k);
+    if (prod) { mul = r.r(0.6, 0.74); stock = Math.round(r.r(14, 26) * lk); }
+    else if (dem) { mul = r.r(1.28, 1.5); stock = Math.round(r.r(0, 2) * lk); }
+    if (k === 'contrabando') { if (info.al === 'patrulha') legal = false; else if (info.al === 'pirata') { mul = r.r(0.78, 0.9); stock = Math.round(r.r(6, 14) * lk); } else { mul = r.r(1.2, 1.4); stock = r.i(0, 3); } }
+    if (k === 'artefato') { if (prod) stock = r.i(0, 2); else { stock = 0; mul = r.r(1.1, 1.35); } }
+    const base = GOODS[k].preco * (1 + info.g * 0.12), f = 1 - clamp(rec.rep, -100, 100) * 0.0008;
+    const bought = (rec.day === day && rec.bought && rec.bought[k]) || 0;
+    out[k] = { buy: Math.round(base * mul * 1.1 * f), sell: Math.round(base * mul * 0.9 / f), stock: Math.max(0, stock - bought), legal, prod, dem };
+  }
+  return out;
+}
+const CIV_SVC = [0, 1.6, 1.3, 1.12, 1.0];
+function civPortrait(cv, info) {
+  const g = cv.getContext('2d'), W = cv.width, H = cv.height, L = '#' + info.pal.light.getHexString(), A = '#' + info.pal.acc.getHexString();
+  g.clearRect(0, 0, W, H); const bg = g.createRadialGradient(W / 2, H * 0.45, 4, W / 2, H / 2, W * 0.7); bg.addColorStop(0, L); bg.addColorStop(1, '#05070c'); g.globalAlpha = 0.55; g.fillStyle = bg; g.fillRect(0, 0, W, H); g.globalAlpha = 1;
+  g.save(); g.translate(W / 2, H); g.scale(W / 100, H / 100); g.fillStyle = '#0a0d14'; g.strokeStyle = L; g.lineWidth = 1.6;
+  const path = () => { g.fill(); g.stroke(); }, eye = (x, y, r) => { g.save(); g.fillStyle = L; g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill(); g.restore(); };
+  switch (info.corpo) {
+    case 'esguio': g.beginPath(); g.moveTo(-14, 0); g.quadraticCurveTo(-12, -40, -5, -52); g.lineTo(-3, -66); g.lineTo(3, -66); g.lineTo(5, -52); g.quadraticCurveTo(12, -40, 14, 0); path(); g.beginPath(); g.ellipse(4, -80, 8, 17, 0.45, 0, TAU); path(); eye(0, -80, 1.6); eye(7, -78, 1.6); break;
+    case 'carapaca': g.beginPath(); g.arc(4, -26, 36, Math.PI, 0); g.lineTo(40, 0); g.lineTo(-32, 0); path(); g.beginPath(); g.arc(-30, -26, 12, 0, TAU); path(); eye(-36, -28, 1.8); eye(-28, -30, 1.8); break;
+    case 'fungo': g.beginPath(); g.rect(-9, -48, 18, 48); path(); g.beginPath(); g.ellipse(0, -52, 34, 20, 0, Math.PI, 0); g.closePath(); g.fillStyle = A; path(); g.fillStyle = '#0a0d14'; eye(-4, -40, 1.8); eye(4, -40, 1.8); break;
+    case 'cristal': g.beginPath(); g.moveTo(0, -20); g.lineTo(20, -48); g.lineTo(0, -72); g.lineTo(-20, -48); g.closePath(); path(); g.beginPath(); g.moveTo(-8, -74); g.lineTo(0, -96); g.lineTo(8, -74); g.closePath(); path(); g.beginPath(); g.moveTo(-10, -20); g.lineTo(-6, 0); g.moveTo(10, -20); g.lineTo(6, 0); g.stroke(); break;
+    case 'polvo': for (let i = -2; i <= 2; i++) { g.beginPath(); g.moveTo(i * 7, -30); g.quadraticCurveTo(i * 14, -12, i * 9 + 4, 0); g.stroke(); } g.beginPath(); g.ellipse(0, -52, 24, 28, 0, 0, TAU); path(); eye(-9, -50, 3); eye(9, -50, 3); break;
+    default: g.beginPath(); g.moveTo(-30, 0); g.quadraticCurveTo(-28, -38, 0, -40); g.quadraticCurveTo(28, -38, 30, 0); path(); g.beginPath(); g.arc(0, -56, 14, 0, TAU); path(); eye(-5, -57, 1.4); eye(5, -57, 1.4);
+  }
+  g.restore();
+  g.fillStyle = 'rgba(0,0,0,.25)'; for (let y = 0; y < H; y += 3) g.fillRect(0, y, W, 1);
+}
+const CivUI = {
+  el: null, city: null, info: null, tab: 'mercado', rumor: null,
+  init() {
+    if (this.el) return;
+    const st = document.createElement('style');
+    st.textContent = `#civTrade .card{max-width:880px;padding:18px 22px}
+.civhd{display:flex;gap:14px;align-items:center;justify-content:space-between}.civhd canvas{width:72px;height:72px;border:1px solid var(--edge);border-radius:8px;flex:none;background:#05070c}
+.civtt{flex:1;min-width:0}.civtt h2{margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.civtt .sub{margin:0 0 2px;font-size:12px;letter-spacing:1px}
+#civCred{color:var(--amber);font-size:13px;margin-top:6px}#civTabs{margin:6px 0 8px}
+.civrow{display:flex;align-items:center;gap:10px;border-bottom:1px solid rgba(255,255,255,.07);padding:5px 2px}
+.civrow .nm{flex:1.25;min-width:0;font-size:13px}.civrow .pr{flex:1.1;font-size:12px;line-height:1.35}.civrow .bt{display:flex;flex-wrap:wrap;justify-content:flex-end;flex:1.6}
+.civtag{display:inline-block;font-size:10px;letter-spacing:1px;padding:0 5px;border-radius:3px;margin-left:4px;vertical-align:1px}
+.civtag.p{background:rgba(141,255,122,.16);color:var(--green)}.civtag.d{background:rgba(255,180,84,.18);color:var(--amber)}.civtag.x{background:rgba(255,77,58,.18);color:var(--red)}
+.civlore{display:flex;gap:16px;align-items:flex-start}.civlore canvas{width:120px;height:120px;border:1px solid var(--edge);border-radius:10px;flex:none}
+.civdeny{border:1px solid var(--red);border-radius:8px;padding:12px 14px;margin:8px 0;background:rgba(255,40,20,.08)}
+@media (max-height:520px){#civTrade .card{padding:10px 14px;max-height:96vh}.civhd canvas{width:48px;height:48px}.civtt h2{font-size:17px}.civrow{padding:3px 2px;gap:6px}.civrow .nm,.civrow .pr{font-size:11px}.civlore canvas{width:80px;height:80px}#civTrade p{font-size:12px;margin:3px 0}}`;
+    document.head.appendChild(st);
+    const el = this.el = document.createElement('div'); el.id = 'civTrade'; el.className = 'screen hidden';
+    el.innerHTML = '<div class="card"><div class="civhd"><canvas width="96" height="96"></canvas><div class="civtt"><h2></h2><div class="sub"></div></div><span class="btn" data-a="close" style="margin-top:0;flex:none">VOLTAR</span></div><div id="civCred"></div><div id="civTabs"></div><div id="civBody"></div></div>';
+    document.body.appendChild(el);
+    el.addEventListener('click', e => { const b = e.target.closest('[data-a]'); if (b && !b.classList.contains('dis')) this.act(b.dataset.a); });
+  },
+  open(city) {
+    this.init(); G.syncShip(); this.city = city; this.info = city.info; this.tab = Civ.wanted(city.info) ? 'mercado' : this.tab || 'mercado';
+    const r = new RNG(hash(city.info.seed, Math.floor(G.d.playTime / 300))), gal = Universe.galaxy(G.d.g);
+    this.rumor = r.p(RUMORS).replace('{S}', r.p(gal.systems).nome);
+    this.prev = G.state; G.state = 'civ'; G.releaseLock(); HUD.show(false); Sfx.engine(0, false, false); Sfx.ui();
+    civPortrait(this.el.querySelector('canvas'), city.info);
+    this.el.classList.remove('hidden'); this.render();
+  },
+  close() {
+    if (!this.el || this.el.classList.contains('hidden')) return;
+    this.el.classList.add('hidden'); HUD.show(true); if (G.state === 'civ') G.state = 'surface'; G.save(); requestLock(); Sfx.ui();
+  },
+  isOpen() { return !!this.el && !this.el.classList.contains('hidden'); },
+  render() {
+    const info = this.info, d = G.d, rec = Civ.rec(info), el = this.el, wanted = Civ.wanted(info);
+    el.querySelector('h2').textContent = info.cidade.toUpperCase();
+    el.querySelector('.sub').textContent = `${info.lvNome} · ${info.cultura} · ${info.planeta} · ${info.alCurto}`;
+    const repT = rec.rep > 40 ? '<span class="good">querido</span>' : rec.rep > 10 ? '<span class="good">bem-vindo</span>' : rec.rep < -40 ? '<span class="bad">odiado</span>' : rec.rep < -10 ? '<span class="bad">malvisto</span>' : 'desconhecido';
+    $('civCred').innerHTML = `₡ ${fmt(d.credits)} · Carga ${G.cargoUsed()}/${G.cargoCap()} · Fama local: ${repT}${d.notoriety ? ' · ' + '★'.repeat(d.notoriety) : ''}`;
+    $('civTabs').innerHTML = [['mercado', 'MERCADO'], ['servicos', 'SERVIÇOS'], ['povo', 'O POVO']].map(([k, n]) => `<span class="btn sm ${this.tab === k ? 'on' : ''}" data-a="tab:${k}">${n}</span>`).join('');
+    let h = '';
+    if (wanted && this.tab !== 'povo') {
+      const fine = 600 + 500 * info.level, left = Math.ceil((rec.wanted - d.playTime) / 60);
+      h += `<div class="civdeny"><b class="bad">ACESSO NEGADO.</b> O terminal pisca vermelho: "Seu rosto está nos cartazes, capitão." Espere uns ${left} min longe de encrenca ou pague a multa.<br><span class="btn ${d.credits < fine ? 'dis' : ''}" data-a="fine">PAGAR MULTA (₡${fmt(fine)})</span></div>`;
+    } else if (this.tab === 'mercado') {
+      const pr = civPrices(info), c = d.cargo;
+      h += `<p class="dim" style="font-size:12px">Produz: ${info.eco.p.map(k => GOODS[k].nome).join(', ')} (barato). Procura: ${info.eco.d.map(k => GOODS[k].nome).join(', ')} (paga bem).${info.al === 'patrulha' ? ' Contrabando é proibido aqui.' : ''}</p>`;
+      for (const k of Object.keys(GOODS)) {
+        const p = pr[k], have = c[k] || 0;
+        if (!p.legal && !have) continue;
+        const tag = !p.legal ? '<span class="civtag x">ILEGAL</span>' : p.prod ? '<span class="civtag p">PRODUZ</span>' : p.dem ? '<span class="civtag d">PROCURA</span>' : '';
+        const canB = p.legal && p.stock > 0 && G.cargoFree() > 0 && d.credits >= p.buy;
+        h += `<div class="civrow"><div class="nm">${GOODS[k].nome}${tag}</div><div class="pr">${p.legal ? `Compra ₡${fmt(p.buy)} · Venda ₡${fmt(p.sell)}` : 'Fora da lei'}<br><span class="dim">Estoque ${p.legal ? p.stock : '—'} · No porão ${have}</span></div>`
+          + `<div class="bt"><span class="btn sm ${canB ? '' : 'dis'}" data-a="buy:${k}:1">Comprar</span><span class="btn sm ${canB && p.stock > 1 ? '' : 'dis'}" data-a="buy:${k}:5">+5</span>`
+          + `<span class="btn sm ${p.legal && have ? '' : 'dis'}" data-a="sell:${k}:1">Vender</span><span class="btn sm ${p.legal && have > 1 ? '' : 'dis'}" data-a="sell:${k}:all">Tudo</span></div></div>`;
+      }
+      let tot = 0; for (const k in c) if (pr[k] && pr[k].legal) tot += c[k] * pr[k].sell;
+      h += `<span class="btn ${tot ? '' : 'dis'}" data-a="sellall">VENDER TODA A CARGA LEGAL (₡${fmt(tot)})</span>`;
+    } else if (this.tab === 'servicos') {
+      const hs = G.ship(), st = shipStats(hs.type, hs.upg), k = CIV_SVC[info.level];
+      const rep = Math.ceil((1 - hs.hull) * st.hull * 5 * k), mis = st.missiles - hs.missiles, mp = Math.round(110 * k);
+      h += `<h3>OFICINA DO ESPAÇOPORTO</h3><p>${hs.name} · casco ${Math.round(hs.hull * 100)}% · mísseis ${hs.missiles}/${st.missiles}</p>`;
+      h += `<span class="btn ${rep <= 0 || d.credits < 1 ? 'dis' : ''}" data-a="repair">REPARAR CASCO (₡${fmt(Math.max(0, rep))})</span>`;
+      h += info.level >= 2 ? `<span class="btn ${mis <= 0 || d.credits < mp ? 'dis' : ''}" data-a="missiles">MÍSSEIS (₡${fmt(mp)} cada)</span>` : '<p class="dim">Este posto não tem paiol de mísseis.</p>';
+      h += `<p class="dim" style="font-size:12px">${info.level <= 1 ? 'Oficina de posto avançado: cara e lenta, mas existe.' : 'Preço de oficina local. Num Porto Livre sai mais em conta.'}</p>`;
+      h += `<h3>CONVERSA DE BALCÃO</h3><p>— "${this.rumor}"</p>`;
+    } else {
+      h += `<div class="civlore"><canvas width="160" height="160"></canvas><div><h3 style="margin-top:0">${info.cidade}, ${info.apelido}</h3>`;
+      h += `<p>${info.lvNome} dos <b>${info.cultura}</b> (${info.spNome}) em ${info.planeta}. ${info.popTxt[0].toUpperCase() + info.popTxt.slice(1)}. Arquitetura de ${info.estNome}.</p>`;
+      h += `<p>${info.desc}</p><p class="dim">${info.alNome}. ${info.alLema}</p></div></div>`;
+      h += `<h3>COSTUMES LOCAIS</h3>${info.cost.map(t => `<p>— ${t}</p>`).join('')}`;
+      h += `<p class="dim" style="font-size:12px">Negócios fechados aqui: ${rec.trades} · Crimes registrados: ${rec.crimes}. Atirar em moradores ou prédios chama a milícia e sobe a notoriedade.</p>`;
+    }
+    $('civBody').innerHTML = h;
+    const pc = $('civBody').querySelector('canvas'); if (pc) civPortrait(pc, info);
+  },
+  act(a) {
+    const [cmd, x, y] = a.split(':'), d = G.d, info = this.info, rec = Civ.rec(info);
+    const day = Math.floor(d.playTime / 480), good = (n) => { rec.trades++; rec.rep = Math.min(100, rec.rep + n); };
+    switch (cmd) {
+      case 'close': this.close(); return;
+      case 'tab': this.tab = x; Sfx.ui(); break;
+      case 'buy': {
+        const p = civPrices(info)[x]; if (!p) break;
+        const q = Math.min(+y || 1, p.stock, G.cargoFree(), Math.floor(d.credits / p.buy));
+        if (!p.legal || q <= 0) { Sfx.deny(); if (G.cargoFree() <= 0) G.msg('Porão cheio. Venda alguma coisa primeiro.', 'warn'); break; }
+        d.credits -= q * p.buy; d.cargo[x] = (d.cargo[x] || 0) + q;
+        if (rec.day !== day) { rec.day = day; rec.bought = {}; } rec.bought[x] = (rec.bought[x] || 0) + q; good(1);
+        Sfx.coin(); Bus.emit('civ:trade', info, 'compra', x, q); break;
+      }
+      case 'sell': {
+        const p = civPrices(info)[x], have = d.cargo[x] || 0; if (!p || !have) break;
+        if (!p.legal) { Sfx.deny(); G.msg('Contrabando num território da Patrulha? Guarde isso antes que alguém veja.', 'warn'); break; }
+        const q = y === 'all' ? have : Math.min(+y || 1, have); d.credits += q * p.sell; d.stats.earned += q * p.sell; d.cargo[x] = have - q; if (d.cargo[x] <= 0) delete d.cargo[x];
+        good(1); Sfx.coin(); Bus.emit('civ:trade', info, 'venda', x, q); break;
+      }
+      case 'sellall': {
+        const pr = civPrices(info); let t = 0;
+        for (const k of Object.keys(d.cargo)) if (pr[k] && pr[k].legal) { t += d.cargo[k] * pr[k].sell; Bus.emit('civ:trade', info, 'venda', k, d.cargo[k]); delete d.cargo[k]; }
+        if (!t) { Sfx.deny(); break; } d.credits += t; d.stats.earned += t; good(3); Sfx.coin(); G.msg(`Carga vendida em ${info.cidade} por ₡${fmt(t)}.`, 'good'); break;
+      }
+      case 'repair': {
+        const hs = G.ship(), st = shipStats(hs.type, hs.upg), k = CIV_SVC[info.level], per = st.hull * 5 * k, full = Math.ceil((1 - hs.hull) * per), c = Math.min(full, d.credits);
+        if (c <= 0) { Sfx.deny(); break; } d.credits -= c; hs.hull = c >= full ? 1 : Math.min(1, hs.hull + c / per);
+        const s = G.surface && G.surface.ship; if (s && s.alive) s.hull = hs.hull * s.maxHull; Sfx.coin(); break;
+      }
+      case 'missiles': {
+        const hs = G.ship(), st = shipStats(hs.type, hs.upg), mp = Math.round(110 * CIV_SVC[info.level]), can = Math.min(st.missiles - hs.missiles, Math.floor(d.credits / mp));
+        if (can <= 0 || info.level < 2) { Sfx.deny(); break; } d.credits -= can * mp; hs.missiles += can;
+        const s = G.surface && G.surface.ship; if (s && s.alive) s.missiles = hs.missiles; Sfx.coin(); break;
+      }
+      case 'fine': {
+        const fine = 600 + 500 * info.level; if (d.credits < fine) { Sfx.deny(); break; }
+        d.credits -= fine; rec.wanted = 0; rec.rep = Math.max(rec.rep, -30); Sfx.coin(); G.msg(`Multa paga em ${info.cidade}. O cartaz com o seu rosto foi "extraviado".`, 'good'); break;
+      }
+    }
+    G.save(); this.render();
+  },
+};
+// [F] perto do terminal: comércio (a nave ganha se você estiver mais perto dela)
+function civTermNear(S) {
+  const c = S._civCity; if (!c || !c.done || !c.term || !S.onFoot) return false;
+  const dT = S.foot.pos.distanceTo(c.term); if (dT > 4.6) return false;
+  return !(S.ship && S.foot.pos.distanceTo(S.ship.pos) < S.ship.radius + 7 && dT > 2.5);
+}
+const _civFoot = SurfaceMode.prototype.footInteract;
+SurfaceMode.prototype.footInteract = function () {
+  if (civTermNear(this)) { CivUI.open(this._civCity); return; }
+  return _civFoot.call(this);
+};
+
+// ---------------------------------------------------------------------
+//  9. ESPAÇO: luzes de cidade, estruturas orbitais e tráfego
+// ---------------------------------------------------------------------
+// luzes de cidade no lado noturno, só nos mundos habitados e na medida do tamanho (shader do Visual, com remendo)
+const CIV_PL_OK = typeof PL_FS === 'string' && PL_FS.includes('vec4 sc=atmo(') && PL_FS.includes('uniform vec3 uEmC;');
+const CIV_PL_SNIP = `
+if(uCivK.x>0.0){vec3 cvP=normalize(vO);vec3 cvQ=cvP*uCivN+uCivO;
+float cvN=vnoise(cvQ)*0.62+vnoise(cvQ*2.7+3.1)*0.38;
+float cvCl=smoothstep(0.72-0.06*uCivK.y,0.9-0.06*uCivK.y,cvN),cvCore=smoothstep(0.88,0.97,cvN);
+vec3 cvG1=cvP*210.0+uCivO*7.0,cvG2=cvP*900.0+uCivO*13.0;
+float cvD1=step(0.8,hash13(floor(cvG1)))*(0.5+0.5*hash13(floor(cvG1)+3.7)),cvD2=step(0.74,hash13(floor(cvG2)))*(0.35+0.65*hash13(floor(cvG2)+1.9));
+cvD1=mix(cvD1,0.08,clamp(length(fwidth(cvG1))*0.8-0.15,0.0,1.0));cvD2=mix(cvD2,0.06,clamp(length(fwidth(cvG2))*0.8-0.15,0.0,1.0));
+float cvR=(1.0-smoothstep(0.0,0.016,abs(gnoise(cvQ*1.2+1.3))))*smoothstep(0.5,0.66,cvN);
+col+=uCivC*(cvCl*max(cvD1,cvD2)*1.3+cvCore*0.25+cvR*0.12*uCivK.y)*(1.0-sea)*night*uCivK.x;}
+`;
+const CIV_PLK = [[0, 0, 9], [0.3, 0, 9], [0.55, 0.35, 11], [0.8, 0.65, 13], [1.05, 1, 15]];
+function civPatchPlanet(pm, info) {
+  const body = pm.mesh && pm.mesh.userData && pm.mesh.userData.body, mat = body && body.material;
+  if (!CIV_PL_OK || !mat || !mat.uniforms || !mat.uniforms.uEmC || mat.userData.civ) return;
+  const U = mat.uniforms, em = typeof plParams === 'function' ? plParams(pm).em : 2, K = CIV_PLK[info.level || 0], r = new RNG((info.seed || pm.seed) ^ 0x3c1);
+  if (em === 2) U.uEmC.value.setRGB(0, 0, 0); // as luzes genéricas saem: as cidades de verdade vêm daqui
+  U.uCivK = { value: new THREE.Vector2(K[0], K[1]) }; U.uCivN = { value: K[2] }; U.uCivO = { value: new V3(r.r(-40, 40), r.r(-40, 40), r.r(-40, 40)) };
+  U.uCivC = { value: info.level ? new THREE.Color(1.25, 0.86, 0.5).lerp(info.pal.light, 0.3) : new THREE.Color() };
+  mat.onBeforeCompile = sh => { sh.fragmentShader = sh.fragmentShader.replace('uniform vec3 uEmC;', 'uniform vec3 uEmC;uniform vec2 uCivK;uniform float uCivN;uniform vec3 uCivO;uniform vec3 uCivC;').replace('vec4 sc=atmo(', CIV_PL_SNIP + 'vec4 sc=atmo('); };
+  mat.customProgramCacheKey = () => 'civPlanet1'; mat.userData.civ = true; mat.needsUpdate = true;
+}
+// estruturas orbitais de um planeta habitado (anel, elevador, estaleiro); coordenadas absolutas
+function civOrbital(mode, pm, info) {
+  const R = pm.radius, M = civMats(), r = new RNG(info.seed ^ 0x0b17), body = pm.mesh.userData.body, o = { pm, info, R, pos: pm.pos, body, og: null, yard: null, cl: null };
+  const lit = _civLi.copy(info.pal.light).multiplyScalar(2.2), warm = _civLi2.setRGB(2.2, 1.5, 0.7), hull = _civW.setRGB(0.62, 0.64, 0.68), dark = _civW2.setRGB(0.25, 0.26, 0.29);
+  const tpl = (geo) => civTplOf(geo, 'none');
+  if (info.orb.ring || info.orb.elev) {
+    const og = o.og = new THREE.Group(); og.position.copy(pm.pos); mode.scene.add(og);
+    const B = new CivBatch(false, true), E = new CivBatch(false, false), P = new CivPts(), Rr = o.Rr = R * 1.52;
+    if (info.orb.ring) {
+      o.ring = true; o.tube = 3.2;
+      B.add(tpl(new THREE.TorusGeometry(Rr, 3.2, 6, 220).rotateX(Math.PI / 2)), _civM.identity(), hull, 0, Rr, 1, Rr, 0, false, 0.02);
+      E.add(tpl(new THREE.TorusGeometry(Rr, 0.6, 4, 220).rotateX(Math.PI / 2).translate(0, 3.4, 0)), _civM.identity(), lit, 0, 1, 1, 1, 0, false);
+      for (let i = 0, n = 24; i < n; i++) {
+        const a = i / n * TAU + r.r(-0.04, 0.04), x = Math.cos(a) * Rr, z = Math.sin(a) * Rr, big = i % 6 === 0, s = big ? r.r(26, 40) : r.r(10, 18);
+        B.add(civT('box'), civMat(x, -s * 0.4, z, -a, s * 0.7, s * 0.8, s * 1.4), i % 3 ? hull : dark, 0, s, s, s, 0, true, 0.06);
+        if (big) { B.add(civT('cyl:12'), civMat(x, s * 0.4, z, -a, s * 0.45, s * 0.5, s * 0.45), dark, 0, 1, 1, 1, 0, true, 0.06); E.add(civT('ring:0.06'), civMat(x, s * 0.65, z, 0, s * 0.5, 1, s * 0.5), lit, 0); P.add(x, s * 0.95, z, CIV_RED, 6, 1); }
+        else P.add(x, s * 0.5, z, i % 2 ? lit : warm, 3.5, 2);
+      }
+    }
+    if (info.orb.elev) { // elevador espacial no eixo X local: âncora no chão, cabo, estação no topo
+      const top = info.orb.ring ? Rr : R * 1.5, len = top - R * 0.99;
+      B.add(civT('cyl:8'), civMat(R * 0.99, 0, 0, 0, 1.6, len, 1.6, 0, -Math.PI / 2), dark, 0, 1, 1, 1, 0, false, 0.05);
+      B.add(civT('cone:12'), civMat(R * 0.985, 0, 0, 0, 16, 40, 16, 0, -Math.PI / 2), hull, 0, 1, 1, 1, 0, false, 0.05);
+      B.add(civT('box'), civMat(top - 14, -16, 0, 0, 28, 32, 34), hull, 0, 1, 1, 1, 0, true, 0.05); B.add(civT('cyl:16'), civMat(top + 14, 0, 0, 0, 18, 6, 18, 0, -Math.PI / 2), dark, 0, 1, 1, 1, 0, false, 0.05);
+      E.add(civT('ring:0.08'), civMat(top, 0, 0, 0, 20, 1, 20, 0, -Math.PI / 2), lit, 0);
+      for (let i = 1; i < 8; i++) P.add(R * 0.99 + len * i / 8, 0, 0, CIV_RED, 4, 1);
+      o.elev = { a: R * 0.99, b: top };
+      const cg = new THREE.BufferGeometry(), cp = new Float32Array(3 * 3); cg.setAttribute('position', new THREE.BufferAttribute(cp, 3).setUsage(THREE.DynamicDrawUsage));
+      cg.setAttribute('aColor', new THREE.Float32BufferAttribute([2, 1.7, 1.1, 2, 1.7, 1.1, 1.2, 1.8, 2.2], 3)); cg.setAttribute('aSize', new THREE.Float32BufferAttribute([7, 7, 7], 1)); cg.setAttribute('aMode', new THREE.Float32BufferAttribute([0, 0, 0], 1));
+      o.cl = new THREE.Points(cg, M.orbPts); o.cl.frustumCulled = false; og.add(o.cl); o.clT = [r.n(), r.n(), r.n()];
+    }
+    const m1 = new THREE.Mesh(B.geometry(), M.orb), m2 = new THREE.Mesh(E.geometry(), M.orbE), m3 = new THREE.Points(P.geometry(), M.orbPts);
+    og.add(m1, m2, m3); og.quaternion.copy(body.quaternion);
+  }
+  if (info.orb.yard) { // estaleiro: berço de vigas com um casco em construção, orbitando devagar
+    const yd = o.yard = new THREE.Group(); mode.scene.add(yd);
+    const B = new CivBatch(false, true), E = new CivBatch(false, false), P = new CivPts(), L = 150, W = 56, H = 44;
+    for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) B.add(civT('box'), civMat(sx * W / 2, sy * H / 2 - 2, 0, 0, 4, 4, L), dark, 0, 4, 4, L, 0, false, 0.06);
+    for (let z = -L / 2; z <= L / 2; z += 25) { B.add(civT('box'), civMat(0, -H / 2 - 2, z, 0, W, 3, 3), hull, 0, 1, 1, 1, 0, false, 0.06); B.add(civT('box'), civMat(0, H / 2 - 2, z, 0, W, 3, 3), hull, 0, 1, 1, 1, 0, false, 0.06); B.add(civT('box'), civMat(-W / 2, -H / 2, z, 0, 3, H, 3), hull, 0, 1, 1, 1, 0, false, 0.06); B.add(civT('box'), civMat(W / 2, -H / 2, z, 0, 3, H, 3), hull, 0, 1, 1, 1, 0, false, 0.06); for (const sx of [-1, 1]) for (const sy of [-1, 1]) P.add(sx * W / 2, sy * H / 2, z, warm, 5, 2); }
+    const g = taperZ(new THREE.BoxGeometry(30, 20, 110, 1, 1, 4), 0.35, 0.5);
+    B.add(tpl(g), civMat(0, -2, -5, 0, 1, 1, 1), _civCol.setRGB(0.5, 0.52, 0.55), 0, 1, 1, 1, 0, false, 0.05);
+    for (let i = 0; i < 6; i++) B.add(civT('box'), civMat(r.r(-10, 10), r.r(-6, 6), r.r(-40, 40), 0, r.r(8, 14), r.r(5, 9), r.r(10, 20)), _civCol.setRGB(0.75, 0.4, 0.2), 0, 1, 1, 1, 0, true, 0.05);
+    for (const z of [-L / 2, L / 2]) { E.add(civT('box'), civMat(0, H / 2 + 0.5, z, 0, W, 0.8, 1.2), lit, 0); P.add(0, H / 2 + 3, z, CIV_RED, 6, 1); }
+    yd.add(new THREE.Mesh(B.geometry(), M.orb), new THREE.Mesh(E.geometry(), M.orbE), new THREE.Points(P.geometry(), M.orbPts));
+    o.ya = r.r(0, TAU); o.yr = R * 1.85; o.yi = r.r(-0.35, 0.35); o.yw = 0.006 + r.n() * 0.004; o.half = new V3(W / 2 + 4, H / 2 + 4, L / 2 + 4); o.sparkT = 0;
+  }
+  return o;
+}
+// satélites de todo o sistema numa malha instanciada + luzes piscando
+let CIV_SATGEO = null;
+function civSatGeo() {
+  if (CIV_SATGEO) return CIV_SATGEO;
+  const parts = [], add = (geo, x, y, z, sx, sy, sz, r, g, b) => { const q = (geo.index ? geo.toNonIndexed() : geo).applyMatrix4(civMat(x, y, z, 0, sx, sy, sz)); vc(q, _civCol.setRGB(r, g, b)); parts.push(q); };
+  add(new THREE.BoxGeometry(1, 1, 1), 0, 0, 0, 3, 3, 4.5, 0.85, 0.72, 0.35); add(new THREE.CylinderGeometry(0.2, 0.2, 1, 6).rotateZ(Math.PI / 2), 0, 0, 0, 1, 14, 1, 0.5, 0.5, 0.5);
+  for (const s of [-1, 1]) add(new THREE.BoxGeometry(1, 1, 1), s * 7.5, 0, 0, 10, 0.2, 3.4, 0.12, 0.18, 0.42);
+  add(new THREE.SphereGeometry(1, 10, 6, 0, TAU, 0, Math.PI / 2), 0, 1.5, -1, 1.6, 0.7, 1.6, 0.9, 0.9, 0.92);
+  CIV_SATGEO = mergeGeos(parts); return CIV_SATGEO;
+}
+function civSpaceLoad(mode, arr) {
+  const O = mode._civO = { list: [], sats: [], satIM: null, satPts: null };
+  for (const pm of mode.planets) {
+    const info = Civ.of(mode.gi, mode.si, pm.idx);
+    try { civPatchPlanet(pm, info); } catch (e) { console.error('[civ] luzes do planeta', e); }
+    if (!info.level) continue;
+    let o = null; try { o = civOrbital(mode, pm, info); } catch (e) { console.error('[civ] órbita', e); o = { pm, info, R: pm.radius, pos: pm.pos }; }
+    O.list.push(o);
+    const r = new RNG(info.seed ^ 0x5a7);
+    for (let i = 0; i < info.orb.sats; i++) {
+      const ax = randDirR(r, new V3()), t1 = new V3(1, 0, 0); if (Math.abs(ax.x) > 0.9) t1.set(0, 1, 0); const u = t1.cross(ax).normalize(), v = new V3().crossVectors(ax, u);
+      O.sats.push({ c: pm.pos, u, v, rad: pm.radius * r.r(1.28, 2.2), a: r.r(0, TAU), w: r.r(0.03, 0.08) * (r.c(0.5) ? 1 : -1), s: r.r(0.8, 1.5), pos: new V3(), q: new Q4().setFromEuler(_civEu.set(r.r(0, TAU), r.r(0, TAU), 0)) });
+    }
+  }
+  if (O.sats.length) {
+    const n = O.sats.length, M = civMats(), im = new THREE.InstancedMesh(civSatGeo(), M.car, n); im.instanceMatrix.setUsage(THREE.DynamicDrawUsage); im.frustumCulled = false;
+    for (let i = 0; i < n; i++) im.setColorAt(i, _civCol.setRGB(1, 1, 1));
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(n * 3).map((_, k) => k % 3 ? 0.25 : 2.2), 3)); g.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(n).fill(3.2), 1)); g.setAttribute('aMode', new THREE.BufferAttribute(new Float32Array(n).fill(1), 1));
+    O.satIM = im; O.satPts = new THREE.Points(g, M.orbPts); O.satPts.frustumCulled = false; mode.scene.add(im, O.satPts);
+  }
+  civSpaceAnim(mode, 0);
+  if (arr && arr.type !== 'title') CivSpace.reset(mode);
+}
+const randDirR = (r, v) => { const u = r.r(-1, 1), t = r.r(0, TAU), s = Math.sqrt(1 - u * u); return v.set(s * Math.cos(t), u, s * Math.sin(t)); };
+function civSpaceAnim(mode, dt) {
+  const O = mode._civO; if (!O) return;
+  CIVU.time.value = (CIVU.time.value + dt) % 3600; CIVU.scale.value = renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+  for (const o of O.list) {
+    if (o.og) { o.og.quaternion.copy(o.body.quaternion); if (o.cl) { const A = o.cl.geometry.attributes.position; for (let i = 0; i < 3; i++) { o.clT[i] = (o.clT[i] + dt * (i === 2 ? -0.012 : 0.009)) % 1; const t = o.clT[i] < 0 ? o.clT[i] + 1 : o.clT[i]; A.setXYZ(i, lerp(o.elev.a, o.elev.b, t), 0, 0); } A.needsUpdate = true; } }
+    if (o.yard) {
+      o.ya += dt * o.yw; const c = Math.cos(o.ya), s = Math.sin(o.ya);
+      o.yard.position.set(c * o.yr, s * o.yr * Math.sin(o.yi), s * o.yr * Math.cos(o.yi)).add(o.pos); o.yard.lookAt(_civA.set(-s, c * Math.sin(o.yi), c * Math.cos(o.yi)).multiplyScalar(-1).add(o.yard.position));
+      o.sparkT -= dt;
+      if (o.sparkT <= 0 && o.yard.position.distanceToSquared(camera.position) < 2200 * 2200) { o.sparkT = rand(0.15, 0.6); _civB.set(rand(-12, 12), rand(-8, 8), rand(-50, 40)).applyQuaternion(o.yard.quaternion).add(o.yard.position); FX.sparks(_civB, COL.spark, 7, 22, 1.1); if (Math.random() < 0.3) FX.flash(_civB, 900, 0x9ad8ff); }
+    }
+  }
+  if (O.satIM) {
+    const A = O.satPts.geometry.attributes.position;
+    O.sats.forEach((st, i) => { st.a += st.w * dt; const c = Math.cos(st.a) * st.rad, s = Math.sin(st.a) * st.rad; st.pos.copy(st.c).addScaledVector(st.u, c).addScaledVector(st.v, s); _civM.compose(st.pos, st.q, _civS.set(st.s, st.s, st.s)); O.satIM.setMatrixAt(i, _civM); A.setXYZ(i, st.pos.x, st.pos.y + 2.5 * st.s, st.pos.z); });
+    O.satIM.instanceMatrix.needsUpdate = true; A.needsUpdate = true;
+  }
+}
+// o jogador bate no anel, no cabo do elevador e no estaleiro (empurrão e dano se vier rápido)
+function civSpaceCollide(mode) {
+  const O = mode._civO, s = mode.player; if (!O || !s || !s.alive) return;
+  const hitN = (nx, ny, nz, pen) => { s.pos.x += nx * pen; s.pos.y += ny * pen; s.pos.z += nz * pen; const vn = s.vel.x * nx + s.vel.y * ny + s.vel.z * nz; if (vn < 0) { s.vel.x -= nx * vn * 1.5; s.vel.y -= ny * vn * 1.5; s.vel.z -= nz * vn * 1.5; if (-vn > 30) { s.damage(-vn * 0.35, null, s.pos); G.shake(0.45); FX.sparks(s.pos, COL.spark, 14, 30, 1.2); } } };
+  for (const o of O.list) {
+    _civA.subVectors(s.pos, o.pos); const d = _civA.length();
+    if (o.og && d < o.Rr + 60 && d > o.R) {
+      _civQ.copy(o.og.quaternion).invert(); _civB.copy(_civA).applyQuaternion(_civQ);
+      if (o.ring) { const rh = Math.hypot(_civB.x, _civB.z); if (rh > 1) { const dx = rh - o.Rr, dy = _civB.y + 3, dist = Math.hypot(dx, dy), m = 11 + s.radius * 0.7; if (dist < m && dist > 1e-3) { _civC.set(_civB.x / rh * dx / dist, dy / dist, _civB.z / rh * dx / dist).applyQuaternion(o.og.quaternion); hitN(_civC.x, _civC.y, _civC.z, m - dist); } } }
+      if (o.elev && _civB.x > o.elev.a && _civB.x < o.elev.b + 20) { const dist = Math.hypot(_civB.y, _civB.z), m = (_civB.x > o.elev.b - 30 ? 22 : 2.5) + s.radius * 0.7; if (dist < m && dist > 1e-3) { _civC.set(0, _civB.y / dist, _civB.z / dist).applyQuaternion(o.og.quaternion); hitN(_civC.x, _civC.y, _civC.z, m - dist); } }
+    }
+    if (o.yard && s.pos.distanceToSquared(o.yard.position) < 140 * 140) {
+      _civQ.copy(o.yard.quaternion).invert(); _civB.subVectors(s.pos, o.yard.position).applyQuaternion(_civQ); const h = o.half, rr = s.radius * 0.6;
+      const px = h.x + rr - Math.abs(_civB.x), py = h.y + rr - Math.abs(_civB.y), pz = h.z + rr - Math.abs(_civB.z);
+      if (px > 0 && py > 0 && pz > 0) { if (px < py && px < pz) _civC.set(Math.sign(_civB.x || 1), 0, 0); else if (py < pz) _civC.set(0, Math.sign(_civB.y || 1), 0); else _civC.set(0, 0, Math.sign(_civB.z || 1)); const pen = Math.min(px, py, pz); _civC.applyQuaternion(o.yard.quaternion); hitN(_civC.x, _civC.y, _civC.z, pen); }
+    }
+  }
+}
+
+// ---------- tráfego orbital ----------
+const CIV_HEAT = new THREE.SpriteMaterial({ map: GLOW, color: 0xff7a30, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true });
+const CIV_RADIO = {
+  ctl: ['Controle de {c}: {n}, corredor {k} liberado. Mantenha o transponder ligado.', 'Controle de {c}: tráfego, janela de descida em noventa segundos.', 'Controle de {c}: {n}, você está fora do corredor. De novo.', 'Controle de {c}: lembrete amigável: disparos na faixa orbital dão cadeia. Ou coisa pior.', 'Controle de {c}: vento solar forte no setor {l}. Segurem os chapéus.', 'Controle de {c}: {n}, pista {k} ocupada. Dê uma voltinha.'],
+  nav: ['{n}: Controle, carga de {g} a bordo, pedindo vetor de descida.', '{n}: alguém viu um drone de entrega vermelho? Atende por "Biscoito".', '{n}: subindo. Se o motor tossir de novo, eu volto a pé.', '{n}: {c}, até a próxima. E paguem o que me devem.', '{n}: Controle, tem um pirata me olhando estranho. Só registrando.'],
+  pirata: ['Rádio Ferrugem de {c}: sem perguntas, sem impostos, sem garantia.', '{n}: quem estacionou em cima da minha vaga vai nadar no vácuo.', 'Rádio Ferrugem de {c}: promoção de peças "achadas". Não pergunte onde.'],
+  patrulha: ['Guarnição de {c}: patrulha em órbita, código verde.', 'Guarnição de {c}: todas as naves, transponders à vista. Sorriam.'],
+};
+const CivSpace = {
+  reset(mode) { mode._civT = { t: rand(2, 4), radioT: rand(14, 24), alarm: {}, pend: [], greet: {}, n: 0 }; },
+  pick(info, kind) {
+    const lv = info.level;
+    if (kind === 'patrulha') return pickR(lv >= 4 ? ['corveta', 'corsario', 'vespa'] : ['corsario', 'vespa']);
+    if (kind === 'defesa') return pickR(lv >= 4 ? ['corveta', 'corsario', 'canhoneira'] : lv >= 3 ? ['corsario', 'vespa', 'canhoneira'] : ['vespa', 'corsario']);
+    const x = Math.random(); return x < 0.45 ? 'mula' : x < 0.7 ? 'andarilha' : x < 0.82 ? 'corsario' : x < 0.92 ? 'vespa' : 'canhoneira';
+  },
+  name(info, kind, type) {
+    const nm = SHIP_TYPES[type].nome, c = info.cidade;
+    if (kind === 'patrulha') return `Patrulha ${nm} · Guarnição de ${c}`;
+    if (kind === 'defesa') return info.al === 'pirata' ? `${nm} · Bando de ${c}` : info.al === 'patrulha' ? `${nm} · Defesa de ${c}` : `${nm} · Guarda de ${c}`;
+    if (kind === 'minera') return `Minerador ${nm} · ${pickR([`Cooperativa de ${c}`, 'Escavações Fundo-Fundo', `Minas ${info.cultura}`])}`;
+    if (type === 'vespa' || type === 'andarilha') return `Lançadeira ${c}-${1 + (Math.random() * 40 | 0)}`;
+    return `${nm} · ${info.al === 'pirata' && Math.random() < 0.5 ? 'Contrabandista' : pickR([`Transportes ${c}`, `Linha Orbital ${info.cultura}`, `Cooperativa de ${c}`, ...TRADERS])}`;
+  },
+  fac(info, kind) { if (kind === 'patrulha') return 'patrulha'; if (kind === 'defesa') return info.al === 'pirata' ? 'pirata' : info.al === 'patrulha' ? 'patrulha' : 'milicia'; return 'mercante'; },
+  spawn(mode, o, kind, pos, job) {
+    const info = o.info, type = this.pick(info, kind), fac = this.fac(info, kind);
+    const s = mode.makeNPC(type, fac, pos, this.name(info, kind, type));
+    job.pl = o.pm; job.o = o; job.kind = kind; s.ai = new CivTrafficAI(s, job); s.civT = job;
+    if (kind === 'defesa' || kind === 'patrulha') s.noCollT = G.time + 3;
+    return s;
+  },
+  // ponto na esfera do planeta no lado do jogador (girado até ang rad)
+  side(o, ang, out) {
+    out.subVectors(mode0().player.pos, o.pos).normalize(); randDir(_civE); _civE.addScaledVector(out, -_civE.dot(out)).normalize();
+    return out.applyAxisAngle(_civE, rand(0, ang)).normalize();
+  },
+  update(mode, dt) {
+    const T = mode._civT, O = mode._civO, p = mode.player; if (!T || !O || !p || !p.alive) return;
+    for (let i = T.pend.length - 1; i >= 0; i--) { const e = T.pend[i]; e.t -= dt; if (e.t <= 0) { T.pend.splice(i, 1); this.defend(mode, e.o, e.src); } }
+    this.radio(mode, dt);
+    T.t -= dt; if (T.t > 0) return; T.t = rand(2.5, 4.5);
+    let live = 0; for (const s of mode.ships) if (s.civT && s.alive) { live++; if (!s.disabled && s.pos.distanceToSquared(p.pos) > 12000 * 12000) mode.despawn(s); }
+    if (live >= (QUALITY === 'alta' ? 8 : 6) || mode.ships.length >= 13 || (mode.homeSys() && G.d.playTime < 20)) return; // deixa espaço para eventos e cobradores
+    let tot = 0; const cand = [];
+    for (const o of O.list) { const d = o.pos.distanceTo(p.pos) - o.R; if (d > 6500) continue; const w = o.info.traf * (1 - d / 6500); if (w > 0) { cand.push([o, w]); tot += w; } }
+    if (!tot || Math.random() > Math.min(1, tot * 0.9)) return;
+    let x = Math.random() * tot, o = cand[0][0]; for (const [c, w] of cand) { x -= w; if (x <= 0) { o = c; break; } }
+    const info = o.info, R = o.R, wk = { sobe: 3, desce: 3, patrulha: info.al === 'patrulha' && info.level >= 3 && !mode.ships.some(s => s.civT && s.civT.kind === 'patrulha' && s.civT.o === o) ? 1.6 : 0, minera: mode.belt && info.level >= 2 ? 0.7 : 0 };
+    let k = 'sobe', tw = 0; for (const q in wk) tw += wk[q]; let y = Math.random() * tw; for (const q in wk) { y -= wk[q]; if (y <= 0) { k = q; break; } }
+    const n = this.side(o, 0.9, new V3());
+    if (k === 'sobe' || k === 'minera') {
+      const pos = _civA.copy(o.pos).addScaledVector(n, R * 1.1), job = { ph: 'sobe', next: 'rota', n: n.clone(), tan: randDir(new V3()).addScaledVector(n, -0).normalize(), dest: new V3(), end: 'salto' };
+      if (k === 'minera') { const a = Math.atan2(p.pos.z, p.pos.x) + rand(-0.3, 0.3); job.dest.set(Math.cos(a) * mode.belt.r, rand(-20, 20), Math.sin(a) * mode.belt.r); job.end = 'minera'; job.mineT = rand(25, 45); }
+      else if (mode.station && mode.station.pos.distanceTo(o.pos) < 9000 && Math.random() < 0.55) { job.dest.copy(mode.station.pos); job.end = 'estacao'; }
+      else job.dest.copy(o.pos).addScaledVector(n, R * 4.5).add(randDir(_civB).multiplyScalar(1500));
+      const s = this.spawn(mode, o, k === 'minera' ? 'minera' : 'civil', pos, job);
+      s.quat.setFromUnitVectors(_civB.set(0, 0, -1), n); s.vel.copy(n).multiplyScalar(70); s.throttle = 1;
+    } else if (k === 'desce') {
+      const pos = _civA.copy(o.pos).addScaledVector(n, R * 3.2 + rand(400, 1100));
+      if (pos.distanceTo(p.pos) < 900) pos.addScaledVector(n, 900);
+      const job = { ph: 'rota', next: 'rota', n: n.clone(), tan: new V3(), dest: o.pos.clone().addScaledVector(n, R * 1.55), end: 'pouso' };
+      const s = this.spawn(mode, o, 'civil', pos, job); s.quat.setFromUnitVectors(_civB.set(0, 0, -1), _civC.subVectors(o.pos, pos).normalize()); s.throttle = 0.8;
+      if (pos.distanceTo(p.pos) > 1500) { FX.ring(s.pos, 70, 0x9ad8ff, 1); FX.flash(s.pos, 15000, 0x9ad8ff); }
+    } else {
+      const ax = randDir(new V3()); ax.addScaledVector(n, -ax.dot(n)).normalize();
+      for (let i = 0; i < 2; i++) {
+        const pos = _civA.copy(o.pos).addScaledVector(n, R * 1.8).addScaledVector(ax.clone().cross(n), i * 60);
+        const job = { ph: 'orbita', next: 'orbita', n: n.clone(), ax, ro: R * (1.78 + i * 0.05), life: rand(80, 130), tan: new V3(), dest: new V3(), end: 'pouso' };
+        const s = this.spawn(mode, o, 'patrulha', pos, job); _civB.crossVectors(ax, n).normalize(); s.quat.setFromUnitVectors(_civC.set(0, 0, -1), _civB); s.vel.copy(_civB).multiplyScalar(60); s.throttle = 0.5;
+      }
+    }
+    T.n++;
+  },
+  alarm(o, src) {
+    const mode = G.space, T = mode && mode._civT; if (!T || !o || !o.info) return;
+    const key = o.pm.idx; if ((T.alarm[key] || 0) > G.time) return; T.alarm[key] = G.time + 80;
+    const info = o.info;
+    G.msg(info.al === 'pirata' ? `RÁDIO · Rádio Ferrugem de ${info.cidade}: "Mexeu com freguês nosso? O Bando está subindo."` : `RÁDIO · Controle de ${info.cidade}: "Mayday! Tráfego civil sob ataque. Defesa local decolando!"`, 'warn');
+    if (info.al === 'patrulha') G.provoked = true;
+    T.pend.push({ t: 4, o, src });
+  },
+  defend(mode, o, src) {
+    if (G.mode !== mode || !src || !src.alive) return;
+    const n = _civD.subVectors(src.pos, o.pos).normalize(), cnt = 1 + Math.min(3, o.info.level);
+    for (let i = 0; i < cnt; i++) {
+      const dir = n.clone().applyAxisAngle(randDir(_civE).cross(n).normalize(), rand(0, 0.25)), pos = _civA.copy(o.pos).addScaledVector(dir, o.R * 1.1);
+      const job = { ph: 'sobe', next: 'livre', n: dir, tan: randDir(new V3()), dest: new V3(), end: 'salto' };
+      const s = this.spawn(mode, o, 'defesa', pos, job); s.quat.setFromUnitVectors(_civB.set(0, 0, -1), dir); s.vel.copy(dir).multiplyScalar(90); s.throttle = 1; s.target = src; s.ai.state = 'attack';
+    }
+    G.msg(`${cnt} naves da defesa de ${o.info.cidade} subiram atrás de você.`, 'warn');
+  },
+  landed(mode, s) { if (s.pos.distanceToSquared(camera.position) < 3000 * 3000) { FX.flash(s.pos, 4000, 0xff8a40); FX.puff(s.pos, _civCol.setRGB(1, 0.7, 0.4), 4, s.radius, 6); } mode.despawn(s); },
+  radio(mode, dt) {
+    const T = mode._civT, O = mode._civO, p = mode.player;
+    let near = null, nd = 1e9; for (const o of O.list) { const d = o.pos.distanceTo(p.pos) / o.R; if (d < nd) { nd = d; near = o; } }
+    if (near && nd < 3.4 && near.info.level >= 2 && !T.greet[near.pm.idx]) {
+      T.greet[near.pm.idx] = 1; const i = near.info;
+      G.msg(`RÁDIO · Controle de ${i.cidade}: "Bem-vindo a ${i.planeta}, ${i.lvNome.toLowerCase()} dos ${i.cultura}. ${i.al === 'pirata' ? 'Aqui ninguém pergunta nada.' : 'Corredor de descida aberto.'} Espaçoporto na zona de pouso."`, 'info');
+      T.radioT = Math.max(T.radioT, 18); return;
+    }
+    T.radioT -= dt; if (T.radioT > 0) return; T.radioT = rand(24, 42);
+    if (!near || nd > 4.2 || near.info.level < 2 || G.threat() > 0.45) return;
+    const info = near.info, ships = mode.ships.filter(s => s.civT && s.alive && s.civT.o === near && !s.disabled), sh = ships.length ? pickR(ships) : null;
+    const pool = sh && Math.random() < 0.5 ? CIV_RADIO.nav : info.al === 'pirata' && Math.random() < 0.5 ? CIV_RADIO.pirata : info.al === 'patrulha' && Math.random() < 0.3 ? CIV_RADIO.patrulha : CIV_RADIO.ctl;
+    const t = pickR(pool).replace(/\{c\}/g, info.cidade).replace(/\{n\}/g, sh ? sh.name.split(' · ')[0] : 'Lançadeira ' + (1 + (Math.random() * 40 | 0))).replace(/\{k\}/g, String(1 + (Math.random() * 9 | 0))).replace(/\{l\}/g, pickR(['Alfa', 'Beta', 'Gama', 'Delta'])).replace(/\{g\}/g, GOODS[pickR(info.eco.p)].nome.toLowerCase());
+    G.msg('RÁDIO · ' + t, 'info');
+  },
+  // brilho de reentrada nas naves de tráfego que descem ou sobem
+  heat(s, ai) {
+    const J = ai.job, o = J.o; if (!o) return;
+    const rr = s.pos.distanceTo(o.pos) / o.R, k = (ai.ph === 'desce' || ai.ph === 'sobe') ? smooth(1.4, 1.13, rr) : 0;
+    if (k > 0.01 && !s.civGlow) { s.civGlow = new THREE.Sprite(CIV_HEAT); s.root.add(s.civGlow); }
+    if (s.civGlow) { s.civGlow.visible = k > 0.01; s.civGlow.scale.setScalar(s.radius * (2 + 3 * k)); s.civGlow.position.set(0, 0, -s.radius * 0.6); }
+    if (k > 0.2 && s.pos.distanceToSquared(camera.position) < 2500 * 2500 && Math.random() < k) { s.fwd(_civE); FX.add.emit(s.pos.x + _civE.x * s.radius, s.pos.y + _civE.y * s.radius, s.pos.z + _civE.z * s.radius, s.vel.x * 0.6 - _civE.x * 40, s.vel.y * 0.6 - _civE.y * 40, s.vel.z * 0.6 - _civE.z * 40, COL.fire[1], s.radius * 0.6 * k, 0.25, 1, 0.3); }
+  },
+};
+const mode0 = () => G.space;
+class CivTrafficAI extends AI {
+  constructor(ship, job) { super(ship, ship.faction); this.job = job; this.ph = job.ph; this.scan = rand(0.5, 1); }
+  onHit(src) {
+    super.onHit(src);
+    if (src && src.isPlayer && this.job.kind !== 'defesa') CivSpace.alarm(this.job.o, src);
+    if (this.ph !== 'livre' && src && src.alive && (src.isPlayer || hostile(this.s.faction, src.faction))) { this.ph = 'livre'; if (this.role !== 'mercante') { this.s.target = src; this.state = 'attack'; } }
+  }
+  update(dt, mode) {
+    const s = this.s, J = this.job, o = J.o; CivSpace.heat(s, this);
+    if (this.ph === 'livre' || s.disabled || !o) return super.update(dt, mode);
+    if (this.role !== 'mercante') { this.scan -= dt; if (this.scan <= 0) { this.scan = 0.8; const t = mode.findTarget(s, this.aggroR * 0.85, this.role); if (t) { s.target = t; this.state = 'attack'; this.ph = 'livre'; return super.update(dt, mode); } } }
+    const c = s.ctrl; c.fire1 = c.fire2 = c.boost = false; c.sx = c.sy = c.roll = 0; s.aimPoint = null; s.locking = false;
+    const C = o.pos, R = o.R; _civA.subVectors(s.pos, C); const r = _civA.length() || 1; _civA.divideScalar(r);
+    switch (this.ph) {
+      case 'sobe': { _civB.copy(_civA).addScaledVector(J.tan, 0.3).normalize(); this.steer(_civB, 2); s.throttle = 1; c.boost = r < R * 1.4; if (r > R * 1.7) this.ph = J.next; break; }
+      case 'rota': {
+        if (r < R + 300) { _civB.copy(_civA); this.steer(_civB, 2); s.throttle = 1; if (J.end !== 'pouso') break; }
+        if (mode.avoid(s, _civB) && !(J.end === 'pouso' && r < R * 2.2)) { this.steer(_civB, 2); s.throttle = 1; break; }
+        _civB.subVectors(J.dest, s.pos); const d = _civB.length(); this.steer(_civB.divideScalar(d || 1), 1.6); s.throttle = 0.85;
+        if (d < 240) {
+          if (J.end === 'pouso') { this.ph = 'desce'; J.n.copy(_civA); }
+          else if (J.end === 'minera') { this.ph = 'minera'; }
+          else { if (s.pos.distanceToSquared(camera.position) < 6000 * 6000) { FX.ring(s.pos, J.end === 'estacao' ? 40 : 70, J.end === 'estacao' ? 0xffd27a : 0x9ad8ff, 1); if (J.end !== 'estacao') FX.flash(s.pos, 15000, 0x9ad8ff); } mode.despawn(s); }
+        }
+        break;
+      }
+      case 'desce': { _civB.copy(J.n).multiplyScalar(R * 0.8).add(C).sub(s.pos).normalize(); this.steer(_civB, 2); s.throttle = 0.9; if (r < R * 1.12) { CivSpace.landed(mode, s); return; } break; }
+      case 'orbita': {
+        _civB.crossVectors(J.ax, _civA).normalize().addScaledVector(_civA, clamp((J.ro - r) / (R * 0.2), -0.7, 0.7)).normalize(); this.steer(_civB, 1.8); s.throttle = 0.5;
+        J.life -= dt; if (J.life <= 0) { this.ph = 'desce'; J.n.copy(_civA); }
+        break;
+      }
+      case 'minera': {
+        J.mineT -= dt; s.throttle = 0.08; _civB.subVectors(J.dest, s.pos); if (_civB.lengthSq() > 400) { this.steer(_civB.normalize(), 1.2); s.throttle = 0.3; }
+        if (!J.rock || !J.rock.alive) { let best = null, bd = 400 * 400; if (mode.asteroids) for (const a of mode.asteroids) { if (!a.alive) continue; const q = a.pos.distanceToSquared(s.pos); if (q < bd) { bd = q; best = a; } } J.rock = best; }
+        if (J.rock && s.pos.distanceToSquared(camera.position) < 2500 * 2500) { _civC.subVectors(J.rock.pos, s.pos); for (let i = 0; i < 2; i++) { const t = Math.random(); FX.add.emit(s.pos.x + _civC.x * t, s.pos.y + _civC.y * t, s.pos.z + _civC.z * t, 0, 0, 0, COL.green, 1.6, 0.12); } if (Math.random() < 0.3) FX.sparks(_civD.copy(J.rock.pos).addScaledVector(_civC, -J.rock.r / Math.max(1, _civC.length())), COL.green, 3, 15, 0.8); }
+        if (J.mineT <= 0) { this.ph = 'rota'; J.end = 'pouso'; J.n.subVectors(s.pos, C).normalize(); J.dest.copy(C).addScaledVector(J.n, R * 1.55); }
+        break;
+      }
+    }
+  }
+}
+// eventos do núcleo contam naves para decidir chegadas: o tráfego não entra na conta
+const _civEvents = SpaceMode.prototype.events;
+SpaceMode.prototype.events = function (dt) {
+  if (this.hunterT > dt + 0.01 && this.eventT > dt + 0.01) return _civEvents.call(this, dt);
+  const all = this.ships, keep = all.filter(s => !s.civT); if (keep.length === all.length) return _civEvents.call(this, dt);
+  this.ships = keep; try { _civEvents.call(this, dt); } finally { const added = this.ships.filter(s => !all.includes(s)); this.ships = all; for (const s of added) all.push(s); }
+};
+
+// ---------------------------------------------------------------------
+//  10. ENCAIXES: carga, quadro a quadro, HUD
+// ---------------------------------------------------------------------
+const CIV_GREET = {
+  humano: 'Um colono acena: "Bela nave. Seria uma pena se alguém a rebocasse."', esguio: 'Um esguio inclina o pescoço em saudação. Você finge que entendeu.',
+  carapaca: 'Um carapaça bate duas vezes no próprio casco. Parece educado. Ou uma ameaça.', fungo: 'Um fungoide solta uma nuvem de esporos simpáticos na sua direção. Atchim.',
+  cristal: 'Um cristalino zune numa frequência que faz seus dentes coçarem.', polvo: 'Um cefalópode muda de cor ao te ver. Do verde para o desconfiado.',
+};
+function civSurfUpdate(S, dt) {
+  const city = S._civCity; if (!city) return;
+  if (!city.done) civStep(city, Infinity);
+  if (!city.done) return;
+  const P = city.P, info = city.info, cam = camera.position, nt = G.atmosfera ? G.atmosfera.night || 0 : 0;
+  CIVU.night.value = nt; CIVU.glow.value = lerp(0.95, 2.4, nt); CIVU.time.value = (CIVU.time.value + dt) % 3600; CIVU.base.value = P.h0; CIVU.lit.value.copy(info.pal.light);
+  CIVU.hip.value = city.body.hip; CIVU.sh.value = city.body.sh; CIVU.scale.value = renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+  const dc = Math.hypot(cam.x - P.cx, cam.z - P.cz), near = dc < P.Rt + 600 && cam.y - P.h0 < 900;
+  if (near !== city.near) { city.near = near; for (const o of [city.pedIM, city.carIM, city.carPts, city.emblem, city.mHolo, city.mWallP, city.mEmitP, ...city.mPark]) if (o) o.visible = near; if (!near) for (const sh of city.ships) sh.g.visible = false; }
+  const pp = S.playerPos();
+  if (near) {
+    const pf = Civ.prof; let t0 = pf ? performance.now() : 0;
+    civPedsUpd(city, dt, pp); if (pf) { const t = performance.now(); pf.peds = (pf.peds || 0) + t - t0; t0 = t; }
+    civCarsUpd(city, dt); if (pf) { const t = performance.now(); pf.cars = (pf.cars || 0) + t - t0; t0 = t; }
+    civShipsUpd(city, dt); if (pf) { const t = performance.now(); pf.ships = (pf.ships || 0) + t - t0; pf.n = (pf.n || 0) + 1; }
+    const em = city.emblem && city.emblem.userData.em; if (em) { em.rotation.y += dt * 0.5; em.rotation.x = Math.sin(G.time * 0.4) * 0.25; }
+  }
+  civGuardsUpd(city, dt, pp);
+  if (!S.onFoot) civShipCollide(S, city);
+  city.fT = (city.fT || 0) - dt;
+  if (city.fT <= 0) { // manadas não acampam na cidade; predador caçando por perto espalha os moradores
+    city.fT = 0.5;
+    for (const c of S.creatures) {
+      if (!c.alive || c.guard) continue;
+      if (c.herd && c.herd.wp && civMask(P, c.herd.wp.x, c.herd.wp.z) > 0) { const a = Math.atan2(c.herd.wp.z - P.cz, c.herd.wp.x - P.cx); c.herd.wp.set(P.cx + Math.cos(a) * (P.Rt + 40), 0, P.cz + Math.sin(a) * (P.Rt + 40)); }
+      if (c.sp.aggr && c.state === 'chase' && civMask(P, c.pos.x, c.pos.z) > 0.3) civPanic(city, c.pos, 24);
+    }
+  }
+  const inside = civMask(P, pp.x, pp.z) > 0.5;
+  if (!city.welcome && inside && (S.onFoot || pp.y - P.h0 < 160)) {
+    city.welcome = true; const rec = Civ.rec(info);
+    G.msg(`${info.cidade}, ${info.apelido}. ${info.lvNome} dos ${info.cultura} · ${info.popTxt}. ${info.alLema}`, 'info');
+    setTimeout(() => { if (G.mode === S && S._civCity === city) G.msg(Civ.wanted(info) ? `Seu rosto ainda está nos cartazes de ${info.cidade}. O mercado não vai te atender.` : `Mercado no espaçoporto: desembarque e aperte ${Touch.enabled ? 'NEGOCIAR' : 'F'} no terminal verde.${rec.crimes ? ' Ainda lembram de você por aqui.' : ''}`, 'info'); }, 3500);
+  }
+  if (S.onFoot && inside) {
+    city.greetT -= dt;
+    if (city.greetT <= 0) for (const c of city.peds) if (c.alive && c.state !== 'flee' && Math.abs(c.pos.x - pp.x) < 2.6 && Math.abs(c.pos.z - pp.z) < 2.6) { city.greetT = rand(45, 80); G.msg(CIV_GREET[info.corpo] || CIV_GREET.humano, 'info'); break; }
+  }
+}
+// a nave não atravessa os prédios em voo baixo (o núcleo só cuida do chão e dos telhados)
+function civShipCollide(S, city) {
+  const s = S.ship; if (!s || !s.alive || civMask(city.P, s.pos.x, s.pos.z) <= 0) return;
+  const r = s.radius * 0.7;
+  for (const b of city.boxes) {
+    if (s.pos.y > b.top - 1.5) continue;
+    const dx = s.pos.x - b.x, dz = s.pos.z - b.z, ox = b.hw + r - Math.abs(dx), oz = b.hd + r - Math.abs(dz);
+    if (ox <= 0 || oz <= 0) continue;
+    let nx = 0, nz = 0; if (ox < oz) { nx = Math.sign(dx || 1); s.pos.x += nx * ox; } else { nz = Math.sign(dz || 1); s.pos.z += nz * oz; }
+    const vn = s.vel.x * nx + s.vel.z * nz;
+    if (vn < 0) { s.vel.x -= nx * vn * 1.4; s.vel.z -= nz * vn * 1.4; if (-vn > 22) { s.damage(-vn * 0.4, null, s.pos); G.shake(0.4); FX.sparks(s.pos, COL.spark, 12, 25, 1, 9); } }
+  }
+}
+// rótulos com a mesma curvatura do terreno distante (a cidade é desenhada curvada de longe)
+function civCurvY(x, z) { const cu = civCurvU(), d = Math.max(Math.hypot(x - camera.position.x, z - camera.position.z) - cu.uC0.value, 0); return d * d * cu.uCurv.value; }
+function civSurfHUD(S) {
+  const c = S._civCity; if (!c || !c.done) return;
+  const P = c.P, pp = S.playerPos(), d = Math.hypot(pp.x - P.cx, pp.z - P.cz), dl = Math.hypot(pp.x - P.lx, pp.z - P.lz);
+  if (dl > P.rs + 40) Markers.add(_civA.set(P.lx, P.h0 + 30 - civCurvY(P.lx, P.lz), P.lz), `Espaçoporto de ${c.info.cidade} · ${fmtDist(dl)}`, '#ffd27a', dl < 3500, '', 3);
+  if (d > P.R + 60) Markers.add(_civB.set(P.cx, P.h0 + c.lmTop + 12 - civCurvY(P.cx, P.cz), P.cz), `${c.info.cidade} · ${c.info.lvNome.toLowerCase()}`, c.info.alCor, false, '', 2);
+  if (c.term && S.onFoot) { const dt2 = pp.distanceTo(c.term); if (dt2 < 150 && dt2 > 3.5) Markers.add(_civC.set(c.term.x, c.term.y + 4.2, c.term.z), `Mercado · ${fmtDist(dt2)}`, '#8dff7a', dt2 < 60, '', 4); }
+}
+const _civHUD = SurfaceMode.prototype.updateHUD;
+SurfaceMode.prototype.updateHUD = function (dt) {
+  const c = this._civCity; if (!c || !c.done) return _civHUD.call(this, dt);
+  const H = HUD, pr = H.prompt, lo = H.loc; let got = null, has = false, la = null, lb = null;
+  H.prompt = function (t) { got = t; has = true; }; H.loc = function (a, b) { la = a; lb = b; };
+  try { _civHUD.call(this, dt); } finally { H.prompt = pr; H.loc = lo; }
+  const P = c.P, pp = this.playerPos(), i = c.info;
+  if (la !== null) { if (civMask(P, pp.x, pp.z) > 0.5) lo.call(H, i.cidade, `${i.lvNome} dos ${i.cultura} · ${i.planeta} · ${i.alCurto}`); else lo.call(H, la, lb); }
+  if (has) { if (civTermNear(this)) { const m = `[F] Negociar · Mercado de ${i.cidade}${Civ.wanted(i) ? ' (procurado)' : ''}`; got = got && got.indexOf('[F]') !== 0 ? m + ' · ' + got : m; } pr.call(H, got); }
+};
+const _civClear = SurfaceMode.prototype.clear;
+SurfaceMode.prototype.clear = function () { try { civDispose(this); } catch (e) { console.error('[civ] limpeza', e); } this._civ = null; return _civClear.call(this); };
+Bus.on('surface:load', m => { try { if (m._civ) civStart(m); else civDispose(m); } catch (e) { console.error('[civ] cidade', e); } });
+Bus.on('surface:update', (m, dt) => { if (G.mode === m) { try { civSurfUpdate(m, dt); } catch (e) { console.error('[civ] cidade', e); } } });
+Bus.on('surface:hud', m => civSurfHUD(m));
+function civSpaceHUD(m) {
+  const O = m._civO, p = m.player; if (!O || !p) return;
+  _civE.set(0, 1, 0).applyQuaternion(camera.quaternion);
+  for (const o of O.list) { const d = o.pos.distanceTo(p.pos); if (d > o.R * 9 || d < o.R * 1.25) continue; _civA.copy(o.pos).addScaledVector(_civE, -o.R * 0.62); Markers.add(_civA, `◉ ${o.info.cidade} · ${o.info.lvNome.toLowerCase()}`, o.info.alCor, false, '', 1); }
+}
+Bus.on('space:load', (m, arr) => { try { civSpaceLoad(m, arr); if (!arr || arr.type === 'title') m._civT = null; } catch (e) { console.error('[civ] espaço', e); } });
+Bus.on('space:update', (m, dt) => { try { civSpaceAnim(m, dt); civSpaceCollide(m); if (m._civT) CivSpace.update(m, dt); } catch (e) { console.error('[civ] tráfego', e); } });
+Bus.on('space:hud', m => civSpaceHUD(m));
+let civFrameN = 0;
+Bus.on('frame', (dt, st) => {
+  const S = G.surface, c = S && S._civCity;
+  if (c && !c.done && G.mode !== S) civStep(c, st === 'space' ? 3 : 12);
+  const cur = G.state; // o estado pode ter mudado neste quadro (o terminal abre durante o update)
+  if (cur === 'civ') { if (CivUI.openN !== civFrameN && (hit('Escape') || hit('KeyF'))) CivUI.close(); }
+  else if (CivUI.isOpen() && cur !== 'dialog') CivUI.close();
+  if (st === 'title' && G.space && G.space._civO) civSpaceAnim(G.space, dt);
+  civFrameN++;
+});
+{ const _o = CivUI.open; CivUI.open = function (city) { this.openN = civFrameN; return _o.call(this, city); }; }
+} // fim do bloco da Civilização
 // =====================================================================
 //  NAVEGAÇÃO — "onde devo ir" e "como vou" (dono: agente Navegação)
 //  · Próximo destino único: waypoint do jogador > objetivo da missão rastreada > sugestão de contexto.
